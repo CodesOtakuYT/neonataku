@@ -691,6 +691,9 @@ impl VulkanRenderer {
             return;
         }
         if width == self.swapchain.extent.width && height == self.swapchain.extent.height {
+            if self.pending_recreate_reason == Some("window_resize") {
+                self.pending_recreate_reason = None;
+            }
             tracing::debug!(
                 width,
                 height,
@@ -1089,6 +1092,22 @@ impl VulkanRenderer {
         }
 
         let old_handle = self.swapchain.handle;
+        let mode_changed = self.desired_present_mode != self.swapchain.present_mode;
+
+        // When changing present modes across incompatible WSI flip chains (e.g. FIFO_LATEST_READY <-> MAILBOX),
+        // destroy the old swapchain first before creating the new one to avoid NVIDIA WSI driver state reuse bugs.
+        let pass_old = if mode_changed {
+            unsafe {
+                for view in self.swapchain.views.drain(..).flatten() {
+                    self.device.destroy_image_view(view, None);
+                }
+                self.swapchain_loader.destroy_swapchain(old_handle, None);
+            }
+            vk::SwapchainKHR::null()
+        } else {
+            old_handle
+        };
+
         let new_swapchain = create_swapchain(
             &self.surface_loader,
             &self.surface_caps2_loader,
@@ -1100,7 +1119,7 @@ impl VulkanRenderer {
             self.fifo_latest_ready_supported,
             self.present_id2_device_enabled,
             self.present_wait2_device_enabled,
-            old_handle,
+            pass_old,
         )?;
         self.obs
             .set_object_name(new_swapchain.handle, c"Main Swapchain");
@@ -1116,10 +1135,12 @@ impl VulkanRenderer {
 
         unsafe {
             destroy_depth_target(&self.device, &self.depth);
-            for view in self.swapchain.views.drain(..).flatten() {
-                self.device.destroy_image_view(view, None);
+            if !mode_changed {
+                for view in self.swapchain.views.drain(..).flatten() {
+                    self.device.destroy_image_view(view, None);
+                }
+                self.swapchain_loader.destroy_swapchain(old_handle, None);
             }
-            self.swapchain_loader.destroy_swapchain(old_handle, None);
 
             // Replace present sync objects cleanly after destroying old_swapchain so we never
             // call vkResetFences on a fence that was still pending in WSI on the retired swapchain.
@@ -2289,7 +2310,11 @@ fn create_swapchain(
     }
 
     let caps = caps2.surface_capabilities;
-    let present_id2_active = present_id2_enabled && pid2_caps.present_id2_supported == vk::TRUE;
+    // Only enable PRESENT_ID_2 / PRESENT_WAIT_2 on paced present modes (FIFO_LATEST_READY / FIFO),
+    // where vkWaitForPresent2KHR is used; MAILBOX drops unpresented frames before scanout.
+    let use_present_pacing = present_mode != vk::PresentModeKHR::MAILBOX;
+    let present_id2_active =
+        use_present_pacing && present_id2_enabled && pid2_caps.present_id2_supported == vk::TRUE;
     let present_wait2_active = present_id2_active
         && present_wait2_enabled
         && pwait2_caps.present_wait2_supported == vk::TRUE;
@@ -2351,7 +2376,7 @@ fn create_swapchain(
     let mut present_modes_info =
         vk::SwapchainPresentModesCreateInfoKHR::default().present_modes(&compatible_modes);
 
-    let create_info = vk::SwapchainCreateInfoKHR::default()
+    let mut create_info = vk::SwapchainCreateInfoKHR::default()
         .flags(swapchain_flags)
         .surface(surface)
         .min_image_count(image_count)
@@ -2365,8 +2390,10 @@ fn create_swapchain(
         .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
         .present_mode(present_mode)
         .clipped(true)
-        .old_swapchain(old_swapchain)
-        .push_next(&mut present_modes_info);
+        .old_swapchain(old_swapchain);
+    if compatible_modes.len() > 1 {
+        create_info = create_info.push_next(&mut present_modes_info);
+    }
 
     let handle = unsafe { swapchain_loader.create_swapchain(&create_info, None) }
         .map_err(|e| format!("create_swapchain failed: {e:?}"))?;
