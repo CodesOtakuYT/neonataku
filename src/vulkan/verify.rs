@@ -297,6 +297,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
                 timestamp_pool,
                 false,
                 None,
+                None,
             );
 
             // Copy GPU-written draw_count + first DGC command back for verification.

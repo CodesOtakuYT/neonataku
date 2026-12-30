@@ -79,6 +79,18 @@ pub(super) struct UiPushConstants {
     pub(super) sampler_idx: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(super) struct SkyPushConstants {
+    pub(super) cam_forward: [f32; 4],
+    pub(super) cam_right: [f32; 4],
+    pub(super) cam_up: [f32; 4],
+    pub(super) env_cubemap_idx: u32,
+    pub(super) sampler_idx: u32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
+}
+
 // Compile-time layout guarantees matching Slang `-fvk-use-scalar-layout` byte-for-byte.
 const _: () = assert!(mem::size_of::<Vertex>() == 80);
 const _: () = assert!(mem::size_of::<Meshlet>() == 64);

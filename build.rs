@@ -129,4 +129,18 @@ fn main() {
         "fragment",
         &[],
     );
+    compile_slang(
+        &slangc,
+        "shaders/sky.vert.slang",
+        "sky.vert.spv",
+        "vertex",
+        &[],
+    );
+    compile_slang(
+        &slangc,
+        "shaders/sky.frag.slang",
+        "sky.frag.spv",
+        "fragment",
+        &[],
+    );
 }

@@ -20,7 +20,7 @@ use winit::window::Window;
 
 use crate::camera::OrbitCamera;
 use crate::ibl::generate_studio_ibl;
-use crate::math::extract_frustum_planes_reverse_z;
+use crate::math::{extract_frustum_planes_reverse_z, vec3_cross, vec3_norm};
 use crate::observability::{FrameTelemetry, GpuObservability, qpc_frequency, qpc_now};
 use crate::scene::{load_scene, render_mode_name};
 use crate::ui::{HudSnapshot, MAX_UI_QUADS, UiQuad, UiSystem};
@@ -29,7 +29,10 @@ use self::device::{
     Vulkan14DeviceFn, create_instance, create_logical_device, create_surface, pick_physical_device,
 };
 use self::dgc::{DgcState, create_dgc_state, destroy_dgc_state};
-use self::gpu_types::{CullPushConstants, DgcMeshDrawCommand, DrawData, SceneGlobals, UiPushConstants};
+use self::gpu_types::{
+    CullPushConstants, DgcMeshDrawCommand, DrawData, SceneGlobals, SkyPushConstants,
+    UiPushConstants,
+};
 use self::memory::{
     DescriptorHeaps, DeviceTextureArena, HostBdaArena, create_host_bda_arena_and_heaps,
     create_texture_arena, destroy_host_bda_arena, destroy_texture_arena, upload_ui_atlas,
@@ -49,6 +52,8 @@ const FRAG_HOLO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/holo.frag
 const FRAG_DEBUG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/debug.frag.spv"));
 const UI_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.vert.spv"));
 const UI_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.frag.spv"));
+const SKY_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv"));
+const SKY_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sky.frag.spv"));
 
 const FRAMES_IN_FLIGHT: usize = 2;
 pub(crate) const MAX_INSTANCES: usize = 16_384;
@@ -683,6 +688,19 @@ impl VulkanRenderer {
             _pad1: 0,
         };
 
+        let fwd = self.camera.forward();
+        let right = vec3_norm(vec3_cross(fwd, [0.0, 1.0, 0.0]));
+        let up = vec3_norm(vec3_cross(right, fwd));
+        let sky_pc = SkyPushConstants {
+            cam_forward: [fwd[0], fwd[1], fwd[2], (self.camera.fov_y_rad * 0.5).tan()],
+            cam_right: [right[0], right[1], right[2], aspect],
+            cam_up: [up[0], up[1], up[2], 0.0],
+            env_cubemap_idx: self.heaps.env_cubemap_idx,
+            sampler_idx: self.heaps.sampler_desc_idx,
+            _pad0: 0,
+            _pad1: 0,
+        };
+
         unsafe {
             ptr::write(self.host_arena.scene_globals_mapped.add(slot_idx), globals);
         }
@@ -771,6 +789,7 @@ impl VulkanRenderer {
                 instance_count,
                 timestamp_pool,
                 true,
+                Some(sky_pc),
                 Some((slot_ui_quads_bda, ui_quad_count)),
             );
 
@@ -1125,6 +1144,7 @@ unsafe fn record_gpu_driven_scene(
     instance_count: u32,
     timestamp_pool: vk::QueryPool,
     transition_to_present: bool,
+    sky_pass: Option<SkyPushConstants>,
     ui_pass: Option<(u64, u32)>,
 ) {
     let color_range = vk::ImageSubresourceRange {
@@ -1368,6 +1388,41 @@ unsafe fn record_gpu_driven_scene(
 
         // Execute ALL surviving GPU-culled instances in ONE call (already preprocessed above!).
         (dgc.fp().cmd_execute_generated_commands_ext)(cmd, vk::TRUE, &gen_info);
+
+        // Optional Physical HDR Skybox pass (fullscreen triangle at Reverse-Z z=0.0, depth EQUAL => zero overdraw!).
+        if let Some(sky_pc) = sky_pass {
+            shader_object.cmd_bind_shaders(
+                cmd,
+                &[
+                    vk::ShaderStageFlags::TASK_EXT,
+                    vk::ShaderStageFlags::MESH_EXT,
+                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ],
+                &[
+                    vk::ShaderEXT::null(),
+                    vk::ShaderEXT::null(),
+                    shaders.sky_vert,
+                    shaders.sky_frag,
+                ],
+            );
+            shader_object.cmd_set_vertex_input(cmd, &[], &[]);
+            shader_object.cmd_set_primitive_topology(cmd, vk::PrimitiveTopology::TRIANGLE_LIST);
+            shader_object.cmd_set_primitive_restart_enable(cmd, false);
+            shader_object.cmd_set_cull_mode(cmd, vk::CullModeFlags::NONE);
+            shader_object.cmd_set_depth_test_enable(cmd, true);
+            shader_object.cmd_set_depth_write_enable(cmd, false);
+            shader_object.cmd_set_depth_compare_op(cmd, vk::CompareOp::EQUAL);
+            shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::FALSE]);
+
+            let sky_pc_bytes: &[u8] = bytemuck::bytes_of(&sky_pc);
+            let push_info = vk::PushDataInfoEXT::default()
+                .offset(0)
+                .data(vk::HostAddressRangeConstEXT::default().address(sky_pc_bytes));
+            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_info);
+
+            device.cmd_draw(cmd, 3, 1, 0, 0);
+        }
 
         // Optional Taffy + cosmic-text UI overlay (1 instanced draw call, zero vertex buffers!).
         if let Some((ui_quads_bda, ui_quad_count)) = ui_pass

@@ -1,47 +1,140 @@
+//! Procedural Physical HDR Sky + Prefiltered GGX Specular Cubemap + Split-Sum BRDF LUT
+//!
+//! Generates a physically inspired Rayleigh + Mie HDR sky dome with a crisp sun disk
+//! and warm ground bounce, then prefilters it into a 7-mip GGX cubemap (128x128 base)
+//! in parallel across CPU cores so the visible skybox and MaterialX OpenPBR reflections
+//! match 100% physically.
+
 use std::f32::consts::PI;
 
-use crate::math::{Vec3, vec3_dot, vec3_norm};
+pub const ENV_BASE_SIZE: u32 = 128;
+pub const ENV_MIP_LEVELS: u32 = 7; // 128, 64, 32, 16, 8, 4, 2
+pub const BRDF_LUT_SIZE: u32 = 64;
 
-/// Precomputed HDR IBL assets ready for direct Vulkan 1.4 `hostImageCopy` upload:
-/// - `env_mips`: 6-mip prefiltered GGX specular cubemap (`R16G16B16A16_SFLOAT`, 6 faces per mip)
-/// - `brdf_lut`: 64x64 split-sum GGX BRDF integration LUT (`R16G16_SFLOAT`)
-pub struct IblAssets {
-    pub env_size: u32,
-    pub env_mips: Vec<CubeMip>,
-    pub brdf_size: u32,
-    pub brdf_rg16f: Vec<u16>,
-}
-
-pub struct CubeMip {
+pub struct EnvMipLevel {
     pub size: u32,
-    /// 6 faces packed tightly (+X, -X, +Y, -Y, +Z, -Z), 4 `f16` (as `u16`) per texel.
+    /// 6 cubemap faces (+X, -X, +Y, -Y, +Z, -Z) tightly packed, RGBA16F (4 * u16 per texel).
     pub faces_rgba16f: Vec<u16>,
 }
 
-/// Converts IEEE-754 `f32` to IEEE-754 `f16` bits (`R16G16B16A16_SFLOAT` / `R16G16_SFLOAT`).
-#[inline]
-fn f32_to_f16(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-    let mant = bits & 0x007F_FFFF;
+pub struct IblAssets {
+    pub env_mips: Vec<EnvMipLevel>,
+    pub env_size: u32,
+    /// 64x64 RG16F split-sum GGX BRDF integration LUT (2 * u16 per texel).
+    pub brdf_rg16f: Vec<u16>,
+    pub brdf_size: u32,
+}
 
+#[inline]
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let frac = bits & 0x007f_ffff;
     if exp <= 0 {
         if exp < -10 {
             return sign;
         }
-        let m = (mant | 0x0080_0000) >> (1 - exp);
+        let m = (frac | 0x0080_0000) >> (1 - exp);
         return sign | ((m + 0x1000) >> 13) as u16;
-    } else if exp >= 31 {
-        return sign | 0x7BFF; // clamp to finite max (~65504) to avoid NaN/Inf in IBL
     }
-    sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((exp as u16) << 10) | ((frac + 0x1000) >> 13) as u16
 }
 
-/// Maps cubemap face `(0..6)` and normalized `(u, v) in [-1, 1]` to a unit 3D direction.
 #[inline]
-fn cube_dir(face: usize, u: f32, v: f32) -> Vec3 {
-    let d = match face {
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let l = dot3(v, v).sqrt().max(1e-8);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Evaluates our physical Rayleigh + Mie HDR sky dome + golden-afternoon sun disk.
+#[inline]
+fn sample_hdr_sky(dir: [f32; 3]) -> [f32; 3] {
+    let d = norm3(dir);
+    let y = d[1];
+
+    // Sun direction (elevated golden afternoon light matching Sponza courtyard)
+    let sun_dir = norm3([0.48, 0.52, 0.70]);
+    let cos_theta = dot3(d, sun_dir).clamp(-1.0, 1.0);
+
+    // Rayleigh zenith-to-horizon atmospheric gradient
+    let h = y.clamp(0.0, 1.0);
+    let horizon_t = (1.0 - h).powf(3.2);
+    let zenith_col = [0.09, 0.24, 0.62];
+    let mid_col = [0.28, 0.52, 0.88];
+    let horizon_col = [0.95, 0.82, 0.68];
+
+    let sky_base = [
+        zenith_col[0] * (1.0 - horizon_t) + mid_col[0] * horizon_t,
+        zenith_col[1] * (1.0 - horizon_t) + mid_col[1] * horizon_t,
+        zenith_col[2] * (1.0 - horizon_t) + mid_col[2] * horizon_t,
+    ];
+    let h_glow = (1.0 - h).powf(6.0);
+    let mut col = [
+        (sky_base[0] * (1.0 - h_glow) + horizon_col[0] * h_glow) * 1.45,
+        (sky_base[1] * (1.0 - h_glow) + horizon_col[1] * h_glow) * 1.45,
+        (sky_base[2] * (1.0 - h_glow) + horizon_col[2] * h_glow) * 1.45,
+    ];
+
+    // Mie forward scattering (Henyey-Greenstein phase approximation)
+    let g = 0.78f32;
+    let mie_denom = (1.0 + g * g - 2.0 * g * cos_theta).max(1e-4);
+    let mie = ((1.0 - g * g) / (4.0 * PI * mie_denom.powf(1.5))) * 0.55;
+    col[0] += mie * 1.25;
+    col[1] += mie * 0.96;
+    col[2] += mie * 0.68;
+
+    // Crisp HDR solar disk + corona
+    let sun_disk = ((cos_theta - 0.9988) / 0.0010).clamp(0.0, 1.0);
+    let sun_halo = cos_theta.max(0.0).powf(96.0) * 1.8;
+    let sun_energy = sun_disk * sun_disk * 24.0 + sun_halo;
+    col[0] += sun_energy * 1.15;
+    col[1] += sun_energy * 0.98;
+    col[2] += sun_energy * 0.80;
+
+    // Subtle high-altitude cirrus streaks
+    if y > 0.02 {
+        let u = d[0] / (y + 0.18);
+        let v = d[2] / (y + 0.18);
+        let wave = ((u * 2.1 + v * 0.7).sin() * (v * 1.7 - u * 0.5).cos()).max(0.0);
+        let cirrus = wave.powf(2.0) * (1.0 - h).powf(1.5) * 0.22;
+        col[0] += cirrus * 1.05;
+        col[1] += cirrus * 0.98;
+        col[2] += cirrus * 0.92;
+    }
+
+    // Warm stone/earth ground bounce below horizon
+    if y < 0.0 {
+        let ground_t = (-y * 5.0).clamp(0.0, 1.0);
+        let ground_col = [0.20, 0.17, 0.14];
+        col[0] = col[0] * (1.0 - ground_t) + ground_col[0] * ground_t;
+        col[1] = col[1] * (1.0 - ground_t) + ground_col[1] * ground_t;
+        col[2] = col[2] * (1.0 - ground_t) + ground_col[2] * ground_t;
+    }
+
+    col
+}
+
+#[inline]
+fn cubemap_dir(face: u32, u: f32, v: f32) -> [f32; 3] {
+    let raw = match face {
         0 => [1.0, -v, -u],  // +X
         1 => [-1.0, -v, u],  // -X
         2 => [u, 1.0, v],    // +Y
@@ -49,155 +142,153 @@ fn cube_dir(face: usize, u: f32, v: f32) -> Vec3 {
         4 => [u, -v, 1.0],   // +Z
         _ => [-u, -v, -1.0], // -Z
     };
-    vec3_norm(d)
-}
-
-/// Procedural HDR studio lighting environment with crisp overhead softbox, warm key panel,
-/// cool cyan/indigo rim strip, and grounded dark floor bounce — designed to showcase
-/// MaterialX OpenPBR metallic & clearcoat reflections.
-fn eval_hdr_studio_env(dir: Vec3, roughness: f32) -> [f32; 3] {
-    let up = (dir[1] * 0.5 + 0.5).clamp(0.0, 1.0);
-    let ground = [0.035, 0.042, 0.065];
-    let horizon = [0.16, 0.20, 0.30];
-    let zenith = [0.28, 0.40, 0.66];
-
-    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
-        [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-        ]
-    };
-    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
-        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-
-    let sky0 = lerp3(ground, horizon, smoothstep(0.0, 0.52, up));
-    let mut col = lerp3(sky0, zenith, smoothstep(0.48, 1.0, up));
-
-    // Roughness blurs the studio softboxes via wider lobe exponents & energy-conserving amplitude.
-    let r = roughness.clamp(0.0, 1.0);
-    let exp_hi = 64.0 * (1.0 - r).powi(2) + 2.5;
-    let exp_mid = 28.0 * (1.0 - r).powi(2) + 1.8;
-    let gain_hi = 2.8 * (1.0 - 0.72 * r);
-    let gain_mid = 1.9 * (1.0 - 0.65 * r);
-
-    // 1. Warm overhead studio key softbox
-    let key_dir = vec3_norm([0.42, 0.78, 0.46]);
-    let key = vec3_dot(dir, key_dir).max(0.0).powf(exp_hi) * gain_hi;
-    col[0] += 1.25 * key;
-    col[1] += 1.12 * key;
-    col[2] += 0.96 * key;
-
-    // 2. Cool electric-blue side rim strip
-    let rim_dir = vec3_norm([-0.78, 0.24, 0.58]);
-    let rim = vec3_dot(dir, rim_dir).max(0.0).powf(exp_mid) * gain_mid;
-    col[0] += 0.36 * rim;
-    col[1] += 0.74 * rim;
-    col[2] += 1.35 * rim;
-
-    // 3. Subtle warm amber back-kicker
-    let back_dir = vec3_norm([0.25, 0.18, -0.95]);
-    let back = vec3_dot(dir, back_dir).max(0.0).powf(exp_mid) * (gain_mid * 0.7);
-    col[0] += 1.15 * back;
-    col[1] += 0.68 * back;
-    col[2] += 0.32 * back;
-
-    col
+    norm3(raw)
 }
 
 #[inline]
 fn radical_inverse_vdc(mut bits: u32) -> f32 {
     bits = bits.rotate_right(16);
-    bits = ((bits & 0x5555_5555) << 1) | ((bits & 0xAAAA_AAAA) >> 1);
-    bits = ((bits & 0x3333_3333) << 2) | ((bits & 0xCCCC_CCCC) >> 2);
-    bits = ((bits & 0x0F0F_0F0F) << 4) | ((bits & 0xF0F0_F0F0) >> 4);
-    bits = ((bits & 0x00FF_00FF) << 8) | ((bits & 0xFF00_FF00) >> 8);
+    bits = ((bits & 0x5555_5555) << 1) | ((bits & 0xaaaa_aaaa) >> 1);
+    bits = ((bits & 0x3333_3333) << 2) | ((bits & 0xcccc_cccc) >> 2);
+    bits = ((bits & 0x0f0f_0f0f) << 4) | ((bits & 0xf0f0_f0f0) >> 4);
+    bits = ((bits & 0x00ff_00ff) << 8) | ((bits & 0xff00_ff00) >> 8);
     (bits as f32) * 2.328_306_4e-10
 }
 
-fn integrate_brdf_ggx(n_dot_v: f32, roughness: f32) -> (f32, f32) {
-    let v = [(1.0 - n_dot_v * n_dot_v).max(0.0).sqrt(), 0.0, n_dot_v];
+#[inline]
+fn importance_sample_ggx(xi_x: f32, xi_y: f32, n: [f32; 3], roughness: f32) -> [f32; 3] {
     let a = roughness * roughness;
-    let k = (a) * 0.5;
+    let phi = 2.0 * PI * xi_x;
+    let cos_theta = ((1.0 - xi_y) / (1.0 + (a * a - 1.0) * xi_y)).max(0.0).sqrt();
+    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+    let h_tan = [phi.cos() * sin_theta, phi.sin() * sin_theta, cos_theta];
+    let up = if n[2].abs() < 0.999 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let tangent = norm3(cross3(up, n));
+    let bitangent = cross3(n, tangent);
+    norm3([
+        tangent[0] * h_tan[0] + bitangent[0] * h_tan[1] + n[0] * h_tan[2],
+        tangent[1] * h_tan[0] + bitangent[1] * h_tan[1] + n[1] * h_tan[2],
+        tangent[2] * h_tan[0] + bitangent[2] * h_tan[1] + n[2] * h_tan[2],
+    ])
+}
 
-    let g_schlick = |ndotx: f32| -> f32 { ndotx / (ndotx * (1.0 - k) + k).max(1e-5) };
+#[inline]
+fn g_smith_ibl(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    let k = (roughness * roughness) * 0.5;
+    let gv = n_dot_v / (n_dot_v * (1.0 - k) + k).max(1e-5);
+    let gl = n_dot_l / (n_dot_l * (1.0 - k) + k).max(1e-5);
+    gv * gl
+}
 
+fn integrate_brdf(n_dot_v: f32, roughness: f32) -> (f32, f32) {
+    let v = [(1.0 - n_dot_v * n_dot_v).max(0.0).sqrt(), 0.0, n_dot_v];
+    let n = [0.0, 0.0, 1.0];
+    let mut a = 0.0f32;
+    let mut b = 0.0f32;
     const SAMPLES: u32 = 64;
-    let mut scale = 0.0f32;
-    let mut bias = 0.0f32;
-
     for i in 0..SAMPLES {
-        let xi1 = i as f32 / SAMPLES as f32;
-        let xi2 = radical_inverse_vdc(i);
-
-        let phi = 2.0 * PI * xi1;
-        let cos_theta = ((1.0 - xi2) / (1.0 + (a * a - 1.0) * xi2)).max(0.0).sqrt();
-        let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-        let h = [phi.cos() * sin_theta, phi.sin() * sin_theta, cos_theta];
-
-        let v_dot_h = (v[0] * h[0] + v[1] * h[1] + v[2] * h[2]).max(0.0);
-        let l_z = 2.0 * v_dot_h * h[2] - v[2];
-        if l_z > 0.0 {
-            let g = g_schlick(n_dot_v) * g_schlick(l_z);
-            let g_vis = (g * v_dot_h) / (h[2] * n_dot_v).max(1e-5);
+        let xi_x = i as f32 / SAMPLES as f32;
+        let xi_y = radical_inverse_vdc(i);
+        let h = importance_sample_ggx(xi_x, xi_y, n, roughness);
+        let v_dot_h = dot3(v, h).max(0.0);
+        let l = [2.0 * v_dot_h * h[0] - v[0], 2.0 * v_dot_h * h[1] - v[1], 2.0 * v_dot_h * h[2] - v[2]];
+        let n_dot_l = l[2].max(0.0);
+        let n_dot_h = h[2].max(0.0);
+        if n_dot_l > 0.0 {
+            let g = g_smith_ibl(n_dot_v, n_dot_l, roughness);
+            let g_vis = (g * v_dot_h) / (n_dot_h * n_dot_v).max(1e-5);
             let fc = (1.0 - v_dot_h).powi(5);
-            scale += (1.0 - fc) * g_vis;
-            bias += fc * g_vis;
+            a += (1.0 - fc) * g_vis;
+            b += fc * g_vis;
         }
     }
+    (a / SAMPLES as f32, b / SAMPLES as f32)
+}
 
-    (scale / SAMPLES as f32, bias / SAMPLES as f32)
+fn generate_env_mip(mip: u32) -> EnvMipLevel {
+    let size = (ENV_BASE_SIZE >> mip).max(1);
+    let roughness = mip as f32 / (ENV_MIP_LEVELS - 1) as f32;
+    let samples: u32 = if mip == 0 { 1 } else { 32 };
+    let mut faces = vec![0u16; (6 * size * size * 4) as usize];
+    for face in 0..6u32 {
+        for y in 0..size {
+            let v = ((y as f32 + 0.5) / size as f32) * 2.0 - 1.0;
+            for x in 0..size {
+                let u = ((x as f32 + 0.5) / size as f32) * 2.0 - 1.0;
+                let n = cubemap_dir(face, u, v);
+                let col = if samples == 1 {
+                    sample_hdr_sky(n)
+                } else {
+                    let mut acc = [0.0f32; 3];
+                    let mut total_w = 0.0f32;
+                    for i in 0..samples {
+                        let xi_x = i as f32 / samples as f32;
+                        let xi_y = radical_inverse_vdc(i);
+                        let h = importance_sample_ggx(xi_x, xi_y, n, roughness);
+                        let n_dot_h = dot3(n, h);
+                        let l = norm3([
+                            2.0 * n_dot_h * h[0] - n[0],
+                            2.0 * n_dot_h * h[1] - n[1],
+                            2.0 * n_dot_h * h[2] - n[2],
+                        ]);
+                        let w = dot3(n, l).max(0.0);
+                        if w > 0.0 {
+                            let c = sample_hdr_sky(l);
+                            acc[0] += c[0] * w;
+                            acc[1] += c[1] * w;
+                            acc[2] += c[2] * w;
+                            total_w += w;
+                        }
+                    }
+                    let inv = 1.0 / total_w.max(1e-5);
+                    [acc[0] * inv, acc[1] * inv, acc[2] * inv]
+                };
+                let idx = (((face * size + y) * size + x) * 4) as usize;
+                faces[idx] = f32_to_f16(col[0]);
+                faces[idx + 1] = f32_to_f16(col[1]);
+                faces[idx + 2] = f32_to_f16(col[2]);
+                faces[idx + 3] = f32_to_f16(1.0);
+            }
+        }
+    }
+    EnvMipLevel {
+        size,
+        faces_rgba16f: faces,
+    }
 }
 
 pub fn generate_studio_ibl() -> IblAssets {
-    let _span = tracing::debug_span!("generate_studio_ibl").entered();
-    const ENV_SIZE: u32 = 64;
-    const MIP_COUNT: u32 = 6; // 64, 32, 16, 8, 4, 2
-    const BRDF_SIZE: u32 = 64;
+    std::thread::scope(|s| {
+        let mip_handles: Vec<_> = (0..ENV_MIP_LEVELS)
+            .map(|mip| s.spawn(move || generate_env_mip(mip)))
+            .collect();
 
-    let mut env_mips = Vec::with_capacity(MIP_COUNT as usize);
-    for mip in 0..MIP_COUNT {
-        let size = (ENV_SIZE >> mip).max(1);
-        let roughness = mip as f32 / (MIP_COUNT - 1) as f32;
-        let mut faces_rgba16f = Vec::with_capacity((6 * size * size * 4) as usize);
-
-        for face in 0..6 {
-            for y in 0..size {
-                let v = ((y as f32 + 0.5) / size as f32) * 2.0 - 1.0;
-                for x in 0..size {
-                    let u = ((x as f32 + 0.5) / size as f32) * 2.0 - 1.0;
-                    let dir = cube_dir(face, u, v);
-                    let rgb = eval_hdr_studio_env(dir, roughness);
-                    faces_rgba16f.push(f32_to_f16(rgb[0]));
-                    faces_rgba16f.push(f32_to_f16(rgb[1]));
-                    faces_rgba16f.push(f32_to_f16(rgb[2]));
-                    faces_rgba16f.push(f32_to_f16(1.0));
+        let brdf_handle = s.spawn(|| {
+            let mut brdf_rg16f = vec![0u16; (BRDF_LUT_SIZE * BRDF_LUT_SIZE * 2) as usize];
+            for y in 0..BRDF_LUT_SIZE {
+                let roughness = ((y as f32 + 0.5) / BRDF_LUT_SIZE as f32).max(0.02);
+                for x in 0..BRDF_LUT_SIZE {
+                    let n_dot_v = ((x as f32 + 0.5) / BRDF_LUT_SIZE as f32).max(0.01);
+                    let (scale, bias) = integrate_brdf(n_dot_v, roughness);
+                    let idx = ((y * BRDF_LUT_SIZE + x) * 2) as usize;
+                    brdf_rg16f[idx] = f32_to_f16(scale);
+                    brdf_rg16f[idx + 1] = f32_to_f16(bias);
                 }
             }
-        }
-        env_mips.push(CubeMip {
-            size,
-            faces_rgba16f,
+            brdf_rg16f
         });
-    }
 
-    let mut brdf_rg16f = Vec::with_capacity((BRDF_SIZE * BRDF_SIZE * 2) as usize);
-    for y in 0..BRDF_SIZE {
-        let roughness = ((y as f32 + 0.5) / BRDF_SIZE as f32).max(0.02);
-        for x in 0..BRDF_SIZE {
-            let n_dot_v = ((x as f32 + 0.5) / BRDF_SIZE as f32).max(0.01);
-            let (s, b) = integrate_brdf_ggx(n_dot_v, roughness);
-            brdf_rg16f.push(f32_to_f16(s));
-            brdf_rg16f.push(f32_to_f16(b));
+        let env_mips = mip_handles
+            .into_iter()
+            .map(|h| h.join().expect("IBL mip worker panicked"))
+            .collect();
+        let brdf_rg16f = brdf_handle.join().expect("BRDF LUT worker panicked");
+
+        IblAssets {
+            env_mips,
+            env_size: ENV_BASE_SIZE,
+            brdf_rg16f,
+            brdf_size: BRDF_LUT_SIZE,
         }
-    }
-
-    IblAssets {
-        env_size: ENV_SIZE,
-        env_mips,
-        brdf_size: BRDF_SIZE,
-        brdf_rg16f,
-    }
+    })
 }
