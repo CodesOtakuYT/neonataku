@@ -657,7 +657,7 @@ fn generate_beveled_cube(half_extent: f32, bevel_radius: f32, subdiv: usize) -> 
 }
 
 /// Generates a smooth UV sphere with analytical normals & tangents.
-fn generate_uv_sphere(radius: f32, slices: usize, stacks: usize) -> (Vec<Vertex>, Vec<u32>) {
+pub fn generate_uv_sphere(radius: f32, slices: usize, stacks: usize) -> (Vec<Vertex>, Vec<u32>) {
     let mut verts = Vec::with_capacity((slices + 1) * (stacks + 1));
     let mut indices = Vec::with_capacity(slices * stacks * 6);
 
