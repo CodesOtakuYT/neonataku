@@ -1,75 +1,7 @@
 // Vulkan 1.4 100% GPU-Driven Compute Kinematics + Frustum Culling + LOD Selection Shader
 // Supports both glTF 2.0/2.1 multi-material scenes and 16K procedural galaxy scenes!
 
-struct MeshAsset
-{
-    uint meshlet_offset;
-    uint meshlet_count;
-    uint _pad0;
-    uint _pad1;
-    float4 bound_center_radius;
-};
-
-struct OrbitSeed
-{
-    float4 orbit_params;     // x=radius, y=orbit_speed, z=initial_angle, w=vertical_amp
-    float4 transform_params; // x=base_y, y=scale, z=spin_y, w=spin_x
-    float4 tint_roughness;   // rgb=albedo tint, w=roughness scale
-    float4 material_mesh;    // x=material_id, y=asset_lod0_idx, z=has_lod1 (0|1), w=shader_idx (2|3)
-};
-
-struct DrawData
-{
-    column_major float4x4 mvp;
-    column_major float4x4 model;
-    float4 tint_roughness;
-    float4 metal_params;
-    uint meshlet_offset;
-    uint meshlet_count;
-    uint instance_id;
-    uint material_id;
-};
-
-struct DgcMeshDrawCommand
-{
-    uint frag_shader_idx;
-    uint task_shader_idx;
-    uint mesh_shader_idx;
-    uint _pad_exec;
-    uint64_t draw_data_bda;
-    uint64_t globals_bda;
-    uint dispatch_x;
-    uint dispatch_y;
-    uint dispatch_z;
-    uint _pad_end;
-};
-
-struct SceneGlobals
-{
-    column_major float4x4 view_proj;
-    float4 frustum_planes[6];
-    float4 camera_pos_time;
-    OrbitSeed* seeds;
-    MeshAsset* meshes;
-    DgcMeshDrawCommand* out_cmds;
-    uint* out_draw_count;
-    DrawData* out_draw_data;
-    uint64_t materials_bda;
-    uint64_t vertices_bda;
-    uint64_t meshlets_bda;
-    uint64_t meshlet_verts_bda;
-    uint64_t meshlet_tris_bda;
-    uint instance_count;
-    uint forced_shader_idx;
-    uint debug_mode;
-    uint sampler_desc_idx;
-};
-
-struct CullPushConstants
-{
-    SceneGlobals* globals;
-    uint64_t globals_bda;
-};
+#include "common.slang"
 
 [[vk::push_constant]]
 CullPushConstants pc;

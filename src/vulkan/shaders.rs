@@ -1,0 +1,268 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use jay_ash::{Instance, ext, vk};
+
+use super::{
+    CULL_SPV, FRAG_DEBUG_SPV, FRAG_HOLO_SPV, FRAG_OPENPBR_SPV, MESH_SPV, SHADER_CACHE_DIR,
+    TASK_SPV,
+};
+
+pub(super) fn fnv1a_hash(chunks: &[&[u8]]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in chunks {
+        for &byte in *chunk {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+
+pub(super) struct SceneShaders {
+    pub(super) cull: vk::ShaderEXT,
+    pub(super) task: vk::ShaderEXT,
+    pub(super) mesh: vk::ShaderEXT,
+    pub(super) frag_openpbr: vk::ShaderEXT,
+    pub(super) frag_holo: vk::ShaderEXT,
+    pub(super) frag_debug: vk::ShaderEXT,
+}
+
+
+pub(super) fn create_or_load_scene_shaders(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+    shader_object: &ext::shader_object::Device,
+) -> Result<SceneShaders, String> {
+    let start = Instant::now();
+
+    let mut so_props = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
+    let core_props = {
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut so_props);
+        unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
+        props2.properties
+    };
+
+    let cache_hash = fnv1a_hash(&[
+        &core_props.vendor_id.to_le_bytes(),
+        &core_props.device_id.to_le_bytes(),
+        &core_props.driver_version.to_le_bytes(),
+        &so_props.shader_binary_uuid,
+        &so_props.shader_binary_version.to_le_bytes(),
+        CULL_SPV,
+        TASK_SPV,
+        MESH_SPV,
+        FRAG_OPENPBR_SPV,
+        FRAG_HOLO_SPV,
+        FRAG_DEBUG_SPV,
+    ]);
+
+    let cache_dir = PathBuf::from(SHADER_CACHE_DIR);
+    let names = ["cull", "task", "mesh", "openpbr", "holo", "debug"];
+    let paths: [PathBuf; 6] =
+        std::array::from_fn(|i| cache_dir.join(format!("scene_{cache_hash:016x}.{}.bin", names[i])));
+
+    let comp_flags = vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
+    let ind_flags =
+        vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP | vk::ShaderCreateFlagsEXT::INDIRECT_BINDABLE;
+
+    let cached_bins: Option<Vec<Vec<u8>>> = paths.iter().map(fs::read).collect::<Result<_, _>>().ok();
+    if let Some(bins) = cached_bins {
+        let infos = [
+            vk::ShaderCreateInfoEXT::default()
+                .flags(comp_flags)
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .next_stage(vk::ShaderStageFlags::empty())
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&bins[0])
+                .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(ind_flags)
+                .stage(vk::ShaderStageFlags::TASK_EXT)
+                .next_stage(vk::ShaderStageFlags::MESH_EXT)
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&bins[1])
+                .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(ind_flags)
+                .stage(vk::ShaderStageFlags::MESH_EXT)
+                .next_stage(vk::ShaderStageFlags::FRAGMENT)
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&bins[2])
+                .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(ind_flags)
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .next_stage(vk::ShaderStageFlags::empty())
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&bins[3])
+                .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(ind_flags)
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .next_stage(vk::ShaderStageFlags::empty())
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&bins[4])
+                .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(ind_flags)
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .next_stage(vk::ShaderStageFlags::empty())
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&bins[5])
+                .name(c"main"),
+        ];
+
+        match unsafe { shader_object.create_shaders(&infos, None) } {
+            Ok(s) => {
+                let total_bin_bytes: usize = bins.iter().map(Vec::len).sum();
+                tracing::info!(
+                    cache_hit = true,
+                    shader_count = 6,
+                    shader_load_ms = format_args!("{:.3}", start.elapsed().as_secs_f64() * 1_000.0),
+                    total_binary_bytes = total_bin_bytes,
+                    "Loaded 6 native Shader Objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
+                );
+                return Ok(SceneShaders {
+                    cull: s[0],
+                    task: s[1],
+                    mesh: s[2],
+                    frag_openpbr: s[3],
+                    frag_holo: s[4],
+                    frag_debug: s[5],
+                });
+            }
+            Err((partial, err)) => {
+                for sh in partial {
+                    if sh != vk::ShaderEXT::null() {
+                        unsafe { shader_object.destroy_shader(sh, None) };
+                    }
+                }
+                tracing::warn!(?err, "Cached shader binaries rejected; recompiling from Slang SPIR-V");
+            }
+        }
+    }
+
+    // Compile linked Task + Mesh together, and independent Compute + 3 Fragment shaders so
+    // `VkIndirectExecutionSetEXT` can freely swap Fragment shaders per-draw.
+    let link_ind_flags = vk::ShaderCreateFlagsEXT::LINK_STAGE | ind_flags;
+    let task_mesh = unsafe {
+        shader_object.create_shaders(
+            &[
+                vk::ShaderCreateInfoEXT::default()
+                    .flags(link_ind_flags)
+                    .stage(vk::ShaderStageFlags::TASK_EXT)
+                    .next_stage(vk::ShaderStageFlags::MESH_EXT)
+                    .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+                    .code(TASK_SPV)
+                    .name(c"main"),
+                vk::ShaderCreateInfoEXT::default()
+                    .flags(link_ind_flags)
+                    .stage(vk::ShaderStageFlags::MESH_EXT)
+                    .next_stage(vk::ShaderStageFlags::FRAGMENT)
+                    .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+                    .code(MESH_SPV)
+                    .name(c"main"),
+            ],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("vkCreateShadersEXT(TASK+MESH) failed: {e:?}"))?;
+
+    let singles = unsafe {
+        shader_object.create_shaders(
+            &[
+                vk::ShaderCreateInfoEXT::default()
+                    .flags(comp_flags)
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .next_stage(vk::ShaderStageFlags::empty())
+                    .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+                    .code(CULL_SPV)
+                    .name(c"main"),
+                vk::ShaderCreateInfoEXT::default()
+                    .flags(ind_flags)
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .next_stage(vk::ShaderStageFlags::empty())
+                    .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+                    .code(FRAG_OPENPBR_SPV)
+                    .name(c"main"),
+                vk::ShaderCreateInfoEXT::default()
+                    .flags(ind_flags)
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .next_stage(vk::ShaderStageFlags::empty())
+                    .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+                    .code(FRAG_HOLO_SPV)
+                    .name(c"main"),
+                vk::ShaderCreateInfoEXT::default()
+                    .flags(ind_flags)
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .next_stage(vk::ShaderStageFlags::empty())
+                    .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+                    .code(FRAG_DEBUG_SPV)
+                    .name(c"main"),
+            ],
+            None,
+        )
+    }
+    .map_err(|(_, e)| {
+        unsafe {
+            shader_object.destroy_shader(task_mesh[0], None);
+            shader_object.destroy_shader(task_mesh[1], None);
+        }
+        format!("vkCreateShadersEXT(COMPUTE+FRAGS) failed: {e:?}")
+    })?;
+
+    let out = SceneShaders {
+        cull: singles[0],
+        task: task_mesh[0],
+        mesh: task_mesh[1],
+        frag_openpbr: singles[1],
+        frag_holo: singles[2],
+        frag_debug: singles[3],
+    };
+
+    let all_handles = [
+        out.cull,
+        out.task,
+        out.mesh,
+        out.frag_openpbr,
+        out.frag_holo,
+        out.frag_debug,
+    ];
+    let mut total_bin_bytes = 0usize;
+    if fs::create_dir_all(&cache_dir).is_ok() {
+        for (i, &sh) in all_handles.iter().enumerate() {
+            if let Ok(bin) = unsafe { shader_object.get_shader_binary_data(sh) } {
+                total_bin_bytes += bin.len();
+                let _ = fs::write(&paths[i], &bin);
+            }
+        }
+    }
+
+    tracing::info!(
+        cache_hit = false,
+        shader_count = 6,
+        shader_load_ms = format_args!("{:.3}", start.elapsed().as_secs_f64() * 1_000.0),
+        total_binary_bytes = total_bin_bytes,
+        "Compiled 6 Slang SPIR-V 1.6 Shader Objects and saved native binaries"
+    );
+
+    Ok(out)
+}
+
+pub(super) unsafe fn destroy_scene_shaders(
+    shader_object: &ext::shader_object::Device,
+    shaders: &SceneShaders,
+) {
+    unsafe {
+        shader_object.destroy_shader(shaders.frag_debug, None);
+        shader_object.destroy_shader(shaders.frag_holo, None);
+        shader_object.destroy_shader(shaders.frag_openpbr, None);
+        shader_object.destroy_shader(shaders.mesh, None);
+        shader_object.destroy_shader(shaders.task, None);
+        shader_object.destroy_shader(shaders.cull, None);
+    }
+}
+

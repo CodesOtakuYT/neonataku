@@ -4,6 +4,7 @@ mod ibl;
 mod math;
 mod mesh;
 mod observability;
+mod scene;
 mod texture;
 mod vulkan;
 

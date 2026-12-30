@@ -1,70 +1,9 @@
 // Vulkan 1.4 Holographic Tech-Accent Fragment Shader (IndirectExecutionSetEXT slot 3)
 
-struct MaterialGpu
-{
-    float4 base_color_factor;
-    float4 emissive_roughness;
-    float4 metallic_coat_normal_ao;
-    uint albedo_tex_idx;
-    uint mr_tex_idx;
-    uint normal_tex_idx;
-    uint emissive_ao_packed;
-};
-
-struct DrawData
-{
-    column_major float4x4 mvp;
-    column_major float4x4 model;
-    float4 tint_roughness;
-    float4 metal_params;
-    uint meshlet_offset;
-    uint meshlet_count;
-    uint instance_id;
-    uint material_id;
-};
-
-struct SceneGlobals
-{
-    column_major float4x4 view_proj;
-    float4 frustum_planes[6];
-    float4 camera_pos_time;
-    uint64_t seeds_bda;
-    uint64_t meshes_bda;
-    uint64_t out_cmds_bda;
-    uint64_t out_draw_count_bda;
-    uint64_t out_draw_data_bda;
-    MaterialGpu* materials;
-    uint64_t vertices_bda;
-    uint64_t meshlets_bda;
-    uint64_t meshlet_verts_bda;
-    uint64_t meshlet_tris_bda;
-    uint instance_count;
-    uint forced_shader_idx;
-    uint debug_mode;
-    uint sampler_desc_idx;
-};
-
-struct DrawRefPushData
-{
-    DrawData* draw;
-    SceneGlobals* globals;
-};
+#include "common.slang"
 
 [[vk::push_constant]]
 DrawRefPushData pc;
-
-struct VertexData
-{
-    float4 SV_Position : SV_Position;
-    [[vk::location(0)]] float3 normalWorld : NORMAL0;
-    [[vk::location(1)]] float3 tangentWorld : TANGENT0;
-    [[vk::location(2)]] float3 bitangentWorld : BINORMAL0;
-    [[vk::location(3)]] float3 positionWorld : POSITION1;
-    [[vk::location(4)]] float2 texcoord_0 : TEXCOORD0;
-    [[vk::location(5)]] float3 color : COLOR0;
-    [[vk::location(6)]] nointerpolation uint meshlet_id : TEXCOORD1;
-    [[vk::location(7)]] nointerpolation uint instance_id : TEXCOORD2;
-};
 
 float3 aces_filmic(float3 x)
 {

@@ -1,62 +1,9 @@
 // Vulkan 1.4 Task (Amplification) Shader — 16-byte BDA PushData + Per-Meshlet Frustum & Cone Culling
 
-struct Meshlet
-{
-    uint vertex_offset;
-    uint vertex_count;
-    uint triangle_offset;
-    uint triangle_count;
-    float4 bound_center_radius;
-    float4 cone_apex_pad;
-    float4 cone_axis_cutoff;
-};
-
-struct DrawData
-{
-    column_major float4x4 mvp;
-    column_major float4x4 model;
-    float4 tint_roughness;
-    float4 metal_params;
-    uint meshlet_offset;
-    uint meshlet_count;
-    uint instance_id;
-    uint _pad0;
-};
-
-struct SceneGlobals
-{
-    column_major float4x4 view_proj;
-    float4 frustum_planes[6];
-    float4 camera_pos_time;
-    uint64_t seeds_bda;
-    uint64_t meshes_bda;
-    uint64_t out_cmds_bda;
-    uint64_t out_draw_count_bda;
-    uint64_t out_draw_data_bda;
-    uint64_t materials_bda;
-    uint64_t vertices_bda;
-    Meshlet* meshlets;
-    uint64_t meshlet_verts_bda;
-    uint64_t meshlet_tris_bda;
-    uint instance_count;
-    uint forced_shader_idx;
-    uint debug_mode;
-    uint sampler_desc_idx;
-};
-
-struct DrawRefPushData
-{
-    DrawData* draw;
-    SceneGlobals* globals;
-};
+#include "common.slang"
 
 [[vk::push_constant]]
 DrawRefPushData pc;
-
-struct TaskPayload
-{
-    uint meshlet_indices[32];
-};
 
 groupshared TaskPayload s_payload;
 

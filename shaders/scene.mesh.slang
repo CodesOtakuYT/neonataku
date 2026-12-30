@@ -1,88 +1,9 @@
 // Vulkan 1.4 Mesh Shader — 16-byte BDA PushData + Raw 64-bit BDA Meshlet Vertex/8-bit Index Pulling
 
-struct Vertex
-{
-    float3 position;
-    float _pad0;
-    float3 normal;
-    float _pad1;
-    float3 tangent;
-    float _pad2;
-    float2 uv;
-    float2 _pad3;
-    float4 color;
-};
-
-struct Meshlet
-{
-    uint vertex_offset;
-    uint vertex_count;
-    uint triangle_offset;
-    uint triangle_count;
-    float4 bound_center_radius;
-    float4 cone_apex_pad;
-    float4 cone_axis_cutoff;
-};
-
-struct DrawData
-{
-    column_major float4x4 mvp;
-    column_major float4x4 model;
-    float4 tint_roughness;
-    float4 metal_params;
-    uint meshlet_offset;
-    uint meshlet_count;
-    uint instance_id;
-    uint _pad0;
-};
-
-struct SceneGlobals
-{
-    column_major float4x4 view_proj;
-    float4 frustum_planes[6];
-    float4 camera_pos_time;
-    uint64_t seeds_bda;
-    uint64_t meshes_bda;
-    uint64_t out_cmds_bda;
-    uint64_t out_draw_count_bda;
-    uint64_t out_draw_data_bda;
-    uint64_t materials_bda;
-    Vertex* vertices;
-    Meshlet* meshlets;
-    uint* meshlet_verts;
-    uint8_t* meshlet_tris;
-    uint instance_count;
-    uint forced_shader_idx;
-    uint debug_mode;
-    uint sampler_desc_idx;
-};
-
-struct DrawRefPushData
-{
-    DrawData* draw;
-    SceneGlobals* globals;
-};
+#include "common.slang"
 
 [[vk::push_constant]]
 DrawRefPushData pc;
-
-struct TaskPayload
-{
-    uint meshlet_indices[32];
-};
-
-struct VertexData
-{
-    float4 SV_Position : SV_Position;
-    [[vk::location(0)]] float3 normalWorld : NORMAL0;
-    [[vk::location(1)]] float3 tangentWorld : TANGENT0;
-    [[vk::location(2)]] float3 bitangentWorld : BINORMAL0;
-    [[vk::location(3)]] float3 positionWorld : POSITION1;
-    [[vk::location(4)]] float2 texcoord_0 : TEXCOORD0;
-    [[vk::location(5)]] float3 color : COLOR0;
-    [[vk::location(6)]] nointerpolation uint meshlet_id : TEXCOORD1;
-    [[vk::location(7)]] nointerpolation uint instance_id : TEXCOORD2;
-};
 
 [shader("mesh")]
 [outputtopology("triangle")]
