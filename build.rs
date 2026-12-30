@@ -40,6 +40,6 @@ fn compile_glsl(src_path: &str, out_name: &str, stage: ShaderStage) {
 }
 
 fn main() {
-    compile_glsl("shaders/triangle.vert", "triangle.vert.spv", ShaderStage::Vertex);
-    compile_glsl("shaders/triangle.frag", "triangle.frag.spv", ShaderStage::Fragment);
+    compile_glsl("shaders/cube.vert", "cube.vert.spv", ShaderStage::Vertex);
+    compile_glsl("shaders/cube.frag", "cube.frag.spv", ShaderStage::Fragment);
 }

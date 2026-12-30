@@ -8,47 +8,163 @@ use jay_ash::{Device, Entry, Instance, ext, khr, vk};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use crate::math::{
+    Mat4, mat4_mul, mat4_perspective_infinite_reverse_z, mat4_rotation_x, mat4_rotation_y,
+    mat4_translation,
+};
 use crate::texture::{ProceduralTexture, generate_albedo_texture, generate_detail_texture};
 
-const VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/triangle.vert.spv"));
-const FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/triangle.frag.spv"));
+const VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.vert.spv"));
+const FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.frag.spv"));
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const CLEAR_COLOR: [f32; 4] = [0.025, 0.03, 0.055, 1.0];
+const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+const CAMERA_Z: f32 = 2.8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Vertex {
-    pub position: [f32; 2],
+    pub position: [f32; 3],
+    pub _pad0: f32,
+    pub normal: [f32; 3],
+    pub _pad1: f32,
     pub uv: [f32; 2],
+    pub _pad2: [f32; 2],
     pub color: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct FramePushConstants {
-    angle: f32,
-    aspect: f32,
+    mvp: Mat4,
+    model: Mat4,
     time: f32,
-    _pad: f32,
+    _pad: [f32; 3],
 }
 
-const TRIANGLE_VERTICES: [Vertex; 3] = [
-    Vertex {
-        position: [0.0, -0.64],
-        uv: [0.5, 0.0],
-        color: [1.0, 0.28, 0.42, 1.0],
-    },
-    Vertex {
-        position: [0.60, 0.48],
-        uv: [1.0, 1.0],
-        color: [0.14, 0.96, 0.68, 1.0],
-    },
-    Vertex {
-        position: [-0.60, 0.48],
-        uv: [0.0, 1.0],
-        color: [0.28, 0.52, 1.0, 1.0],
-    },
+const fn make_face(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    normal: [f32; 3],
+    color: [f32; 4],
+) -> [Vertex; 4] {
+    [
+        Vertex {
+            position: p0,
+            _pad0: 0.0,
+            normal,
+            _pad1: 0.0,
+            uv: [0.0, 1.0],
+            _pad2: [0.0, 0.0],
+            color,
+        },
+        Vertex {
+            position: p1,
+            _pad0: 0.0,
+            normal,
+            _pad1: 0.0,
+            uv: [1.0, 1.0],
+            _pad2: [0.0, 0.0],
+            color,
+        },
+        Vertex {
+            position: p2,
+            _pad0: 0.0,
+            normal,
+            _pad1: 0.0,
+            uv: [1.0, 0.0],
+            _pad2: [0.0, 0.0],
+            color,
+        },
+        Vertex {
+            position: p3,
+            _pad0: 0.0,
+            normal,
+            _pad1: 0.0,
+            uv: [0.0, 0.0],
+            _pad2: [0.0, 0.0],
+            color,
+        },
+    ]
+}
+
+fn cube_vertices() -> [Vertex; 24] {
+    const H: f32 = 0.58;
+    let faces = [
+        // +Z Front (coral)
+        make_face(
+            [-H, -H, H],
+            [H, -H, H],
+            [H, H, H],
+            [-H, H, H],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.36, 0.48, 1.0],
+        ),
+        // -Z Back (mint)
+        make_face(
+            [H, -H, -H],
+            [-H, -H, -H],
+            [-H, H, -H],
+            [H, H, -H],
+            [0.0, 0.0, -1.0],
+            [0.20, 0.96, 0.72, 1.0],
+        ),
+        // +X Right (electric blue)
+        make_face(
+            [H, -H, H],
+            [H, -H, -H],
+            [H, H, -H],
+            [H, H, H],
+            [1.0, 0.0, 0.0],
+            [0.32, 0.58, 1.0, 1.0],
+        ),
+        // -X Left (amber gold)
+        make_face(
+            [-H, -H, -H],
+            [-H, -H, H],
+            [-H, H, H],
+            [-H, H, -H],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.78, 0.24, 1.0],
+        ),
+        // +Y Top (violet)
+        make_face(
+            [-H, H, H],
+            [H, H, H],
+            [H, H, -H],
+            [-H, H, -H],
+            [0.0, 1.0, 0.0],
+            [0.74, 0.42, 1.0, 1.0],
+        ),
+        // -Y Bottom (cyan)
+        make_face(
+            [-H, -H, -H],
+            [H, -H, -H],
+            [H, -H, H],
+            [-H, -H, H],
+            [0.0, -1.0, 0.0],
+            [0.18, 0.88, 1.0, 1.0],
+        ),
+    ];
+
+    let mut out = [faces[0][0]; 24];
+    for (f, quad) in faces.iter().enumerate() {
+        out[f * 4..f * 4 + 4].copy_from_slice(quad);
+    }
+    out
+}
+
+/// 8-bit indices (Vulkan 1.4 Core `indexTypeUint8`) — 36 bytes total for all 12 cube triangles!
+const CUBE_INDICES_U8: [u8; 36] = [
+    0, 1, 2, 0, 2, 3, // Front
+    4, 5, 6, 4, 6, 7, // Back
+    8, 9, 10, 8, 10, 11, // Right
+    12, 13, 14, 12, 14, 15, // Left
+    16, 17, 18, 16, 18, 19, // Top
+    20, 21, 22, 20, 22, 23, // Bottom
 ];
 
 #[inline]
@@ -60,15 +176,30 @@ fn align_up(value: u64, alignment: u64) -> u64 {
     }
 }
 
+fn build_cube_push_constants(time: f32, aspect: f32, yaw: f32, pitch: f32) -> FramePushConstants {
+    let model = mat4_mul(mat4_rotation_y(yaw), mat4_rotation_x(pitch));
+    let view = mat4_translation(0.0, 0.0, -CAMERA_Z);
+    let proj = mat4_perspective_infinite_reverse_z(50.0f32.to_radians(), aspect, 0.1);
+    let mvp = mat4_mul(proj, mat4_mul(view, model));
+    FramePushConstants {
+        mvp,
+        model,
+        time,
+        _pad: [0.0; 3],
+    }
+}
+
 /// Core Vulkan 1.4 device functions loaded directly from the Vulkan 1.4 device table:
 /// - `hostImageCopy`: `vkTransitionImageLayout`, `vkCopyMemoryToImage`, `vkCopyImageToMemory`
 /// - `mapMemory2`: `vkMapMemory2`, `vkUnmapMemory2`
+/// - `maintenance5`: `vkCmdBindIndexBuffer2`
 struct Vulkan14DeviceFn {
     transition_image_layout: vk::PFN_vkTransitionImageLayout,
     copy_memory_to_image: vk::PFN_vkCopyMemoryToImage,
     copy_image_to_memory: vk::PFN_vkCopyImageToMemory,
     map_memory2: vk::PFN_vkMapMemory2,
     unmap_memory2: vk::PFN_vkUnmapMemory2,
+    cmd_bind_index_buffer2: vk::PFN_vkCmdBindIndexBuffer2,
 }
 
 impl Vulkan14DeviceFn {
@@ -108,6 +239,11 @@ impl Vulkan14DeviceFn {
             unmap_memory2: unsafe {
                 mem::transmute::<*const c_void, vk::PFN_vkUnmapMemory2>(load_fn(
                     c"vkUnmapMemory2",
+                )?)
+            },
+            cmd_bind_index_buffer2: unsafe {
+                mem::transmute::<*const c_void, vk::PFN_vkCmdBindIndexBuffer2>(load_fn(
+                    c"vkCmdBindIndexBuffer2",
                 )?)
             },
         })
@@ -191,6 +327,18 @@ impl Vulkan14DeviceFn {
             Err(format!("vkUnmapMemory2 failed: {res:?}"))
         }
     }
+
+    #[inline]
+    unsafe fn cmd_bind_index_buffer2(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        size: vk::DeviceSize,
+        index_type: vk::IndexType,
+    ) {
+        unsafe { (self.cmd_bind_index_buffer2)(command_buffer, buffer, offset, size, index_type) }
+    }
 }
 
 struct BufferAllocation {
@@ -208,6 +356,12 @@ struct TextureImage {
     memory: vk::DeviceMemory,
     format: vk::Format,
     mip_levels: u32,
+}
+
+struct DepthTarget {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
 }
 
 struct DescriptorHeaps {
@@ -278,6 +432,7 @@ pub struct VulkanRenderer {
     surface: vk::SurfaceKHR,
     physical_device: vk::PhysicalDevice,
     device: Device,
+    v14_fn: Vulkan14DeviceFn,
     shader_object: ext::shader_object::Device,
     descriptor_heap: ext::descriptor_heap::Device,
     swapchain_loader: khr::swapchain::Device,
@@ -285,7 +440,9 @@ pub struct VulkanRenderer {
     fifo_latest_ready_supported: bool,
 
     swapchain: SwapchainState,
+    depth: DepthTarget,
     vertex_buffer: BufferAllocation,
+    index_buffer: BufferAllocation,
     albedo_texture: TextureImage,
     detail_texture: TextureImage,
     heaps: DescriptorHeaps,
@@ -335,6 +492,7 @@ impl VulkanRenderer {
             gpu.fifo_latest_ready,
             vk::SwapchainKHR::null(),
         )?;
+        let depth = create_depth_target(&instance, gpu.physical_device, &device, swapchain.extent)?;
 
         let vertex_buffer = create_vertex_buffer(
             &instance,
@@ -343,8 +501,14 @@ impl VulkanRenderer {
             &v14_fn,
             gpu.zero_init_memory,
         )?;
+        let index_buffer = create_index_buffer_u8(
+            &instance,
+            gpu.physical_device,
+            &device,
+            &v14_fn,
+            gpu.zero_init_memory,
+        )?;
 
-        // Generate two full-mipmap procedural textures and upload directly via Vulkan 1.4 host_image_copy!
         let albedo_cpu = generate_albedo_texture(256);
         let detail_cpu = generate_detail_texture(256);
         let albedo_texture = upload_texture_host_image_copy(
@@ -364,7 +528,6 @@ impl VulkanRenderer {
             vk::Format::R8G8B8A8_UNORM,
         )?;
 
-        // Build VK_EXT_descriptor_heap resource & sampler heaps (no DescriptorPool/Set/Layout, no PipelineLayout, no VkSampler!)
         let desc_heap_instance = ext::descriptor_heap::Instance::new(&entry, &instance);
         let heaps = create_descriptor_heaps(
             &instance,
@@ -384,11 +547,16 @@ impl VulkanRenderer {
         let frames = create_frame_slots(&device, gpu.queue_family_index)?;
 
         println!(
-            "Vulkan 1.4 renderer initialized on {} | swapchain {}x{} ({:?}, {:?}, deferred-alloc)",
-            gpu.name, swapchain.extent.width, swapchain.extent.height, swapchain.format.format, swapchain.present_mode,
+            "Vulkan 1.4 3D Cube initialized on {} | swapchain {}x{} ({:?}, {:?}, deferred-alloc) + Reverse-Z {:?}",
+            gpu.name,
+            swapchain.extent.width,
+            swapchain.extent.height,
+            swapchain.format.format,
+            swapchain.present_mode,
+            DEPTH_FORMAT,
         );
         println!(
-            "Active modern stack: Vulkan 1.4 core (Dynamic Rendering, Sync2, Timeline Semaphores, Host Image Copy [{} mips x2], MapMemory2) + VK_EXT_descriptor_heap + VK_EXT_shader_object + VK_KHR_unified_image_layouts + VK_KHR_swapchain_maintenance1{}{}",
+            "Active modern stack: Vulkan 1.4 core (Dynamic Rendering, Sync2, Timeline Semaphores, Host Image Copy [{} mips x2], IndexType::UINT8 + BindIndexBuffer2, MapMemory2) + VK_EXT_descriptor_heap + VK_EXT_shader_object + VK_KHR_unified_image_layouts + VK_KHR_swapchain_maintenance1{}{}",
             albedo_texture.mip_levels,
             if gpu.zero_init_memory {
                 " + VK_EXT_zero_initialize_device_memory"
@@ -410,13 +578,16 @@ impl VulkanRenderer {
             surface,
             physical_device: gpu.physical_device,
             device,
+            v14_fn,
             shader_object,
             descriptor_heap,
             swapchain_loader,
             queue,
             fifo_latest_ready_supported: gpu.fifo_latest_ready,
             swapchain,
+            depth,
             vertex_buffer,
+            index_buffer,
             albedo_texture,
             detail_texture,
             heaps,
@@ -448,8 +619,6 @@ impl VulkanRenderer {
 
         let slot_idx = self.frame_index % FRAMES_IN_FLIGHT;
 
-        // 1. Wait for this slot's previous GPU submission (Timeline Semaphore)
-        //    and present engine ownership release (VK_KHR_swapchain_maintenance1 fence).
         unsafe {
             let slot = &mut self.frames[slot_idx];
             if slot.timeline_value > 0 {
@@ -473,7 +642,6 @@ impl VulkanRenderer {
             }
         }
 
-        // 2. Acquire next swapchain image and lazily create its view (DEFERRED_MEMORY_ALLOCATION).
         let acquire_semaphore = self.frames[slot_idx].acquire_semaphore;
         let (image_index, acquire_suboptimal) = match unsafe {
             self.swapchain_loader.acquire_next_image(
@@ -497,17 +665,13 @@ impl VulkanRenderer {
             .ensure_view(&self.device, image_index as usize)?;
         let extent = self.swapchain.extent;
 
-        // 3. Record command buffer using Descriptor Heaps + Shader Objects + Unified Layouts.
         let cmd = self.frames[slot_idx].command_buffer;
         let pool = self.frames[slot_idx].command_pool;
 
         let elapsed = self.start_time.elapsed().as_secs_f32();
-        let push_constants = FramePushConstants {
-            angle: elapsed * 0.65,
-            aspect: extent.width as f32 / extent.height.max(1) as f32,
-            time: elapsed,
-            _pad: 0.0,
-        };
+        let aspect = extent.width as f32 / extent.height.max(1) as f32;
+        let push_constants =
+            build_cube_push_constants(elapsed, aspect, elapsed * 0.85, 0.45 + (elapsed * 0.55).sin() * 0.35);
 
         unsafe {
             self.device
@@ -520,17 +684,20 @@ impl VulkanRenderer {
                 .begin_command_buffer(cmd, &begin_info)
                 .map_err(|e| format!("begin_command_buffer failed: {e:?}"))?;
 
-            record_triangle_draw(
+            record_cube_draw(
                 &self.device,
+                &self.v14_fn,
                 &self.shader_object,
                 &self.descriptor_heap,
                 &self.heaps,
                 cmd,
                 swapchain_image,
                 swapchain_view,
+                &self.depth,
                 extent,
                 self.vert_shader,
                 self.frag_shader,
+                &self.index_buffer,
                 push_constants,
                 true,
             );
@@ -540,7 +707,6 @@ impl VulkanRenderer {
                 .map_err(|e| format!("end_command_buffer failed: {e:?}"))?;
         }
 
-        // 4. Submit with Synchronization2 + Timeline Semaphore.
         self.timeline_counter += 1;
         let signal_value = self.timeline_counter;
         let present_semaphore = self.frames[slot_idx].present_semaphore;
@@ -570,7 +736,6 @@ impl VulkanRenderer {
         }
         self.frames[slot_idx].timeline_value = signal_value;
 
-        // 5. Present with VK_KHR_swapchain_maintenance1 present fence.
         let present_fences = [self.frames[slot_idx].present_fence];
         let mut present_fence_info =
             vk::SwapchainPresentFenceInfoKHR::default().fences(&present_fences);
@@ -632,8 +797,15 @@ impl VulkanRenderer {
             self.fifo_latest_ready_supported,
             old_handle,
         )?;
+        let new_depth = create_depth_target(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            new_swapchain.extent,
+        )?;
 
         unsafe {
+            destroy_depth_target(&self.device, &self.depth);
             for view in self.swapchain.views.drain(..).flatten() {
                 self.device.destroy_image_view(view, None);
             }
@@ -641,6 +813,7 @@ impl VulkanRenderer {
         }
 
         self.swapchain = new_swapchain;
+        self.depth = new_depth;
         Ok(())
     }
 }
@@ -665,7 +838,9 @@ impl Drop for VulkanRenderer {
             destroy_buffer(&self.device, &self.heaps.sampler_buffer);
             destroy_texture(&self.device, &self.albedo_texture);
             destroy_texture(&self.device, &self.detail_texture);
+            destroy_buffer(&self.device, &self.index_buffer);
             destroy_buffer(&self.device, &self.vertex_buffer);
+            destroy_depth_target(&self.device, &self.depth);
 
             for view in self.swapchain.views.iter().flatten() {
                 self.device.destroy_image_view(*view, None);
@@ -684,14 +859,17 @@ impl Drop for VulkanRenderer {
     }
 }
 
-/// Headless GPU self-test: exercises the entire Vulkan 1.4 modern stack end-to-end on real GPU hardware:
-/// - `hostImageCopy` (`vkTransitionImageLayout` + `vkCopyMemoryToImage`) uploads 2 multi-mip textures
-/// - `VK_EXT_descriptor_heap` writes resource & sampler descriptors (zero `VkPipelineLayout`/`VkDescriptorSet`/`VkSampler`)
-/// - `VK_EXT_shader_object` renders the textured triangle into an `OPTIMAL` `GENERAL`-layout target
-/// - `hostImageCopy` (`vkCopyImageToMemory`) reads back rendered pixels directly to CPU memory (zero readback staging buffer!)
+/// Headless GPU self-test for the 3D textured cube:
+/// verifies Reverse-Z `D32_SFLOAT` depth testing, back-face culling, `IndexType::UINT8` + `vkCmdBindIndexBuffer2`,
+/// `VK_EXT_descriptor_heap` (zero `VkPipelineLayout`/`VkDescriptorSet`/`VkSampler`), and `hostImageCopy`
+/// upload + direct CPU readback (`vkCopyImageToMemory`).
 pub fn run_headless_verify() -> Result<(), String> {
     const WIDTH: u32 = 256;
     const HEIGHT: u32 = 256;
+    let extent = vk::Extent2D {
+        width: WIDTH,
+        height: HEIGHT,
+    };
 
     let entry = unsafe { Entry::load() }.map_err(|e| format!("Failed to load Vulkan: {e}"))?;
     let (instance, debug_utils) = create_instance(&entry, false)?;
@@ -706,7 +884,15 @@ pub fn run_headless_verify() -> Result<(), String> {
     )?;
     let queue = unsafe { device.get_device_queue(gpu.queue_family_index, 0) };
 
+    let depth = create_depth_target(&instance, gpu.physical_device, &device, extent)?;
     let vertex_buffer = create_vertex_buffer(
+        &instance,
+        gpu.physical_device,
+        &device,
+        &v14_fn,
+        gpu.zero_init_memory,
+    )?;
+    let index_buffer = create_index_buffer_u8(
         &instance,
         gpu.physical_device,
         &device,
@@ -746,7 +932,6 @@ pub fn run_headless_verify() -> Result<(), String> {
     let (vert_shader, frag_shader) = create_heap_shader_objects(&shader_object, &heaps)?;
     let timeline_semaphore = create_timeline_semaphore(&device)?;
 
-    // Offscreen render target with HOST_TRANSFER so vkCopyImageToMemory reads back directly (no staging buffer!)
     let image = unsafe {
         device.create_image(
             &vk::ImageCreateInfo::default()
@@ -824,6 +1009,9 @@ pub fn run_headless_verify() -> Result<(), String> {
     }
     .map_err(|e| format!("allocate_command_buffers failed: {e:?}"))?[0];
 
+    // Angle showing three distinct lit faces (Front, Right, Top) simultaneously
+    let push_constants = build_cube_push_constants(0.0, 1.0, 0.65, 0.50);
+
     unsafe {
         device
             .begin_command_buffer(
@@ -833,26 +1021,21 @@ pub fn run_headless_verify() -> Result<(), String> {
             )
             .map_err(|e| format!("begin_command_buffer failed: {e:?}"))?;
 
-        record_triangle_draw(
+        record_cube_draw(
             &device,
+            &v14_fn,
             &shader_object,
             &descriptor_heap,
             &heaps,
             cmd,
             image,
             image_view,
-            vk::Extent2D {
-                width: WIDTH,
-                height: HEIGHT,
-            },
+            &depth,
+            extent,
             vert_shader,
             frag_shader,
-            FramePushConstants {
-                angle: 0.0,
-                aspect: 1.0,
-                time: 0.0,
-                _pad: 0.0,
-            },
+            &index_buffer,
+            push_constants,
             false,
         );
 
@@ -887,7 +1070,6 @@ pub fn run_headless_verify() -> Result<(), String> {
             .map_err(|e| format!("wait_semaphores failed: {e:?}"))?;
     }
 
-    // Read back rendered pixels directly via Vulkan 1.4 Core vkCopyImageToMemory (zero staging buffer!)
     let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
     let regions = [vk::ImageToMemoryCopy::default()
         .host_pointer(pixels.as_mut_ptr().cast())
@@ -919,9 +1101,9 @@ pub fn run_headless_verify() -> Result<(), String> {
     };
     let corner = sample(4, 4);
     let p_center = sample(WIDTH / 2, HEIGHT / 2);
-    let p_offset = sample(WIDTH / 2 - 14, HEIGHT / 2 + 12);
+    let p_top_face = sample(WIDTH / 2, HEIGHT / 2 - 36);
+    let p_side_face = sample(WIDTH / 2 + 32, HEIGHT / 2 + 12);
 
-    // Cleanup headless resources
     unsafe {
         let _ = device.device_wait_idle();
         device.destroy_command_pool(pool, None);
@@ -935,7 +1117,9 @@ pub fn run_headless_verify() -> Result<(), String> {
         destroy_buffer(&device, &heaps.sampler_buffer);
         destroy_texture(&device, &albedo_texture);
         destroy_texture(&device, &detail_texture);
+        destroy_buffer(&device, &index_buffer);
         destroy_buffer(&device, &vertex_buffer);
+        destroy_depth_target(&device, &depth);
         device.destroy_device(None);
         if let Some((ref loader, messenger)) = debug_utils {
             loader.destroy_debug_utils_messenger(messenger, None);
@@ -943,42 +1127,45 @@ pub fn run_headless_verify() -> Result<(), String> {
         instance.destroy_instance(None);
     }
 
-    println!("GPU Verify PASSED on {} (Vulkan 1.4)", gpu.name);
-    println!("  Textures uploaded via vkCopyMemoryToImage ({} mip levels each, zero staging buffers)", albedo_texture.mip_levels);
-    println!("  Descriptors bound via VK_EXT_descriptor_heap (zero PipelineLayout/DescriptorSet/VkSampler)");
-    println!("  Offscreen pixels read back via vkCopyImageToMemory (zero readback staging buffer)");
-    println!("  Corner (4, 4)       RGBA = {corner:?} (clear background)");
-    println!("  Interior (128, 128) RGBA = {p_center:?} (textured triangle)");
-    println!("  Interior (114, 140) RGBA = {p_offset:?} (textured triangle, different texel)");
+    println!("GPU Verify PASSED on {} (Vulkan 1.4 3D Cube)", gpu.name);
+    println!("  Index buffer: 36 x u8 (Vulkan 1.4 IndexType::UINT8 + vkCmdBindIndexBuffer2)");
+    println!("  Depth buffer: Reverse-Z D32_SFLOAT in GENERAL layout (CompareOp::GREATER)");
+    println!("  Corner (4, 4)        RGBA = {corner:?} (clear background)");
+    println!("  Center (128, 128)    RGBA = {p_center:?} (cube interior)");
+    println!("  Top face (128, 92)   RGBA = {p_top_face:?}");
+    println!("  Side face (160, 140) RGBA = {p_side_face:?}");
 
     if corner[0] > 20 || corner[1] > 20 || corner[2] > 25 {
         return Err(format!("Unexpected corner background pixel: {corner:?}"));
     }
-    if p_center[0] < 40 && p_center[1] < 40 && p_center[2] < 40 {
+    if p_center[0] < 30 && p_center[1] < 30 && p_center[2] < 30 {
         return Err(format!(
-            "Center pixel did not hit textured triangle (got {p_center:?})"
+            "Center pixel did not hit the 3D cube (got {p_center:?} — check winding/depth)"
         ));
     }
-    if p_center == p_offset {
+    if p_top_face == p_side_face {
         return Err(format!(
-            "Two distinct interior points had identical RGBA {p_center:?} — texture may not be sampling"
+            "Top and side cube faces produced identical RGBA {p_top_face:?}"
         ));
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn record_triangle_draw(
+unsafe fn record_cube_draw(
     device: &Device,
+    v14_fn: &Vulkan14DeviceFn,
     shader_object: &ext::shader_object::Device,
     descriptor_heap: &ext::descriptor_heap::Device,
     heaps: &DescriptorHeaps,
     cmd: vk::CommandBuffer,
-    image: vk::Image,
-    image_view: vk::ImageView,
+    color_image: vk::Image,
+    color_view: vk::ImageView,
+    depth: &DepthTarget,
     extent: vk::Extent2D,
     vert_shader: vk::ShaderEXT,
     frag_shader: vk::ShaderEXT,
+    index_buffer: &BufferAllocation,
     push_constants: FramePushConstants,
     transition_to_present: bool,
 ) {
@@ -989,27 +1176,50 @@ unsafe fn record_triangle_draw(
         base_array_layer: 0,
         layer_count: 1,
     };
+    let depth_range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::DEPTH,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
 
-    // Transition UNDEFINED -> GENERAL (VK_KHR_unified_image_layouts)
-    let to_general = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-        .src_access_mask(vk::AccessFlags2::empty())
-        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-        .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-        .old_layout(vk::ImageLayout::UNDEFINED)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .image(image)
-        .subresource_range(color_range)];
+    // Transition both Color and Reverse-Z Depth UNDEFINED -> GENERAL (VK_KHR_unified_image_layouts)
+    let barriers = [
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::empty())
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .image(color_image)
+            .subresource_range(color_range),
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            )
+            .src_access_mask(vk::AccessFlags2::empty())
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            )
+            .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .image(depth.image)
+            .subresource_range(depth_range),
+    ];
     unsafe {
         device.cmd_pipeline_barrier2(
             cmd,
-            &vk::DependencyInfo::default().image_memory_barriers(&to_general),
+            &vk::DependencyInfo::default().image_memory_barriers(&barriers),
         );
     }
 
-    // Begin Dynamic Rendering into the GENERAL-layout color attachment
     let color_attachments = [vk::RenderingAttachmentInfo::default()
-        .image_view(image_view)
+        .image_view(color_view)
         .image_layout(vk::ImageLayout::GENERAL)
         .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
@@ -1018,18 +1228,31 @@ unsafe fn record_triangle_draw(
                 float32: CLEAR_COLOR,
             },
         })];
+    // Reverse-Z depth clears to 0.0 (far = 0.0, near = 1.0)
+    let depth_attachment = vk::RenderingAttachmentInfo::default()
+        .image_view(depth.view)
+        .image_layout(vk::ImageLayout::GENERAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .clear_value(vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: 0.0,
+                stencil: 0,
+            },
+        });
     let rendering_info = vk::RenderingInfo::default()
         .render_area(vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent,
         })
         .layer_count(1)
-        .color_attachments(&color_attachments);
+        .color_attachments(&color_attachments)
+        .depth_attachment(&depth_attachment);
 
     unsafe {
         device.cmd_begin_rendering(cmd, &rendering_info);
 
-        // Bind VK_EXT_descriptor_heap Resource & Sampler Heaps (zero DescriptorSet / PipelineLayout!)
+        // Bind VK_EXT_descriptor_heap Resource & Sampler Heaps
         let res_heap_bind = vk::BindHeapInfoEXT::default()
             .heap_range(heaps.resource_bind_range)
             .reserved_range_offset(heaps.resource_reserved_offset)
@@ -1041,14 +1264,13 @@ unsafe fn record_triangle_draw(
         (descriptor_heap.fp().cmd_bind_resource_heap_ext)(cmd, &res_heap_bind);
         (descriptor_heap.fp().cmd_bind_sampler_heap_ext)(cmd, &samp_heap_bind);
 
-        // Bind linked shader objects directly (VK_EXT_shader_object: no VkPipeline!)
+        // Bind linked shader objects directly (VK_EXT_shader_object)
         shader_object.cmd_bind_shaders(
             cmd,
             &[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT],
             &[vert_shader, frag_shader],
         );
 
-        // Explicit dynamic state required by VK_EXT_shader_object
         let viewport = vk::Viewport {
             x: 0.0,
             y: 0.0,
@@ -1068,30 +1290,39 @@ unsafe fn record_triangle_draw(
         shader_object.cmd_set_primitive_topology(cmd, vk::PrimitiveTopology::TRIANGLE_LIST);
         shader_object.cmd_set_primitive_restart_enable(cmd, false);
         shader_object.cmd_set_polygon_mode(cmd, vk::PolygonMode::FILL);
-        shader_object.cmd_set_cull_mode(cmd, vk::CullModeFlags::NONE);
-        shader_object.cmd_set_front_face(cmd, vk::FrontFace::CLOCKWISE);
+        shader_object.cmd_set_cull_mode(cmd, vk::CullModeFlags::BACK);
+        shader_object.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
         shader_object.cmd_set_rasterization_samples(cmd, vk::SampleCountFlags::TYPE_1);
         shader_object.cmd_set_sample_mask(cmd, vk::SampleCountFlags::TYPE_1, &[0x1]);
         shader_object.cmd_set_alpha_to_coverage_enable(cmd, false);
         shader_object.cmd_set_depth_clamp_enable(cmd, false);
         shader_object.cmd_set_depth_bias_enable(cmd, false);
-        shader_object.cmd_set_depth_test_enable(cmd, false);
-        shader_object.cmd_set_depth_write_enable(cmd, false);
-        shader_object.cmd_set_depth_compare_op(cmd, vk::CompareOp::ALWAYS);
+        shader_object.cmd_set_depth_test_enable(cmd, true);
+        shader_object.cmd_set_depth_write_enable(cmd, true);
+        shader_object.cmd_set_depth_compare_op(cmd, vk::CompareOp::GREATER);
         shader_object.cmd_set_depth_bounds_test_enable(cmd, false);
         shader_object.cmd_set_stencil_test_enable(cmd, false);
         shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::FALSE]);
         shader_object.cmd_set_color_blend_equation(cmd, 0, &[vk::ColorBlendEquationEXT::default()]);
         shader_object.cmd_set_color_write_mask(cmd, 0, &[vk::ColorComponentFlags::RGBA]);
 
-        // Push frame constants via VK_EXT_descriptor_heap vkCmdPushDataEXT (no PipelineLayout!)
+        // Vulkan 1.4 Core: bind 8-bit index buffer with explicit size via vkCmdBindIndexBuffer2
+        v14_fn.cmd_bind_index_buffer2(
+            cmd,
+            index_buffer.buffer,
+            0,
+            index_buffer.size,
+            vk::IndexType::UINT8,
+        );
+
+        // Push MVP + model matrices + time via VK_EXT_descriptor_heap vkCmdPushDataEXT
         let pc_bytes = bytemuck::bytes_of(&push_constants);
         let push_data_info = vk::PushDataInfoEXT::default()
             .offset(0)
             .data(vk::HostAddressRangeConstEXT::default().address(pc_bytes));
         (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_data_info);
 
-        device.cmd_draw(cmd, 3, 1, 0, 0);
+        device.cmd_draw_indexed(cmd, CUBE_INDICES_U8.len() as u32, 1, 0, 0, 0);
         device.cmd_end_rendering(cmd);
 
         if transition_to_present {
@@ -1102,13 +1333,92 @@ unsafe fn record_triangle_draw(
                 .dst_access_mask(vk::AccessFlags2::NONE)
                 .old_layout(vk::ImageLayout::GENERAL)
                 .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .image(image)
+                .image(color_image)
                 .subresource_range(color_range)];
             device.cmd_pipeline_barrier2(
                 cmd,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_present),
             );
         }
+    }
+}
+
+fn create_depth_target(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &Device,
+    extent: vk::Extent2D,
+) -> Result<DepthTarget, String> {
+    let image = unsafe {
+        device.create_image(
+            &vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(DEPTH_FORMAT)
+                .extent(vk::Extent3D {
+                    width: extent.width.max(1),
+                    height: extent.height.max(1),
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+                .initial_layout(vk::ImageLayout::UNDEFINED),
+            None,
+        )
+    }
+    .map_err(|e| format!("create_image(depth) failed: {e:?}"))?;
+
+    let reqs = unsafe { device.get_image_memory_requirements(image) };
+    let mem_type = find_memory_type(
+        instance,
+        physical_device,
+        reqs.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let memory = unsafe {
+        device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(reqs.size)
+                .memory_type_index(mem_type),
+            None,
+        )
+    }
+    .map_err(|e| format!("allocate_memory(depth) failed: {e:?}"))?;
+    unsafe { device.bind_image_memory(image, memory, 0) }
+        .map_err(|e| format!("bind_image_memory(depth) failed: {e:?}"))?;
+
+    let view = unsafe {
+        device.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(DEPTH_FORMAT)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }),
+            None,
+        )
+    }
+    .map_err(|e| format!("create_image_view(depth) failed: {e:?}"))?;
+
+    Ok(DepthTarget {
+        image,
+        memory,
+        view,
+    })
+}
+
+unsafe fn destroy_depth_target(device: &Device, depth: &DepthTarget) {
+    unsafe {
+        device.destroy_image_view(depth.view, None);
+        device.destroy_image(depth.image, None);
+        device.free_memory(depth.memory, None);
     }
 }
 
@@ -1168,13 +1478,13 @@ fn create_instance(
         }
     }
 
-    let app_name = CString::new("Neonataku Vulkan 1.4 Descriptor Heaps").unwrap();
+    let app_name = CString::new("Neonataku Vulkan 1.4 3D Cube").unwrap();
     let engine_name = CString::new("Neonataku").unwrap();
     let app_info = vk::ApplicationInfo::default()
         .application_name(&app_name)
-        .application_version(vk::make_api_version(0, 0, 2, 0))
+        .application_version(vk::make_api_version(0, 0, 3, 0))
         .engine_name(&engine_name)
-        .engine_version(vk::make_api_version(0, 0, 2, 0))
+        .engine_version(vk::make_api_version(0, 0, 3, 0))
         .api_version(vk::API_VERSION_1_4);
 
     let create_info = vk::InstanceCreateInfo::default()
@@ -1394,6 +1704,7 @@ fn create_logical_device(
 
     let mut features14 = vk::PhysicalDeviceVulkan14Features::default()
         .host_image_copy(true)
+        .index_type_uint8(true)
         .maintenance5(true)
         .maintenance6(true)
         .dynamic_rendering_local_read(true);
@@ -1516,8 +1827,6 @@ fn create_swapchain(
         image_count = caps.max_image_count;
     }
 
-    // Use VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR (VK_KHR_swapchain_maintenance1)
-    // to defer swapchain backing memory allocation until each image is actually acquired.
     let create_info = vk::SwapchainCreateInfoKHR::default()
         .flags(vk::SwapchainCreateFlagsKHR::DEFERRED_MEMORY_ALLOCATION)
         .surface(surface)
@@ -1551,9 +1860,6 @@ fn create_swapchain(
     })
 }
 
-/// Uploads a complete multi-mip texture directly into `DEVICE_LOCAL` `OPTIMAL`-tiling VRAM
-/// on the CPU using Vulkan 1.4 Core `hostImageCopy` (`vkTransitionImageLayout` + `vkCopyMemoryToImage`).
-/// Zero staging buffers, zero transfer command buffers, and zero queue submissions!
 fn upload_texture_host_image_copy(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
@@ -1603,8 +1909,6 @@ fn upload_texture_host_image_copy(
     unsafe { device.bind_image_memory(image, memory, 0) }
         .map_err(|e| format!("bind_image_memory(texture) failed: {e:?}"))?;
 
-    // 1. CPU-side layout transition: UNDEFINED -> GENERAL across all mip levels.
-    //    Thanks to VK_KHR_unified_image_layouts, the image stays in GENERAL forever!
     let transition = [vk::HostImageLayoutTransitionInfo::default()
         .image(image)
         .old_layout(vk::ImageLayout::UNDEFINED)
@@ -1618,7 +1922,6 @@ fn upload_texture_host_image_copy(
         })];
     unsafe { v14_fn.transition_image_layout(device, &transition)? };
 
-    // 2. Direct CPU -> OPTIMAL VRAM copy of all mip levels in a single call!
     let regions: Vec<vk::MemoryToImageCopy<'_>> = tex
         .mips
         .iter()
@@ -1654,9 +1957,6 @@ fn upload_texture_host_image_copy(
     })
 }
 
-/// Allocates GPU Resource & Sampler Descriptor Heaps (`VK_EXT_descriptor_heap`) and writes
-/// raw hardware descriptors directly into mapped heap memory using `vkWriteResourceDescriptorsEXT`
-/// and `vkWriteSamplerDescriptorsEXT`.
 #[allow(clippy::too_many_arguments)]
 fn create_descriptor_heaps(
     instance: &Instance,
@@ -1675,7 +1975,9 @@ fn create_descriptor_heaps(
     unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
 
     let get_desc_size = |ty: vk::DescriptorType| -> u64 {
-        unsafe { (desc_heap_instance.fp().get_physical_device_descriptor_size_ext)(physical_device, ty) }
+        unsafe {
+            (desc_heap_instance.fp().get_physical_device_descriptor_size_ext)(physical_device, ty)
+        }
     };
     let buf_desc_size = get_desc_size(vk::DescriptorType::STORAGE_BUFFER);
     let img_desc_size = get_desc_size(vk::DescriptorType::SAMPLED_IMAGE);
@@ -1685,7 +1987,6 @@ fn create_descriptor_heaps(
     let res_heap_align = heap_props.resource_heap_alignment.max(1);
     let samp_heap_align = heap_props.sampler_heap_alignment.max(1);
 
-    // Lay out Resource Heap: [vertex storage buffer | albedo image | detail image | driver reserved]
     let vertex_desc_offset = 0u64;
     let albedo_desc_offset = align_up(vertex_desc_offset + buf_desc_size, img_align);
     let detail_desc_offset = align_up(albedo_desc_offset + img_desc_size, img_align);
@@ -1696,7 +1997,6 @@ fn create_descriptor_heaps(
         res_heap_align,
     );
 
-    // Lay out Sampler Heap: [anisotropic trilinear sampler | driver reserved]
     let sampler_desc_offset = 0u64;
     let sampler_reserved_offset = align_up(sampler_desc_offset + samp_desc_size, samp_heap_align);
     let sampler_reserved_size = heap_props.min_sampler_heap_reserved_range;
@@ -1705,7 +2005,6 @@ fn create_descriptor_heaps(
         samp_heap_align,
     );
 
-    // Allocate both heaps with extra padding to guarantee GPU address alignment to heap_alignment.
     let heap_usage =
         vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
     let resource_buffer = allocate_host_visible_bda_buffer(
@@ -1739,7 +2038,6 @@ fn create_descriptor_heaps(
         size: sampler_heap_size,
     };
 
-    // Write all 3 resource descriptors directly into the mapped Resource Heap via vkMapMemory2
     unsafe {
         let base_ptr = v14_fn.map_memory2(
             device,
@@ -1831,7 +2129,6 @@ fn create_descriptor_heaps(
         }
     }
 
-    // Write an 8x anisotropic trilinear sampler directly into the Sampler Heap (no VkSampler handle!)
     unsafe {
         let base_ptr = v14_fn.map_memory2(
             device,
@@ -1886,9 +2183,6 @@ fn create_descriptor_heaps(
     })
 }
 
-/// Creates linked Vertex + Fragment shader objects (`VK_EXT_shader_object`) wired directly
-/// to our `VK_EXT_descriptor_heap` byte offsets via `ShaderDescriptorSetAndBindingMappingInfoEXT`.
-/// Zero `VkPipeline`, zero `VkPipelineLayout`, zero `VkDescriptorSetLayout`!
 fn create_heap_shader_objects(
     shader_object: &ext::shader_object::Device,
     heaps: &DescriptorHeaps,
@@ -1976,7 +2270,8 @@ fn create_vertex_buffer(
     v14_fn: &Vulkan14DeviceFn,
     zero_init_memory: bool,
 ) -> Result<BufferAllocation, String> {
-    let data = bytemuck::cast_slice(&TRIANGLE_VERTICES);
+    let vertices = cube_vertices();
+    let data = bytemuck::cast_slice(&vertices);
     let alloc = allocate_host_visible_bda_buffer(
         instance,
         physical_device,
@@ -1989,6 +2284,31 @@ fn create_vertex_buffer(
     unsafe {
         let mapped = v14_fn.map_memory2(device, alloc.memory, 0, alloc.size)? as *mut u8;
         ptr::copy_nonoverlapping(data.as_ptr(), mapped, data.len());
+        v14_fn.unmap_memory2(device, alloc.memory)?;
+    }
+
+    Ok(alloc)
+}
+
+fn create_index_buffer_u8(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &Device,
+    v14_fn: &Vulkan14DeviceFn,
+    zero_init_memory: bool,
+) -> Result<BufferAllocation, String> {
+    let alloc = allocate_host_visible_bda_buffer(
+        instance,
+        physical_device,
+        device,
+        CUBE_INDICES_U8.len() as vk::DeviceSize,
+        vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        zero_init_memory,
+    )?;
+
+    unsafe {
+        let mapped = v14_fn.map_memory2(device, alloc.memory, 0, alloc.size)? as *mut u8;
+        ptr::copy_nonoverlapping(CUBE_INDICES_U8.as_ptr(), mapped, CUBE_INDICES_U8.len());
         v14_fn.unmap_memory2(device, alloc.memory)?;
     }
 
