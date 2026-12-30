@@ -483,7 +483,7 @@ pub struct VulkanRenderer {
     frames: Vec<FrameSlot>,
     frame_index: usize,
     start_time: Instant,
-    needs_resize: bool,
+    pending_recreate_reason: Option<&'static str>,
 }
 
 impl VulkanRenderer {
@@ -680,7 +680,7 @@ impl VulkanRenderer {
             frames,
             frame_index: 0,
             start_time: Instant::now(),
-            needs_resize: false,
+            pending_recreate_reason: None,
         })
     }
 
@@ -698,7 +698,7 @@ impl VulkanRenderer {
             );
             return;
         }
-        self.needs_resize = true;
+        self.pending_recreate_reason = Some("window_resize");
     }
 
     /// Toggles between paced (`FIFO_LATEST_READY` / `FIFO`) and uncapped (`MAILBOX`) present modes.
@@ -725,7 +725,7 @@ impl VulkanRenderer {
                 "Switching present mode dynamically via VK_KHR_swapchain_maintenance1 (no swapchain recreate)"
             );
         } else {
-            self.needs_resize = true;
+            self.pending_recreate_reason = Some("present_mode_toggle");
             tracing::info!(
                 from = ?self.swapchain.present_mode,
                 to = ?target,
@@ -743,9 +743,8 @@ impl VulkanRenderer {
             return Ok(());
         }
 
-        if self.needs_resize {
-            self.recreate_swapchain(inner.width, inner.height)?;
-            self.needs_resize = false;
+        if let Some(reason) = self.pending_recreate_reason.take() {
+            self.recreate_swapchain(inner.width, inner.height, reason)?;
         }
 
         // In paced mode, bound display-pipeline latency to <= 1 frame via VK_KHR_present_wait2!
@@ -776,7 +775,7 @@ impl VulkanRenderer {
                     tracing::debug!(target_id, "vkWaitForPresent2KHR timed out");
                 }
                 vk::Result::ERROR_OUT_OF_DATE_KHR => {
-                    self.recreate_swapchain(inner.width, inner.height)?;
+                    self.recreate_swapchain(inner.width, inner.height, "present_wait2_out_of_date")?;
                     return Ok(());
                 }
                 other => {
@@ -824,17 +823,26 @@ impl VulkanRenderer {
                 }
             }
             if slot.present_fence_in_use {
-                if let Err(e) = self
+                match self
                     .device
-                    .wait_for_fences(&[slot.present_fence], true, u64::MAX)
+                    .wait_for_fences(&[slot.present_fence], true, 2_000_000_000)
                 {
-                    self.obs.report_fault_if_device_lost(e);
-                    return Err(format!("wait_for_fences failed: {e:?}"));
+                    Ok(()) => {
+                        self.device
+                            .reset_fences(&[slot.present_fence])
+                            .map_err(|e| format!("reset_fences failed: {e:?}"))?;
+                        slot.present_fence_in_use = false;
+                    }
+                    Err(vk::Result::TIMEOUT) => {
+                        tracing::warn!(slot = slot_idx, "present_fence wait timed out; recreating swapchain");
+                        self.recreate_swapchain(inner.width, inner.height, "present_fence_timeout")?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        self.obs.report_fault_if_device_lost(e);
+                        return Err(format!("wait_for_fences failed: {e:?}"));
+                    }
                 }
-                self.device
-                    .reset_fences(&[slot.present_fence])
-                    .map_err(|e| format!("reset_fences failed: {e:?}"))?;
-                slot.present_fence_in_use = false;
             }
         }
 
@@ -850,7 +858,7 @@ impl VulkanRenderer {
         } {
             Ok(pair) => pair,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.recreate_swapchain(inner.width, inner.height)?;
+                self.recreate_swapchain(inner.width, inner.height, "acquire_out_of_date")?;
                 return Ok(());
             }
             Err(e) => {
@@ -997,12 +1005,16 @@ impl VulkanRenderer {
                     self.swapchain.present_mode = new_mode;
                 }
                 if suboptimal || acquire_suboptimal {
-                    self.needs_resize = true;
+                    self.pending_recreate_reason = Some(if acquire_suboptimal {
+                        "acquire_suboptimal"
+                    } else {
+                        "present_suboptimal"
+                    });
                 }
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.pending_dynamic_present_mode = None;
-                self.recreate_swapchain(inner.width, inner.height)?;
+                self.recreate_swapchain(inner.width, inner.height, "present_out_of_date")?;
             }
             Err(e) => {
                 self.obs.report_fault_if_device_lost(e);
@@ -1059,8 +1071,13 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), String> {
-        let _span = tracing::info_span!("recreate_swapchain", width, height).entered();
+    fn recreate_swapchain(
+        &mut self,
+        width: u32,
+        height: u32,
+        reason: &'static str,
+    ) -> Result<(), String> {
+        let _span = tracing::info_span!("recreate_swapchain", width, height, reason).entered();
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -1069,16 +1086,6 @@ impl VulkanRenderer {
             self.device
                 .device_wait_idle()
                 .map_err(|e| format!("device_wait_idle failed: {e:?}"))?;
-
-            for slot in &mut self.frames {
-                if slot.present_fence_in_use {
-                    self.device
-                        .reset_fences(&[slot.present_fence])
-                        .map_err(|e| format!("reset_fences failed: {e:?}"))?;
-                    slot.present_fence_in_use = false;
-                }
-                slot.has_timestamps = false;
-            }
         }
 
         let old_handle = self.swapchain.handle;
@@ -1113,11 +1120,32 @@ impl VulkanRenderer {
                 self.device.destroy_image_view(view, None);
             }
             self.swapchain_loader.destroy_swapchain(old_handle, None);
+
+            // Replace present sync objects cleanly after destroying old_swapchain so we never
+            // call vkResetFences on a fence that was still pending in WSI on the retired swapchain.
+            for slot in &mut self.frames {
+                if slot.present_fence_in_use {
+                    self.device.destroy_fence(slot.present_fence, None);
+                    self.device.destroy_semaphore(slot.present_semaphore, None);
+                    slot.present_fence = self
+                        .device
+                        .create_fence(&vk::FenceCreateInfo::default(), None)
+                        .map_err(|e| format!("create_fence(present) failed: {e:?}"))?;
+                    slot.present_semaphore = self
+                        .device
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                        .map_err(|e| format!("create_semaphore(present) failed: {e:?}"))?;
+                    slot.present_fence_in_use = false;
+                }
+                slot.has_timestamps = false;
+            }
         }
 
         tracing::info!(
             extent = format_args!("{}x{}", new_swapchain.extent.width, new_swapchain.extent.height),
             present_mode = ?new_swapchain.present_mode,
+            present_id2 = new_swapchain.present_id2_active,
+            present_wait2 = new_swapchain.present_wait2_active,
             "Swapchain and Reverse-Z depth recreated"
         );
         self.swapchain = new_swapchain;
