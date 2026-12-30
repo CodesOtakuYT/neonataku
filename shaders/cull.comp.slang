@@ -55,7 +55,7 @@ void main(uint gid : SV_DispatchThreadID)
 
         material_id = uint(seed.material_mesh.x + 0.5);
         uint lod0_idx = uint(seed.material_mesh.y + 0.5);
-        bool has_lod1 = seed.material_mesh.z > 0.5;
+        uint lod_levels = uint(seed.material_mesh.z + 0.5);
         MeshAsset lod0 = g.meshes[lod0_idx];
 
         float3 world_center = mul(model, float4(lod0.bound_center_radius.xyz, 1.0)).xyz;
@@ -76,7 +76,27 @@ void main(uint gid : SV_DispatchThreadID)
         {
             float cam_dist = length(world_center - g.camera_pos_time.xyz);
             float projected = world_radius / max(cam_dist, 0.25);
-            uint chosen_mesh = (!has_lod1 || gid == 0u || projected > 0.055) ? lod0_idx : (lod0_idx + 1u);
+            uint chosen_mesh = lod0_idx;
+            if (lod_levels == 1u)
+            {
+                chosen_mesh = (gid == 0u || projected > 0.055) ? lod0_idx : (lod0_idx + 1u);
+            }
+            else if (lod_levels >= 2u)
+            {
+                // 3-tier GPU distance-adaptive tessellation (LOD0 close -> LOD1 mid -> LOD2 orbit)
+                if (projected > 0.26)
+                {
+                    chosen_mesh = lod0_idx;
+                }
+                else if (projected > 0.13)
+                {
+                    chosen_mesh = lod0_idx + 1u;
+                }
+                else
+                {
+                    chosen_mesh = lod0_idx + 2u;
+                }
+            }
             mesh = g.meshes[chosen_mesh];
             shader_idx = uint(seed.material_mesh.w + 0.5);
         }

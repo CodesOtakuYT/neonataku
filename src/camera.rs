@@ -52,6 +52,7 @@ impl OrbitCamera {
         let to_origin = vec3_scale(dir, -1.0);
         self.yaw = to_origin[0].atan2(to_origin[2]);
         self.pitch = to_origin[1].clamp(-1.0, 1.0).asin();
+        self.move_speed = (distance * 0.28).clamp(1.2, 40.0);
     }
 
     pub fn clear_keys(&mut self) {

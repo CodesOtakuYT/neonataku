@@ -6,9 +6,9 @@ use crate::vulkan::SHADER_SLOT_OPENPBR;
 const N: usize = 128;
 const CHUNK: usize = 16;
 const HALF: f32 = N as f32 * 0.5;
-/// Huge spherical planet: ~26 world units diameter (10x larger than the blocky mini-planet)
-const CELL_SIZE: f32 = 30.0 / N as f32;
-const SEA_RADIUS_CELLS: f32 = 49.0;
+/// Colossal spherical planet: ~116 world units diameter (4.5x larger than before!)
+const CELL_SIZE: f32 = 1.0;
+const SEA_RADIUS_CELLS: f32 = 50.0;
 
 #[inline]
 fn hash3(x: i32, y: i32, z: i32) -> f32 {
@@ -65,19 +65,17 @@ fn fbm3(x: f32, y: f32, z: f32, octaves: u32) -> f32 {
 }
 
 /// Spherical 3D Planet SDF: negative = solid rock/continent, positive = air/space.
-/// Evaluates continents, ridged mountain chains, canyons, and 3D volumetric overhangs/caves.
 fn eval_planet_sdf(gx: f32, gy: f32, gz: f32) -> f32 {
     let dx = gx - HALF;
     let dy = gy - HALF;
     let dz = gz - HALF;
     let dist = (dx * dx + dy * dy + dz * dz).sqrt();
 
-    // Fast shell skip far outside or deep inside the planet core
-    if dist < 34.0 {
-        return dist - 38.0;
+    if dist < 35.0 {
+        return dist - 39.0;
     }
-    if dist > 62.5 {
-        return dist - 58.0;
+    if dist > 63.0 {
+        return dist - 59.0;
     }
 
     let inv_d = 1.0 / dist.max(1e-4);
@@ -85,17 +83,14 @@ fn eval_planet_sdf(gx: f32, gy: f32, gz: f32) -> f32 {
     let ny = dy * inv_d;
     let nz = dz * inv_d;
 
-    // Continents + ridged alpine mountain chains
     let continent = fbm3(nx * 2.4 + 3.1, ny * 2.4 - 1.7, nz * 2.4 + 4.9, 4);
     let ridge_raw = fbm3(nx * 5.2 - 2.3, ny * 5.2 + 4.1, nz * 5.2 - 3.4, 3);
     let ridge = (1.0 - (ridge_raw * 2.0 - 1.0).abs()).powi(2);
 
-    // Continents rise up to +10 cells above sea level; ocean basins dip -6 cells below
     let elevation = (continent - 0.50) * 18.0 + ridge * 5.5;
     let surface_r = SEA_RADIUS_CELLS + elevation;
     let mut sdf = dist - surface_r;
 
-    // 3D volumetric overhangs & cliff caves near mountain flanks
     if dist > SEA_RADIUS_CELLS + 1.0 && dist < SEA_RADIUS_CELLS + 9.0 {
         let cave = (fbm3(gx * 0.085 + 1.5, gy * 0.085 - 2.2, gz * 0.085 + 3.7, 3) - 0.5) * 4.5;
         let w = ((dist - (SEA_RADIUS_CELLS + 1.0)) / 4.0).clamp(0.0, 1.0);
@@ -150,7 +145,6 @@ fn sdf_gradient_normal(field: &[f32], x: f32, y: f32, z: f32) -> [f32; 3] {
 }
 
 fn planet_biome_color_and_ao(field: &[f32], gx: f32, gy: f32, gz: f32, n: [f32; 3]) -> [f32; 4] {
-    // Volumetric SDF ambient occlusion along outward normal
     let mut ao = 1.0_f32;
     for &(step, weight) in &[(1.2_f32, 0.24_f32), (2.6, 0.18), (4.6, 0.14)] {
         let d = sample_sdf(field, gx + n[0] * step, gy + n[1] * step, gz + n[2] * step);
@@ -200,7 +194,6 @@ fn planet_biome_color_and_ao(field: &[f32], gx: f32, gy: f32, gz: f32, n: [f32; 
         ]
     };
 
-    // Steep cliffs & canyon walls expose dark granite rock
     let rock_blend = (1.0 - ((slope - 0.45) / 0.30).clamp(0.0, 1.0)).powf(1.2);
     col = [
         col[0] * (1.0 - rock_blend) + rock[0] * rock_blend,
@@ -232,62 +225,34 @@ const CUBE_EDGES: [(usize, usize); 12] = [
     (3, 7),
 ];
 
-pub fn build_smooth_voxel_scene() -> LoadedScene {
-    let _span = tracing::info_span!("build_smooth_voxel_planet").entered();
+/// Builds a Surface Nets dual-vertex grid at `stride` (1 = 128^3 LOD0, 2 = 64^3 LOD1, 4 = 32^3 LOD2).
+fn build_dual_vertices_lod(field: &[f32], stride: usize, num_threads: usize) -> (usize, Vec<Option<Vertex>>) {
+    let dim = (N - 1) / stride;
+    let mut cell_vert: Vec<Option<Vertex>> = vec![None; dim * dim * dim];
+    let c_slices = dim.div_ceil(num_threads);
 
-    // 1. Evaluate 128^3 3D Spherical Planet SDF in parallel across CPU threads
-    let mut field = vec![0.0_f32; N * N * N];
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(16);
-    let slices_per_thread = N.div_ceil(num_threads);
     std::thread::scope(|s| {
-        for (ti, chunk) in field.chunks_mut(slices_per_thread * N * N).enumerate() {
-            let z_start = ti * slices_per_thread;
-            s.spawn(move || {
-                let z_count = chunk.len() / (N * N);
-                for dz in 0..z_count {
-                    let z = z_start + dz;
-                    let zf = z as f32;
-                    for y in 0..N {
-                        let yf = y as f32;
-                        let row_off = (dz * N + y) * N;
-                        for x in 0..N {
-                            chunk[row_off + x] = eval_planet_sdf(x as f32, yf, zf);
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    // 2. Surface Nets: compute one smooth dual vertex per sign-change cell (parallel)
-    let cdim = N - 1;
-    let mut cell_vert: Vec<Option<Vertex>> = vec![None; cdim * cdim * cdim];
-    let cell_idx = |x: usize, y: usize, z: usize| (z * cdim + y) * cdim + x;
-    let field_ref: &[f32] = &field;
-
-    let c_slices = cdim.div_ceil(num_threads);
-    std::thread::scope(|s| {
-        for (ti, chunk) in cell_vert.chunks_mut(c_slices * cdim * cdim).enumerate() {
+        for (ti, chunk) in cell_vert.chunks_mut(c_slices * dim * dim).enumerate() {
             let z_start = ti * c_slices;
             s.spawn(move || {
-                let z_count = chunk.len() / (cdim * cdim);
+                let z_count = chunk.len() / (dim * dim);
                 for dz in 0..z_count {
-                    let z = z_start + dz;
-                    for y in 0..cdim {
-                        let row_off = (dz * cdim + y) * cdim;
-                        for x in 0..cdim {
+                    let cz = z_start + dz;
+                    let gz0 = cz * stride;
+                    for cy in 0..dim {
+                        let gy0 = cy * stride;
+                        let row_off = (dz * dim + cy) * dim;
+                        for cx in 0..dim {
+                            let gx0 = cx * stride;
                             let vals = [
-                                field_ref[idx3(x, y, z)],
-                                field_ref[idx3(x + 1, y, z)],
-                                field_ref[idx3(x, y + 1, z)],
-                                field_ref[idx3(x + 1, y + 1, z)],
-                                field_ref[idx3(x, y, z + 1)],
-                                field_ref[idx3(x + 1, y, z + 1)],
-                                field_ref[idx3(x, y + 1, z + 1)],
-                                field_ref[idx3(x + 1, y + 1, z + 1)],
+                                field[idx3(gx0, gy0, gz0)],
+                                field[idx3(gx0 + stride, gy0, gz0)],
+                                field[idx3(gx0, gy0 + stride, gz0)],
+                                field[idx3(gx0 + stride, gy0 + stride, gz0)],
+                                field[idx3(gx0, gy0, gz0 + stride)],
+                                field[idx3(gx0 + stride, gy0, gz0 + stride)],
+                                field[idx3(gx0, gy0 + stride, gz0 + stride)],
+                                field[idx3(gx0 + stride, gy0 + stride, gz0 + stride)],
                             ];
                             let mut mask = 0u8;
                             for (i, &v) in vals.iter().enumerate() {
@@ -321,11 +286,11 @@ pub fn build_smooth_voxel_scene() -> LoadedScene {
                             if crossings == 0.0 {
                                 continue;
                             }
-                            let gx = x as f32 + sum[0] / crossings;
-                            let gy = y as f32 + sum[1] / crossings;
-                            let gz = z as f32 + sum[2] / crossings;
+                            let gx = gx0 as f32 + (sum[0] / crossings) * stride as f32;
+                            let gy = gy0 as f32 + (sum[1] / crossings) * stride as f32;
+                            let gz = gz0 as f32 + (sum[2] / crossings) * stride as f32;
 
-                            let n = sdf_gradient_normal(field_ref, gx, gy, gz);
+                            let n = sdf_gradient_normal(field, gx, gy, gz);
                             let tangent = if n[1].abs() < 0.9 {
                                 let tx = -n[2];
                                 let tz = n[0];
@@ -334,9 +299,9 @@ pub fn build_smooth_voxel_scene() -> LoadedScene {
                             } else {
                                 [1.0, 0.0, 0.0]
                             };
-                            let color = planet_biome_color_and_ao(field_ref, gx, gy, gz, n);
+                            let color = planet_biome_color_and_ao(field, gx, gy, gz, n);
 
-                            chunk[row_off + x] = Some(Vertex {
+                            chunk[row_off + cx] = Some(Vertex {
                                 position: [
                                     (gx - HALF) * CELL_SIZE,
                                     (gy - HALF) * CELL_SIZE,
@@ -358,7 +323,136 @@ pub fn build_smooth_voxel_scene() -> LoadedScene {
         }
     });
 
-    // 3. Emit 8x8x8 spatial chunks (16^3 cells each) for GPU Compute Frustum Culling + DGC
+    (dim, cell_vert)
+}
+
+/// Extracts Surface Nets quads for one spatial chunk `(chx, chy, chz)` at the given `stride` LOD.
+fn extract_chunk_lod(
+    field: &[f32],
+    dim: usize,
+    cell_vert: &[Option<Vertex>],
+    stride: usize,
+    chx: usize,
+    chy: usize,
+    chz: usize,
+) -> (Vec<Vertex>, Vec<u32>) {
+    let chunk_cells = CHUNK / stride;
+    let x0 = (chx * chunk_cells).max(1);
+    let x1 = ((chx + 1) * chunk_cells).min(dim);
+    let y0 = (chy * chunk_cells).max(1);
+    let y1 = ((chy + 1) * chunk_cells).min(dim);
+    let z0 = (chz * chunk_cells).max(1);
+    let z1 = ((chz + 1) * chunk_cells).min(dim);
+
+    let cell_idx = |x: usize, y: usize, z: usize| (z * dim + y) * dim + x;
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+
+    let mut emit_quad = |c0: usize, c1: usize, c2: usize, c3: usize| {
+        if let (Some(v0), Some(v1), Some(v2), Some(v3)) =
+            (cell_vert[c0], cell_vert[c1], cell_vert[c2], cell_vert[c3])
+        {
+            let base = verts.len() as u32;
+            verts.push(v0);
+            verts.push(v1);
+            verts.push(v2);
+            verts.push(v3);
+            let e1 = [
+                v1.position[0] - v0.position[0],
+                v1.position[1] - v0.position[1],
+                v1.position[2] - v0.position[2],
+            ];
+            let e2 = [
+                v2.position[0] - v0.position[0],
+                v2.position[1] - v0.position[1],
+                v2.position[2] - v0.position[2],
+            ];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            let flip = (cx * v0.normal[0] + cy * v0.normal[1] + cz * v0.normal[2]) < 0.0;
+            if flip {
+                indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+            } else {
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+    };
+
+    for z in z0..z1 {
+        let gz = z * stride;
+        for y in y0..y1 {
+            let gy = y * stride;
+            for x in x0..x1 {
+                let gx = x * stride;
+                let v0 = field[idx3(gx, gy, gz)] < 0.0;
+                if gx + stride < N && v0 != (field[idx3(gx + stride, gy, gz)] < 0.0) {
+                    emit_quad(
+                        cell_idx(x, y - 1, z - 1),
+                        cell_idx(x, y, z - 1),
+                        cell_idx(x, y, z),
+                        cell_idx(x, y - 1, z),
+                    );
+                }
+                if gy + stride < N && v0 != (field[idx3(gx, gy + stride, gz)] < 0.0) {
+                    emit_quad(
+                        cell_idx(x - 1, y, z - 1),
+                        cell_idx(x - 1, y, z),
+                        cell_idx(x, y, z),
+                        cell_idx(x, y, z - 1),
+                    );
+                }
+                if gz + stride < N && v0 != (field[idx3(gx, gy, gz + stride)] < 0.0) {
+                    emit_quad(
+                        cell_idx(x - 1, y - 1, z),
+                        cell_idx(x, y - 1, z),
+                        cell_idx(x, y, z),
+                        cell_idx(x - 1, y, z),
+                    );
+                }
+            }
+        }
+    }
+
+    (verts, indices)
+}
+
+pub fn build_smooth_voxel_scene() -> LoadedScene {
+    let _span = tracing::info_span!("build_smooth_voxel_planet_lod").entered();
+
+    // 1. Evaluate 128^3 Spherical Planet SDF in parallel
+    let mut field = vec![0.0_f32; N * N * N];
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16);
+    let slices_per_thread = N.div_ceil(num_threads);
+    std::thread::scope(|s| {
+        for (ti, chunk) in field.chunks_mut(slices_per_thread * N * N).enumerate() {
+            let z_start = ti * slices_per_thread;
+            s.spawn(move || {
+                let z_count = chunk.len() / (N * N);
+                for dz in 0..z_count {
+                    let z = z_start + dz;
+                    let zf = z as f32;
+                    for y in 0..N {
+                        let yf = y as f32;
+                        let row_off = (dz * N + y) * N;
+                        for x in 0..N {
+                            chunk[row_off + x] = eval_planet_sdf(x as f32, yf, zf);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // 2. Build 3 distance-adaptive Surface Nets LOD pyramids: LOD0 (128^3), LOD1 (64^3), LOD2 (32^3)
+    let (dim0, cv0) = build_dual_vertices_lod(&field, 1, num_threads);
+    let (dim1, cv1) = build_dual_vertices_lod(&field, 2, num_threads);
+    let (dim2, cv2) = build_dual_vertices_lod(&field, 4, num_threads);
+
+    // 3. Emit 8x8x8 spatial chunks with 3 consecutive LOD MeshAssets per active chunk!
     let mut geometry = SceneGeometry {
         vertices: Vec::new(),
         meshlets: Vec::new(),
@@ -368,117 +462,45 @@ pub fn build_smooth_voxel_scene() -> LoadedScene {
         total_triangles: 0,
     };
     let mut seeds = Vec::new();
-    let chunks_per_axis = cdim.div_ceil(CHUNK);
+    let chunks_per_axis = N / CHUNK; // 8
 
     for chz in 0..chunks_per_axis {
         for chy in 0..chunks_per_axis {
             for chx in 0..chunks_per_axis {
-                let x0 = (chx * CHUNK).max(1);
-                let x1 = ((chx + 1) * CHUNK).min(cdim);
-                let y0 = (chy * CHUNK).max(1);
-                let y1 = ((chy + 1) * CHUNK).min(cdim);
-                let z0 = (chz * CHUNK).max(1);
-                let z1 = ((chz + 1) * CHUNK).min(cdim);
-
-                let mut verts = Vec::new();
-                let mut indices = Vec::new();
-
-                let mut emit_quad = |c0: usize, c1: usize, c2: usize, c3: usize| {
-                    if let (Some(v0), Some(v1), Some(v2), Some(v3)) =
-                        (cell_vert[c0], cell_vert[c1], cell_vert[c2], cell_vert[c3])
-                    {
-                        let base = verts.len() as u32;
-                        verts.push(v0);
-                        verts.push(v1);
-                        verts.push(v2);
-                        verts.push(v3);
-                        let e1 = [
-                            v1.position[0] - v0.position[0],
-                            v1.position[1] - v0.position[1],
-                            v1.position[2] - v0.position[2],
-                        ];
-                        let e2 = [
-                            v2.position[0] - v0.position[0],
-                            v2.position[1] - v0.position[1],
-                            v2.position[2] - v0.position[2],
-                        ];
-                        let cx = e1[1] * e2[2] - e1[2] * e2[1];
-                        let cy = e1[2] * e2[0] - e1[0] * e2[2];
-                        let cz = e1[0] * e2[1] - e1[1] * e2[0];
-                        let flip =
-                            (cx * v0.normal[0] + cy * v0.normal[1] + cz * v0.normal[2]) < 0.0;
-                        if flip {
-                            indices.extend_from_slice(&[
-                                base,
-                                base + 2,
-                                base + 1,
-                                base,
-                                base + 3,
-                                base + 2,
-                            ]);
-                        } else {
-                            indices.extend_from_slice(&[
-                                base,
-                                base + 1,
-                                base + 2,
-                                base,
-                                base + 2,
-                                base + 3,
-                            ]);
-                        }
-                    }
-                };
-
-                for z in z0..z1 {
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            let v0 = field[idx3(x, y, z)] < 0.0;
-                            if x + 1 < N && v0 != (field[idx3(x + 1, y, z)] < 0.0) {
-                                emit_quad(
-                                    cell_idx(x, y - 1, z - 1),
-                                    cell_idx(x, y, z - 1),
-                                    cell_idx(x, y, z),
-                                    cell_idx(x, y - 1, z),
-                                );
-                            }
-                            if y + 1 < N && v0 != (field[idx3(x, y + 1, z)] < 0.0) {
-                                emit_quad(
-                                    cell_idx(x - 1, y, z - 1),
-                                    cell_idx(x - 1, y, z),
-                                    cell_idx(x, y, z),
-                                    cell_idx(x, y, z - 1),
-                                );
-                            }
-                            if z + 1 < N && v0 != (field[idx3(x, y, z + 1)] < 0.0) {
-                                emit_quad(
-                                    cell_idx(x - 1, y - 1, z),
-                                    cell_idx(x, y - 1, z),
-                                    cell_idx(x, y, z),
-                                    cell_idx(x - 1, y, z),
-                                );
-                            }
-                        }
-                    }
-                }
-
-                if indices.is_empty() {
+                let (v0, i0) = extract_chunk_lod(&field, dim0, &cv0, 1, chx, chy, chz);
+                if i0.is_empty() {
                     continue;
                 }
-                let asset_idx = geometry.assets.len() as u32;
-                geometry.append_mesh(&verts, &indices);
-                seeds.push(OrbitSeed {
-                    orbit_params: [0.0, 0.0, 0.0, 0.0],
-                    transform_params: [0.0, 1.0, 0.0, 0.0],
-                    tint_roughness: [1.0, 1.0, 1.0, 1.0],
-                    material_mesh: [0.0, asset_idx as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
-                });
+                let (v1, i1) = extract_chunk_lod(&field, dim1, &cv1, 2, chx, chy, chz);
+                let (v2, i2) = extract_chunk_lod(&field, dim2, &cv2, 4, chx, chy, chz);
+
+                let lod0_idx = geometry.assets.len() as u32;
+                geometry.append_mesh(&v0, &i0);
+                if !i1.is_empty() && !i2.is_empty() {
+                    geometry.append_mesh(&v1, &i1);
+                    geometry.append_mesh(&v2, &i2);
+                    seeds.push(OrbitSeed {
+                        orbit_params: [0.0, 0.0, 0.0, 0.0],
+                        transform_params: [0.0, 1.0, 0.0, 0.0],
+                        tint_roughness: [1.0, 1.0, 1.0, 1.0],
+                        // material_mesh.z = 2.0 -> 3-tier GPU distance-adaptive tessellation!
+                        material_mesh: [0.0, lod0_idx as f32, 2.0, SHADER_SLOT_OPENPBR as f32],
+                    });
+                } else {
+                    seeds.push(OrbitSeed {
+                        orbit_params: [0.0, 0.0, 0.0, 0.0],
+                        transform_params: [0.0, 1.0, 0.0, 0.0],
+                        tint_roughness: [1.0, 1.0, 1.0, 1.0],
+                        material_mesh: [0.0, lod0_idx as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+                    });
+                }
             }
         }
     }
 
-    // 4. Glossy spherical ocean shell at SEA_RADIUS_CELLS * CELL_SIZE
+    // 4. Glossy spherical ocean shell (radius = 50.0 world units)
     let ocean_radius = SEA_RADIUS_CELLS * CELL_SIZE;
-    let (mut ocean_v, ocean_i) = generate_uv_sphere(ocean_radius, 72, 48);
+    let (mut ocean_v, ocean_i) = generate_uv_sphere(ocean_radius, 96, 64);
     for v in &mut ocean_v {
         v.color = [0.04, 0.24, 0.48, 1.0];
     }
@@ -491,18 +513,18 @@ pub fn build_smooth_voxel_scene() -> LoadedScene {
         material_mesh: [1.0, ocean_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
     });
 
-    // 5. Orbiting smooth moon high above the huge planet
-    let (mut moon_v, moon_i) = generate_uv_sphere(2.2, 36, 24);
+    // 5. Orbiting smooth moon high above the colossal planet
+    let (mut moon_v, moon_i) = generate_uv_sphere(9.0, 48, 32);
     for v in &mut moon_v {
-        let n = fbm3(v.position[0] * 1.1, v.position[1] * 1.1, v.position[2] * 1.1, 3);
+        let n = fbm3(v.position[0] * 0.25, v.position[1] * 0.25, v.position[2] * 0.25, 3);
         let c = 0.42 + n * 0.28;
         v.color = [c, c, c * 1.03, 1.0];
     }
     let moon_asset = geometry.assets.len() as u32;
     geometry.append_mesh(&moon_v, &moon_i);
     seeds.push(OrbitSeed {
-        orbit_params: [21.0, 0.12, 0.65, 2.2],
-        transform_params: [3.0, 1.0, 0.20, 0.05],
+        orbit_params: [86.0, 0.10, 0.65, 8.0],
+        transform_params: [12.0, 1.0, 0.18, 0.04],
         tint_roughness: [1.0, 1.0, 1.0, 1.0],
         material_mesh: [0.0, moon_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
     });
@@ -514,7 +536,6 @@ pub fn build_smooth_voxel_scene() -> LoadedScene {
         solid_texture_1x1([0, 0, 0, 255], false),
     ];
     let materials = vec![
-        // 0: Smooth Planet Continents & Moon
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.85],
@@ -524,7 +545,6 @@ pub fn build_smooth_voxel_scene() -> LoadedScene {
             normal_tex_idx: 2,
             emissive_ao_packed: 3 | (1 << 16),
         },
-        // 1: Glossy Spherical Ocean
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.09],
@@ -538,21 +558,21 @@ pub fn build_smooth_voxel_scene() -> LoadedScene {
 
     let total_draws = seeds.len() as u32;
     tracing::info!(
-        chunks = geometry.assets.len(),
-        draws = total_draws,
+        lod_meshes = geometry.assets.len(),
+        chunks = total_draws,
         meshlets = geometry.meshlets.len(),
         triangles = geometry.total_triangles,
-        "Generated Huge 128^3 Spherical Smooth Voxel Planet (Surface Nets + ocean + orbiting moon)"
+        "Generated Colossal 116-unit Smooth Voxel Planet (3-LOD GPU Distance Tessellation)"
     );
 
     LoadedScene {
-        name: "Smooth Voxel Planet (128^3)".into(),
+        name: "Colossal Smooth Planet (3-LOD)".into(),
         geometry,
         textures,
         materials,
         seeds,
         default_instances: total_draws,
         preset_counts: [total_draws, total_draws, total_draws, total_draws],
-        camera_distance: 25.0,
+        camera_distance: 98.0,
     }
 }
