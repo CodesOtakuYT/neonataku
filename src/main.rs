@@ -56,10 +56,24 @@ impl ApplicationHandler for App {
                 tracing::info!("Escape pressed, shutting down cleanly");
                 event_loop.exit();
             }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::KeyV),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.toggle_present_mode();
+                }
+            }
             WindowEvent::Resized(size) => {
                 tracing::debug!(width = size.width, height = size.height, "Window resized");
                 if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.mark_resized();
+                    renderer.mark_resized(size.width, size.height);
                 }
             }
             WindowEvent::RedrawRequested => {

@@ -1,5 +1,7 @@
 use std::ffi::{CStr, CString, c_void};
+use std::fs;
 use std::mem;
+use std::path::PathBuf;
 use std::ptr;
 use std::time::Instant;
 
@@ -22,6 +24,7 @@ const FRAMES_IN_FLIGHT: usize = 2;
 const CLEAR_COLOR: [f32; 4] = [0.025, 0.03, 0.055, 1.0];
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 const CAMERA_Z: f32 = 2.8;
+const SHADER_CACHE_DIR: &str = ".shader_cache";
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -175,6 +178,17 @@ fn align_up(value: u64, alignment: u64) -> u64 {
     } else {
         (value + alignment - 1) & !(alignment - 1)
     }
+}
+
+fn fnv1a_hash(chunks: &[&[u8]]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in chunks {
+        for &byte in *chunk {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 fn build_cube_push_constants(time: f32, aspect: f32, yaw: f32, pitch: f32) -> FramePushConstants {
@@ -397,6 +411,9 @@ struct SwapchainState {
     format: vk::SurfaceFormatKHR,
     extent: vk::Extent2D,
     present_mode: vk::PresentModeKHR,
+    compatible_modes: Vec<vk::PresentModeKHR>,
+    present_id2_active: bool,
+    present_wait2_active: bool,
     images: Vec<vk::Image>,
     /// Created lazily on first acquire to satisfy `VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR`.
     views: Vec<Option<vk::ImageView>>,
@@ -430,6 +447,7 @@ pub struct VulkanRenderer {
     instance: Instance,
     debug_utils_messenger: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     surface_loader: khr::surface::Instance,
+    surface_caps2_loader: khr::get_surface_capabilities2::Instance,
     surface: vk::SurfaceKHR,
     physical_device: vk::PhysicalDevice,
     device: Device,
@@ -437,13 +455,20 @@ pub struct VulkanRenderer {
     shader_object: ext::shader_object::Device,
     descriptor_heap: ext::descriptor_heap::Device,
     swapchain_loader: khr::swapchain::Device,
+    present_wait2_loader: Option<khr::present_wait2::Device>,
     queue: vk::Queue,
     fifo_latest_ready_supported: bool,
+    present_id2_device_enabled: bool,
+    present_wait2_device_enabled: bool,
 
     obs: GpuObservability,
     telemetry: FrameTelemetry,
 
     swapchain: SwapchainState,
+    desired_present_mode: vk::PresentModeKHR,
+    pending_dynamic_present_mode: Option<vk::PresentModeKHR>,
+    present_id_counter: u64,
+
     depth: DepthTarget,
     vertex_buffer: BufferAllocation,
     index_buffer: BufferAllocation,
@@ -468,6 +493,7 @@ impl VulkanRenderer {
 
         let (instance, debug_utils_enabled, debug_utils_messenger) = create_instance(&entry, true)?;
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
+        let surface_caps2_loader = khr::get_surface_capabilities2::Instance::new(&entry, &instance);
         let surface = create_surface(&entry, &instance, window)?;
 
         let gpu = pick_physical_device(&instance, Some((&surface_loader, surface)))?;
@@ -488,12 +514,23 @@ impl VulkanRenderer {
         );
 
         let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
+        let present_wait2_loader =
+            gpu.present_wait2.then(|| khr::present_wait2::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(gpu.queue_family_index, 0) };
         obs.set_object_name(queue, c"Main Graphics Queue");
+
+        // Default to low-latency paced FIFO_LATEST_READY (or FIFO) instead of uncapped MAILBOX
+        // to avoid burning CPU/GPU at 4,500 FPS discarding >95% of frames. Press V to toggle!
+        let preferred_initial_mode = if gpu.fifo_latest_ready {
+            vk::PresentModeKHR::FIFO_LATEST_READY
+        } else {
+            vk::PresentModeKHR::FIFO
+        };
 
         let size = window.inner_size();
         let swapchain = create_swapchain(
             &surface_loader,
+            &surface_caps2_loader,
             &swapchain_loader,
             gpu.physical_device,
             surface,
@@ -501,10 +538,14 @@ impl VulkanRenderer {
                 width: size.width.max(1),
                 height: size.height.max(1),
             },
+            preferred_initial_mode,
             gpu.fifo_latest_ready,
+            gpu.present_id2,
+            gpu.present_wait2,
             vk::SwapchainKHR::null(),
         )?;
         obs.set_object_name(swapchain.handle, c"Main Swapchain");
+        let desired_present_mode = swapchain.present_mode;
 
         let depth = create_depth_target(&instance, gpu.physical_device, &device, swapchain.extent)?;
         obs.set_object_name(depth.image, c"Reverse-Z Depth Image (D32_SFLOAT)");
@@ -563,13 +604,23 @@ impl VulkanRenderer {
             &detail_texture,
             gpu.zero_init_memory,
         )?;
-        obs.set_object_name(heaps.resource_buffer.buffer, c"VK_EXT_descriptor_heap Resource Heap");
-        obs.set_object_name(heaps.sampler_buffer.buffer, c"VK_EXT_descriptor_heap Sampler Heap");
+        obs.set_object_name(
+            heaps.resource_buffer.buffer,
+            c"VK_EXT_descriptor_heap Resource Heap",
+        );
+        obs.set_object_name(
+            heaps.sampler_buffer.buffer,
+            c"VK_EXT_descriptor_heap Sampler Heap",
+        );
 
-        let (vert_shader, frag_shader) = create_heap_shader_objects(&shader_object, &heaps)?;
+        let (vert_shader, frag_shader) = create_or_load_heap_shader_objects(
+            &instance,
+            gpu.physical_device,
+            &shader_object,
+            &heaps,
+        )?;
         obs.set_object_name(vert_shader, c"Cube Vertex Shader Object");
         obs.set_object_name(frag_shader, c"Cube Fragment Shader Object");
-        log_shader_binary_sizes(&shader_object, vert_shader, frag_shader);
 
         let timeline_semaphore = create_timeline_semaphore(&device)?;
         obs.set_object_name(timeline_semaphore, c"Frame Pacing Timeline Semaphore");
@@ -582,27 +633,14 @@ impl VulkanRenderer {
             extent = format_args!("{}x{}", swapchain.extent.width, swapchain.extent.height),
             format = ?swapchain.format.format,
             present_mode = ?swapchain.present_mode,
+            compatible_modes = ?swapchain.compatible_modes,
+            present_id2 = swapchain.present_id2_active,
+            present_wait2 = swapchain.present_wait2_active,
             depth_format = ?DEPTH_FORMAT,
             mips = albedo_texture.mip_levels,
             vram_used_mb = vram.map(|v| format!("{:.1}", v.used_mb)).unwrap_or_else(|| "n/a".into()),
             vram_budget_mb = vram.map(|v| format!("{:.0}", v.budget_mb)).unwrap_or_else(|| "n/a".into()),
-            "Vulkan 1.4 3D Cube initialized"
-        );
-        tracing::info!(
-            descriptor_heap = true,
-            shader_object = true,
-            unified_image_layouts = true,
-            swapchain_maintenance1 = true,
-            host_image_copy = true,
-            index_type_uint8 = true,
-            host_query_reset = true,
-            calibrated_timestamps = gpu.calibrated_timestamps,
-            memory_budget = gpu.memory_budget,
-            device_fault = gpu.device_fault,
-            zero_init_memory = gpu.zero_init_memory,
-            fifo_latest_ready = gpu.fifo_latest_ready,
-            debug_utils = debug_utils_enabled,
-            "Active Vulkan 1.4 features & extensions"
+            "Vulkan 1.4 3D Cube initialized (press V to toggle paced/uncapped present mode)"
         );
 
         Ok(Self {
@@ -610,6 +648,7 @@ impl VulkanRenderer {
             instance,
             debug_utils_messenger,
             surface_loader,
+            surface_caps2_loader,
             surface,
             physical_device: gpu.physical_device,
             device,
@@ -617,11 +656,17 @@ impl VulkanRenderer {
             shader_object,
             descriptor_heap,
             swapchain_loader,
+            present_wait2_loader,
             queue,
             fifo_latest_ready_supported: gpu.fifo_latest_ready,
+            present_id2_device_enabled: gpu.present_id2,
+            present_wait2_device_enabled: gpu.present_wait2,
             obs,
             telemetry: FrameTelemetry::new(),
             swapchain,
+            desired_present_mode,
+            pending_dynamic_present_mode: None,
+            present_id_counter: 0,
             depth,
             vertex_buffer,
             index_buffer,
@@ -639,8 +684,55 @@ impl VulkanRenderer {
         })
     }
 
-    pub fn mark_resized(&mut self) {
+    /// Filters out no-op resize events (such as winit's initial startup `Resized(1024, 768)`)
+    /// so we avoid redundant swapchain + depth buffer recreations.
+    pub fn mark_resized(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if width == self.swapchain.extent.width && height == self.swapchain.extent.height {
+            tracing::debug!(
+                width,
+                height,
+                "Ignoring no-op resize matching current swapchain extent"
+            );
+            return;
+        }
         self.needs_resize = true;
+    }
+
+    /// Toggles between paced (`FIFO_LATEST_READY` / `FIFO`) and uncapped (`MAILBOX`) present modes.
+    /// Uses `VK_KHR_swapchain_maintenance1` zero-recreate dynamic switching when compatible!
+    pub fn toggle_present_mode(&mut self) {
+        let paced_mode = if self.fifo_latest_ready_supported {
+            vk::PresentModeKHR::FIFO_LATEST_READY
+        } else {
+            vk::PresentModeKHR::FIFO
+        };
+        let target = if self.desired_present_mode == vk::PresentModeKHR::MAILBOX {
+            paced_mode
+        } else {
+            vk::PresentModeKHR::MAILBOX
+        };
+
+        self.desired_present_mode = target;
+        if self.swapchain.compatible_modes.contains(&target) {
+            self.pending_dynamic_present_mode = Some(target);
+            tracing::info!(
+                from = ?self.swapchain.present_mode,
+                to = ?target,
+                dynamic_switch = true,
+                "Switching present mode dynamically via VK_KHR_swapchain_maintenance1 (no swapchain recreate)"
+            );
+        } else {
+            self.needs_resize = true;
+            tracing::info!(
+                from = ?self.swapchain.present_mode,
+                to = ?target,
+                dynamic_switch = false,
+                "Target present mode not in compatible set; scheduling swapchain recreate"
+            );
+        }
     }
 
     pub fn render(&mut self, window: &Window) -> Result<(), String> {
@@ -656,9 +748,47 @@ impl VulkanRenderer {
             self.needs_resize = false;
         }
 
+        // In paced mode, bound display-pipeline latency to <= 1 frame via VK_KHR_present_wait2!
+        let mut present_wait_ms = None;
+        let is_paced = self.swapchain.present_mode != vk::PresentModeKHR::MAILBOX;
+        if is_paced
+            && self.swapchain.present_wait2_active
+            && self.present_id_counter > 1
+            && let Some(ref pw2) = self.present_wait2_loader
+        {
+            let target_id = self.present_id_counter - 1;
+            let wait_info = vk::PresentWait2InfoKHR::default()
+                .present_id(target_id)
+                .timeout(100_000_000); // 100 ms safety cap
+            let wait_start = Instant::now();
+            let res = unsafe {
+                (pw2.fp().wait_for_present2_khr)(
+                    self.device.handle(),
+                    self.swapchain.handle,
+                    &wait_info,
+                )
+            };
+            match res {
+                vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR => {
+                    present_wait_ms = Some(wait_start.elapsed().as_secs_f64() * 1_000.0);
+                }
+                vk::Result::TIMEOUT => {
+                    tracing::debug!(target_id, "vkWaitForPresent2KHR timed out");
+                }
+                vk::Result::ERROR_OUT_OF_DATE_KHR => {
+                    self.recreate_swapchain(inner.width, inner.height)?;
+                    return Ok(());
+                }
+                other => {
+                    self.obs.report_fault_if_device_lost(other);
+                    tracing::warn!(?other, "vkWaitForPresent2KHR returned unexpected status");
+                }
+            }
+        }
+
         let slot_idx = self.frame_index % FRAMES_IN_FLIGHT;
 
-        // 1. Wait for this slot's prior GPU submission + present fence, then collect its GPU timestamps.
+        // 1. Wait for this slot's prior GPU submission + present fence, then collect GPU timestamps.
         let mut completed_gpu_timing = None;
         unsafe {
             let slot = &mut self.frames[slot_idx];
@@ -685,8 +815,10 @@ impl VulkanRenderer {
                         )
                         .is_ok()
                     {
-                        completed_gpu_timing =
-                            Some(self.obs.compute_timing(raw_ts[0], raw_ts[1], slot.submit_qpc));
+                        completed_gpu_timing = Some(
+                            self.obs
+                                .compute_timing(raw_ts[0], raw_ts[1], slot.submit_qpc),
+                        );
                     }
                     slot.has_timestamps = false;
                 }
@@ -785,7 +917,7 @@ impl VulkanRenderer {
                 .map_err(|e| format!("end_command_buffer failed: {e:?}"))?;
         }
 
-        // 4. Submit with Synchronization2 + Timeline Semaphore + QPC submit anchor for calibrated latency.
+        // 4. Submit with Synchronization2 + Timeline Semaphore + QPC submit anchor.
         self.timeline_counter += 1;
         let signal_value = self.timeline_counter;
         let present_semaphore = self.frames[slot_idx].present_semaphore;
@@ -825,29 +957,51 @@ impl VulkanRenderer {
         self.frames[slot_idx].submit_qpc = submit_qpc;
         self.frames[slot_idx].has_timestamps = true;
 
-        // 5. Present with VK_KHR_swapchain_maintenance1 present fence.
+        // 5. Present with swapchain_maintenance1 fence + optional dynamic present mode + present_id2.
         let present_fences = [self.frames[slot_idx].present_fence];
         let mut present_fence_info =
             vk::SwapchainPresentFenceInfoKHR::default().fences(&present_fences);
+
+        let dynamic_mode_slice = [self
+            .pending_dynamic_present_mode
+            .unwrap_or(self.swapchain.present_mode)];
+        let mut dynamic_mode_info =
+            vk::SwapchainPresentModeInfoKHR::default().present_modes(&dynamic_mode_slice);
+
+        self.present_id_counter += 1;
+        let present_ids = [self.present_id_counter];
+        let mut present_id2_info = vk::PresentId2KHR::default().present_ids(&present_ids);
+
         let wait_sems = [present_semaphore];
         let swapchains = [self.swapchain.handle];
         let image_indices = [image_index];
-        let present_info = vk::PresentInfoKHR::default()
+        let mut present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait_sems)
             .swapchains(&swapchains)
             .image_indices(&image_indices)
             .push_next(&mut present_fence_info);
+
+        if self.pending_dynamic_present_mode.is_some() {
+            present_info = present_info.push_next(&mut dynamic_mode_info);
+        }
+        if self.swapchain.present_id2_active {
+            present_info = present_info.push_next(&mut present_id2_info);
+        }
 
         let present_result =
             unsafe { self.swapchain_loader.queue_present(self.queue, &present_info) };
         match present_result {
             Ok(suboptimal) => {
                 self.frames[slot_idx].present_fence_in_use = true;
+                if let Some(new_mode) = self.pending_dynamic_present_mode.take() {
+                    self.swapchain.present_mode = new_mode;
+                }
                 if suboptimal || acquire_suboptimal {
                     self.needs_resize = true;
                 }
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.pending_dynamic_present_mode = None;
                 self.recreate_swapchain(inner.width, inner.height)?;
             }
             Err(e) => {
@@ -857,19 +1011,27 @@ impl VulkanRenderer {
         }
 
         // 6. Emit structured 1-second telemetry & refresh CPU<->GPU clock calibration.
-        if let Some(summary) = self.telemetry.record_frame(completed_gpu_timing) {
+        if let Some(summary) = self
+            .telemetry
+            .record_frame(completed_gpu_timing, present_wait_ms)
+        {
             let cal = self.obs.refresh_calibration();
             let vram = self
                 .obs
                 .query_vram_budget(&self.instance, self.physical_device);
 
             tracing::info!(
+                mode = ?self.swapchain.present_mode,
                 fps = format_args!("{:.1}", summary.fps),
                 cpu_frame_ms = format_args!("{:.3}", summary.frame_ms),
                 gpu_pass_us = format_args!("{:.1}", summary.avg_gpu_pass_us),
                 queue_latency_us = summary
                     .avg_queue_latency_us
                     .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "n/a".into()),
+                present_wait_ms = summary
+                    .avg_present_wait_ms
+                    .map(|v| format!("{v:.2}"))
                     .unwrap_or_else(|| "n/a".into()),
                 cal_max_dev_ns = cal
                     .map(|c| c.max_deviation_ns)
@@ -888,8 +1050,8 @@ impl VulkanRenderer {
                 .map(|v| format!(" | VRAM {:.0}/{:.0} MiB", v.used_mb, v.budget_mb))
                 .unwrap_or_default();
             window.set_title(&format!(
-                "Vulkan 1.4 3D Cube | {:.0} FPS | GPU {:.1} us{}",
-                summary.fps, summary.avg_gpu_pass_us, vram_str
+                "Vulkan 1.4 3D Cube [{:?}] | {:.0} FPS | GPU {:.1} us{} | [V] Toggle Mode",
+                self.swapchain.present_mode, summary.fps, summary.avg_gpu_pass_us, vram_str
             ));
         }
 
@@ -922,14 +1084,19 @@ impl VulkanRenderer {
         let old_handle = self.swapchain.handle;
         let new_swapchain = create_swapchain(
             &self.surface_loader,
+            &self.surface_caps2_loader,
             &self.swapchain_loader,
             self.physical_device,
             self.surface,
             vk::Extent2D { width, height },
+            self.desired_present_mode,
             self.fifo_latest_ready_supported,
+            self.present_id2_device_enabled,
+            self.present_wait2_device_enabled,
             old_handle,
         )?;
-        self.obs.set_object_name(new_swapchain.handle, c"Main Swapchain");
+        self.obs
+            .set_object_name(new_swapchain.handle, c"Main Swapchain");
 
         let new_depth = create_depth_target(
             &self.instance,
@@ -950,10 +1117,13 @@ impl VulkanRenderer {
 
         tracing::info!(
             extent = format_args!("{}x{}", new_swapchain.extent.width, new_swapchain.extent.height),
+            present_mode = ?new_swapchain.present_mode,
             "Swapchain and Reverse-Z depth recreated"
         );
         self.swapchain = new_swapchain;
         self.depth = new_depth;
+        self.present_id_counter = 0;
+        self.pending_dynamic_present_mode = None;
         Ok(())
     }
 }
@@ -1001,9 +1171,9 @@ impl Drop for VulkanRenderer {
     }
 }
 
-/// Headless GPU self-test verifying rendering, GPU timestamps (`vkCmdWriteTimestamp2` + `hostQueryReset`),
-/// `VK_KHR_calibrated_timestamps`, `VK_EXT_memory_budget`, `VK_EXT_shader_object`, `VK_EXT_descriptor_heap`,
-/// and `hostImageCopy` upload + readback.
+/// Headless GPU self-test verifying rendering, shader binary disk caching (`VK_SHADER_CODE_TYPE_BINARY_EXT`),
+/// GPU timestamps (`vkCmdWriteTimestamp2` + `hostQueryReset`), `VK_KHR_calibrated_timestamps`,
+/// `VK_EXT_memory_budget`, `VK_EXT_descriptor_heap`, and `hostImageCopy` upload + readback.
 pub fn run_headless_verify() -> Result<(), String> {
     const WIDTH: u32 = 256;
     const HEIGHT: u32 = 256;
@@ -1076,8 +1246,12 @@ pub fn run_headless_verify() -> Result<(), String> {
         &detail_texture,
         gpu.zero_init_memory,
     )?;
-    let (vert_shader, frag_shader) = create_heap_shader_objects(&shader_object, &heaps)?;
-    log_shader_binary_sizes(&shader_object, vert_shader, frag_shader);
+    let (vert_shader, frag_shader) = create_or_load_heap_shader_objects(
+        &instance,
+        gpu.physical_device,
+        &shader_object,
+        &heaps,
+    )?;
     let timeline_semaphore = create_timeline_semaphore(&device)?;
     let timestamp_pool = create_timestamp_query_pool(&device)?;
 
@@ -1543,26 +1717,6 @@ unsafe fn record_cube_draw(
     }
 }
 
-fn log_shader_binary_sizes(
-    shader_object: &ext::shader_object::Device,
-    vert_shader: vk::ShaderEXT,
-    frag_shader: vk::ShaderEXT,
-) {
-    let vert_bin = unsafe { shader_object.get_shader_binary_data(vert_shader) }
-        .map(|b| b.len())
-        .unwrap_or(0);
-    let frag_bin = unsafe { shader_object.get_shader_binary_data(frag_shader) }
-        .map(|b| b.len())
-        .unwrap_or(0);
-    tracing::info!(
-        vert_spv_bytes = VERT_SPV.len(),
-        vert_driver_binary_bytes = vert_bin,
-        frag_spv_bytes = FRAG_SPV.len(),
-        frag_driver_binary_bytes = frag_bin,
-        "Shader objects compiled & linked (VK_EXT_shader_object)"
-    );
-}
-
 fn create_timestamp_query_pool(device: &Device) -> Result<vk::QueryPool, String> {
     let info = vk::QueryPoolCreateInfo::default()
         .query_type(vk::QueryType::TIMESTAMP)
@@ -1711,9 +1865,9 @@ fn create_instance(
     let engine_name = CString::new("Neonataku").unwrap();
     let app_info = vk::ApplicationInfo::default()
         .application_name(&app_name)
-        .application_version(vk::make_api_version(0, 0, 4, 0))
+        .application_version(vk::make_api_version(0, 0, 5, 0))
         .engine_name(&engine_name)
-        .engine_version(vk::make_api_version(0, 0, 4, 0))
+        .engine_version(vk::make_api_version(0, 0, 5, 0))
         .api_version(vk::API_VERSION_1_4);
 
     let create_info = vk::InstanceCreateInfo::default()
@@ -1802,6 +1956,8 @@ struct SelectedGpu {
     calibrated_timestamps: bool,
     memory_budget: bool,
     device_fault: bool,
+    present_id2: bool,
+    present_wait2: bool,
 }
 
 fn pick_physical_device(
@@ -1869,6 +2025,8 @@ fn pick_physical_device(
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
+        let present_id2 = has_ext(khr::present_id2::NAME);
+        let present_wait2 = present_id2 && has_ext(khr::present_wait2::NAME);
 
         if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
             best = Some((
@@ -1882,6 +2040,8 @@ fn pick_physical_device(
                     calibrated_timestamps: has_ext(khr::calibrated_timestamps::NAME),
                     memory_budget: has_ext(ext::memory_budget::NAME),
                     device_fault: has_ext(ext::device_fault::NAME),
+                    present_id2,
+                    present_wait2,
                 },
             ));
         }
@@ -1933,6 +2093,12 @@ fn create_logical_device(
         if gpu.fifo_latest_ready {
             device_extensions.push(khr::present_mode_fifo_latest_ready::NAME.as_ptr());
         }
+        if gpu.present_id2 {
+            device_extensions.push(khr::present_id2::NAME.as_ptr());
+        }
+        if gpu.present_wait2 {
+            device_extensions.push(khr::present_wait2::NAME.as_ptr());
+        }
     }
 
     let core_features = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(true);
@@ -1978,6 +2144,12 @@ fn create_logical_device(
         vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default()
             .present_mode_fifo_latest_ready(true);
 
+    let mut present_id2_features =
+        vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
+
+    let mut present_wait2_features =
+        vk::PhysicalDevicePresentWait2FeaturesKHR::default().present_wait2(true);
+
     let mut features2 = vk::PhysicalDeviceFeatures2::default()
         .features(core_features)
         .push_next(&mut features12)
@@ -1997,6 +2169,12 @@ fn create_logical_device(
         features2 = features2.push_next(&mut swapchain_maint1);
         if gpu.fifo_latest_ready {
             features2 = features2.push_next(&mut fifo_latest_ready_features);
+        }
+        if gpu.present_id2 {
+            features2 = features2.push_next(&mut present_id2_features);
+        }
+        if gpu.present_wait2 {
+            features2 = features2.push_next(&mut present_wait2_features);
         }
     }
 
@@ -2018,18 +2196,17 @@ fn create_logical_device(
 #[allow(clippy::too_many_arguments)]
 fn create_swapchain(
     surface_loader: &khr::surface::Instance,
+    surface_caps2_loader: &khr::get_surface_capabilities2::Instance,
     swapchain_loader: &khr::swapchain::Device,
     physical_device: vk::PhysicalDevice,
     surface: vk::SurfaceKHR,
     desired_extent: vk::Extent2D,
+    desired_present_mode: vk::PresentModeKHR,
     fifo_latest_ready_supported: bool,
+    present_id2_enabled: bool,
+    present_wait2_enabled: bool,
     old_swapchain: vk::SwapchainKHR,
 ) -> Result<SwapchainState, String> {
-    let caps = unsafe {
-        surface_loader.get_physical_device_surface_capabilities(physical_device, surface)
-    }
-    .map_err(|e| format!("get_physical_device_surface_capabilities failed: {e:?}"))?;
-
     let formats = unsafe {
         surface_loader.get_physical_device_surface_formats(physical_device, surface)
     }
@@ -2046,20 +2223,76 @@ fn create_swapchain(
         })
         .unwrap_or(formats[0]);
 
-    let present_modes = unsafe {
+    let available_modes = unsafe {
         surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
     }
     .map_err(|e| format!("get_physical_device_surface_present_modes failed: {e:?}"))?;
 
-    let present_mode = if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
-        vk::PresentModeKHR::MAILBOX
+    let present_mode = if available_modes.contains(&desired_present_mode) {
+        desired_present_mode
     } else if fifo_latest_ready_supported
-        && present_modes.contains(&vk::PresentModeKHR::FIFO_LATEST_READY)
+        && available_modes.contains(&vk::PresentModeKHR::FIFO_LATEST_READY)
     {
         vk::PresentModeKHR::FIFO_LATEST_READY
+    } else if available_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+        vk::PresentModeKHR::MAILBOX
     } else {
         vk::PresentModeKHR::FIFO
     };
+
+    // Query SurfaceCapabilities2 + PresentModeCompatibility + PresentId2/PresentWait2 surface support!
+    let mut surface_present_mode =
+        vk::SurfacePresentModeKHR::default().present_mode(present_mode);
+    let surface_info2 = vk::PhysicalDeviceSurfaceInfo2KHR::default()
+        .surface(surface)
+        .push_next(&mut surface_present_mode);
+
+    let mut compat_count_query = vk::SurfacePresentModeCompatibilityKHR::default();
+    let mut pid2_caps = vk::SurfaceCapabilitiesPresentId2KHR::default();
+    let mut pwait2_caps = vk::SurfaceCapabilitiesPresentWait2KHR::default();
+    let mut caps2 = vk::SurfaceCapabilities2KHR::default()
+        .push_next(&mut compat_count_query)
+        .push_next(&mut pid2_caps)
+        .push_next(&mut pwait2_caps);
+    unsafe {
+        surface_caps2_loader
+            .get_physical_device_surface_capabilities2(physical_device, &surface_info2, &mut caps2)
+            .map_err(|e| format!("get_physical_device_surface_capabilities2 failed: {e:?}"))?;
+    }
+
+    let caps = caps2.surface_capabilities;
+    let present_id2_active = present_id2_enabled && pid2_caps.present_id2_supported == vk::TRUE;
+    let present_wait2_active = present_id2_active
+        && present_wait2_enabled
+        && pwait2_caps.present_wait2_supported == vk::TRUE;
+
+    let mut compatible_modes =
+        vec![present_mode; (compat_count_query.present_mode_count as usize).max(1)];
+    if compat_count_query.present_mode_count > 0 {
+        let mut compat_fill =
+            vk::SurfacePresentModeCompatibilityKHR::default().present_modes(&mut compatible_modes);
+        let mut caps2_fill = vk::SurfaceCapabilities2KHR::default().push_next(&mut compat_fill);
+        let _ = unsafe {
+            surface_caps2_loader.get_physical_device_surface_capabilities2(
+                physical_device,
+                &surface_info2,
+                &mut caps2_fill,
+            )
+        };
+    }
+
+    // Keep only modes we actually use (FIFO_LATEST_READY, MAILBOX, FIFO) so dynamic toggling is clean.
+    compatible_modes.retain(|m| {
+        matches!(
+            *m,
+            vk::PresentModeKHR::FIFO_LATEST_READY
+                | vk::PresentModeKHR::MAILBOX
+                | vk::PresentModeKHR::FIFO
+        )
+    });
+    if !compatible_modes.contains(&present_mode) {
+        compatible_modes.push(present_mode);
+    }
 
     let extent = if caps.current_extent.width != u32::MAX {
         caps.current_extent
@@ -2079,8 +2312,19 @@ fn create_swapchain(
         image_count = caps.max_image_count;
     }
 
+    let mut swapchain_flags = vk::SwapchainCreateFlagsKHR::DEFERRED_MEMORY_ALLOCATION;
+    if present_id2_active {
+        swapchain_flags |= vk::SwapchainCreateFlagsKHR::PRESENT_ID_2;
+    }
+    if present_wait2_active {
+        swapchain_flags |= vk::SwapchainCreateFlagsKHR::PRESENT_WAIT_2;
+    }
+
+    let mut present_modes_info =
+        vk::SwapchainPresentModesCreateInfoKHR::default().present_modes(&compatible_modes);
+
     let create_info = vk::SwapchainCreateInfoKHR::default()
-        .flags(vk::SwapchainCreateFlagsKHR::DEFERRED_MEMORY_ALLOCATION)
+        .flags(swapchain_flags)
         .surface(surface)
         .min_image_count(image_count)
         .image_format(format.format)
@@ -2093,7 +2337,8 @@ fn create_swapchain(
         .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
         .present_mode(present_mode)
         .clipped(true)
-        .old_swapchain(old_swapchain);
+        .old_swapchain(old_swapchain)
+        .push_next(&mut present_modes_info);
 
     let handle = unsafe { swapchain_loader.create_swapchain(&create_info, None) }
         .map_err(|e| format!("create_swapchain failed: {e:?}"))?;
@@ -2107,6 +2352,9 @@ fn create_swapchain(
         format,
         extent,
         present_mode,
+        compatible_modes,
+        present_id2_active,
+        present_wait2_active,
         images,
         views,
     })
@@ -2456,10 +2704,91 @@ fn create_descriptor_heaps(
     })
 }
 
-fn create_heap_shader_objects(
+/// Loads pre-compiled native GPU shader binaries from `.shader_cache/` (`VK_SHADER_CODE_TYPE_BINARY_EXT`)
+/// when available and valid for this GPU/driver/UUID/SPIR-V hash, or compiles from SPIR-V and
+/// persists the driver binaries via `vkGetShaderBinaryDataEXT`.
+fn create_or_load_heap_shader_objects(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
     shader_object: &ext::shader_object::Device,
     heaps: &DescriptorHeaps,
 ) -> Result<(vk::ShaderEXT, vk::ShaderEXT), String> {
+    let start = Instant::now();
+
+    let mut so_props = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
+    let core_props = {
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut so_props);
+        unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
+        props2.properties
+    };
+
+    let offsets_key = [
+        heaps.vertex_desc_offset.to_le_bytes(),
+        heaps.albedo_desc_offset.to_le_bytes(),
+        heaps.detail_desc_offset.to_le_bytes(),
+        heaps.sampler_desc_offset.to_le_bytes(),
+    ]
+    .concat();
+    let cache_hash = fnv1a_hash(&[
+        &core_props.vendor_id.to_le_bytes(),
+        &core_props.device_id.to_le_bytes(),
+        &core_props.driver_version.to_le_bytes(),
+        &so_props.shader_binary_uuid,
+        &so_props.shader_binary_version.to_le_bytes(),
+        &offsets_key,
+        VERT_SPV,
+        FRAG_SPV,
+    ]);
+
+    let cache_dir = PathBuf::from(SHADER_CACHE_DIR);
+    let vert_cache_path = cache_dir.join(format!("cube_{cache_hash:016x}.vert.bin"));
+    let frag_cache_path = cache_dir.join(format!("cube_{cache_hash:016x}.frag.bin"));
+
+    // Fast path: attempt loading pre-compiled native GPU shader binaries from disk!
+    if let (Ok(vert_bin), Ok(frag_bin)) = (fs::read(&vert_cache_path), fs::read(&frag_cache_path)) {
+        let bin_infos = [
+            vk::ShaderCreateInfoEXT::default()
+                .flags(vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP)
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .next_stage(vk::ShaderStageFlags::FRAGMENT)
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&vert_bin)
+                .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP)
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .next_stage(vk::ShaderStageFlags::empty())
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&frag_bin)
+                .name(c"main"),
+        ];
+
+        match unsafe { shader_object.create_shaders(&bin_infos, None) } {
+            Ok(shaders) => {
+                tracing::info!(
+                    cache_hit = true,
+                    shader_load_ms = format_args!("{:.3}", start.elapsed().as_secs_f64() * 1_000.0),
+                    vert_binary_bytes = vert_bin.len(),
+                    frag_binary_bytes = frag_bin.len(),
+                    "Loaded native shader objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
+                );
+                return Ok((shaders[0], shaders[1]));
+            }
+            Err((partial, err)) => {
+                for s in partial {
+                    if s != vk::ShaderEXT::null() {
+                        unsafe { shader_object.destroy_shader(s, None) };
+                    }
+                }
+                tracing::warn!(
+                    ?err,
+                    "Cached shader binary rejected by driver; recompiling from SPIR-V"
+                );
+            }
+        }
+    }
+
+    // Cold path: compile & link from SPIR-V, then save native binaries for future runs.
     let vert_mappings = [vk::DescriptorSetAndBindingMappingEXT::default()
         .descriptor_set(0)
         .first_binding(0)
@@ -2532,6 +2861,30 @@ fn create_heap_shader_objects(
 
     let shaders = unsafe { shader_object.create_shaders(&shader_infos, None) }
         .map_err(|(_, e)| format!("vkCreateShadersEXT (DESCRIPTOR_HEAP) failed: {e:?}"))?;
+
+    let mut vert_bin_len = 0usize;
+    let mut frag_bin_len = 0usize;
+    if let (Ok(vert_bin), Ok(frag_bin)) = (
+        unsafe { shader_object.get_shader_binary_data(shaders[0]) },
+        unsafe { shader_object.get_shader_binary_data(shaders[1]) },
+    ) {
+        vert_bin_len = vert_bin.len();
+        frag_bin_len = frag_bin.len();
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            let _ = fs::write(&vert_cache_path, &vert_bin);
+            let _ = fs::write(&frag_cache_path, &frag_bin);
+        }
+    }
+
+    tracing::info!(
+        cache_hit = false,
+        shader_load_ms = format_args!("{:.3}", start.elapsed().as_secs_f64() * 1_000.0),
+        vert_spv_bytes = VERT_SPV.len(),
+        vert_binary_bytes = vert_bin_len,
+        frag_spv_bytes = FRAG_SPV.len(),
+        frag_binary_bytes = frag_bin_len,
+        "Compiled shader objects from SPIR-V and saved native binaries to .shader_cache/"
+    );
 
     Ok((shaders[0], shaders[1]))
 }

@@ -333,6 +333,8 @@ pub struct FrameTelemetry {
     gpu_samples: u64,
     queue_latency_us_sum: f64,
     queue_latency_samples: u64,
+    present_wait_ms_sum: f64,
+    present_wait_samples: u64,
     last_cal_dev_ns: Option<u64>,
 }
 
@@ -341,6 +343,7 @@ pub struct TelemetrySummary {
     pub frame_ms: f64,
     pub avg_gpu_pass_us: f64,
     pub avg_queue_latency_us: Option<f64>,
+    pub avg_present_wait_ms: Option<f64>,
     pub cal_dev_ns: Option<u64>,
 }
 
@@ -353,11 +356,17 @@ impl FrameTelemetry {
             gpu_samples: 0,
             queue_latency_us_sum: 0.0,
             queue_latency_samples: 0,
+            present_wait_ms_sum: 0.0,
+            present_wait_samples: 0,
             last_cal_dev_ns: None,
         }
     }
 
-    pub fn record_frame(&mut self, gpu_timing: Option<GpuFrameTiming>) -> Option<TelemetrySummary> {
+    pub fn record_frame(
+        &mut self,
+        gpu_timing: Option<GpuFrameTiming>,
+        present_wait_ms: Option<f64>,
+    ) -> Option<TelemetrySummary> {
         self.frame_count += 1;
         if let Some(t) = gpu_timing {
             self.gpu_pass_us_sum += t.gpu_pass_us;
@@ -369,6 +378,10 @@ impl FrameTelemetry {
             if t.cal_deviation_ns.is_some() {
                 self.last_cal_dev_ns = t.cal_deviation_ns;
             }
+        }
+        if let Some(pw) = present_wait_ms {
+            self.present_wait_ms_sum += pw;
+            self.present_wait_samples += 1;
         }
 
         let elapsed = self.window_start.elapsed();
@@ -389,6 +402,11 @@ impl FrameTelemetry {
         } else {
             None
         };
+        let avg_present_wait_ms = if self.present_wait_samples > 0 {
+            Some(self.present_wait_ms_sum / self.present_wait_samples as f64)
+        } else {
+            None
+        };
         let cal_dev_ns = self.last_cal_dev_ns;
 
         self.window_start = Instant::now();
@@ -397,12 +415,15 @@ impl FrameTelemetry {
         self.gpu_samples = 0;
         self.queue_latency_us_sum = 0.0;
         self.queue_latency_samples = 0;
+        self.present_wait_ms_sum = 0.0;
+        self.present_wait_samples = 0;
 
         Some(TelemetrySummary {
             fps,
             frame_ms,
             avg_gpu_pass_us,
             avg_queue_latency_us,
+            avg_present_wait_ms,
             cal_dev_ns,
         })
     }
