@@ -3079,7 +3079,10 @@ fn create_swapchain(
     }
 
     let caps = caps2.surface_capabilities;
-    let use_present_pacing = present_mode != vk::PresentModeKHR::MAILBOX;
+    let use_present_pacing = !matches!(
+        present_mode,
+        vk::PresentModeKHR::MAILBOX | vk::PresentModeKHR::IMMEDIATE
+    );
     let present_id2_active =
         use_present_pacing && present_id2_enabled && pid2_caps.present_id2_supported == vk::TRUE;
     let present_wait2_active = present_id2_active
@@ -3089,7 +3092,8 @@ fn create_swapchain(
     let desired_stages = vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END
         | vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT;
     let supported_stages = pt_caps.present_stage_queries & desired_stages;
-    let mut present_timing_active = present_timing_enabled
+    let mut present_timing_active = use_present_pacing
+        && present_timing_enabled
         && present_timing_loader.is_some()
         && pt_caps.present_timing_supported == vk::TRUE
         && !supported_stages.is_empty();
