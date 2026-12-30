@@ -45,10 +45,12 @@ float4 main(UiVertOut input) : SV_Target0
 
     if (kind > 0.5)
     {
-        // Text glyph quad: sample R8_UNORM coverage from ResourceHeapEXT glyph atlas
-        DescriptorHandle<Sampler2D> atlas =
-            DescriptorHandle<Sampler2D>(uint2(pc.atlas_tex_idx, pc.sampler_idx));
-        float cov = atlas.Sample(input.uv).r;
+        // Text glyph quad: sample R8_UNORM coverage from separate ResourceHeapEXT + SamplerHeapEXT
+        DescriptorHandle<Texture2D> atlas =
+            DescriptorHandle<Texture2D>(uint2(pc.atlas_tex_idx, 0));
+        DescriptorHandle<SamplerState> samp =
+            DescriptorHandle<SamplerState>(uint2(pc.sampler_idx, 0));
+        float cov = atlas.Sample(samp, input.uv).r;
         float alpha = cov * input.color.a;
         if (alpha < 0.004)
         {
