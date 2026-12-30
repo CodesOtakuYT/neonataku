@@ -99,7 +99,7 @@ fn main() {
         "shaders/cube.frag.slang",
         "cube.frag.spv",
         "fragment",
-        &[],
+        &["spvRayQueryKHR"],
     );
     compile_slang(
         &slangc,

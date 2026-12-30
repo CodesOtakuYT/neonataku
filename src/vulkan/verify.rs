@@ -13,6 +13,7 @@ use super::memory::{
     create_host_bda_arena_and_heaps, create_texture_arena, destroy_host_bda_arena,
     destroy_texture_arena,
 };
+use super::raytracing::{build_scene_acceleration_structures, destroy_ray_tracing_state};
 use super::shaders::{create_or_load_scene_shaders, destroy_scene_shaders};
 use super::swapchain::{create_depth_target, destroy_depth_target};
 use super::{
@@ -26,8 +27,15 @@ use crate::observability::{GpuObservability, qpc_now};
 use crate::scene::load_scene;
 
 pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
-    const WIDTH: u32 = 384;
-    const HEIGHT: u32 = 384;
+    let (width, height): (u32, u32) = if std::env::var("NEONATAKU_SCREENSHOT").is_ok() {
+        (1280, 800)
+    } else {
+        (384, 384)
+    };
+    #[allow(non_snake_case)]
+    let WIDTH = width;
+    #[allow(non_snake_case)]
+    let HEIGHT = height;
     let extent = vk::Extent2D {
         width: WIDTH,
         height: HEIGHT,
@@ -81,6 +89,16 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
     )?;
 
     let desc_heap_instance = ext::descriptor_heap::Instance::new(&entry, &instance);
+    let rt_state = build_scene_acceleration_structures(
+        &instance,
+        gpu.physical_device,
+        &device,
+        &v14_fn,
+        queue,
+        gpu.queue_family_index,
+        &scene.geometry,
+    )?;
+
     let (host_arena, heaps) = create_host_bda_arena_and_heaps(
         &instance,
         &desc_heap_instance,
@@ -89,6 +107,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         &v14_fn,
         &descriptor_heap,
         &texture_arena,
+        rt_state.tlas_bda,
         &scene,
         gpu.zero_init_memory,
         gpu.memory_priority,
@@ -272,7 +291,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
             sampler_desc_idx: heaps.sampler_desc_idx,
             env_cubemap_idx: heaps.env_cubemap_idx,
             brdf_lut_idx: heaps.brdf_lut_idx,
-            _pad0: 0,
+            _pad0: heaps.tlas_desc_idx,
             _pad1: 0,
         };
         unsafe {
@@ -487,6 +506,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         destroy_dgc_state(&device, &dgc, &dgc_state);
         destroy_scene_shaders(&shader_object, &shaders);
         destroy_host_bda_arena(&device, &v14_fn, &host_arena);
+        destroy_ray_tracing_state(&device, &rt_state);
         destroy_texture_arena(&device, &texture_arena);
         destroy_depth_target(&device, &depth);
         device.destroy_device(None);

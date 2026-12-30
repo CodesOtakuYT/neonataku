@@ -74,6 +74,7 @@ pub(super) struct DescriptorHeaps {
     pub(super) env_cubemap_idx: u32,
     pub(super) brdf_lut_idx: u32,
     pub(super) ui_atlas_idx: u32,
+    pub(super) tlas_desc_idx: u32,
 }
 
 
@@ -414,6 +415,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
     v14_fn: &Vulkan14DeviceFn,
     descriptor_heap: &ext::descriptor_heap::Device,
     texture_arena: &DeviceTextureArena,
+    tlas_bda: vk::DeviceAddress,
     scene: &LoadedScene,
     zero_init_memory: bool,
     memory_priority_enabled: bool,
@@ -428,16 +430,20 @@ pub(super) fn create_host_bda_arena_and_heaps(
         }
     };
     let img_desc_size = get_desc_size(vk::DescriptorType::SAMPLED_IMAGE);
+    let as_desc_size = get_desc_size(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).max(8);
     let samp_desc_size = get_desc_size(vk::DescriptorType::SAMPLER);
 
     let img_align = heap_props.image_descriptor_alignment.max(1);
+    let buf_align = heap_props.buffer_descriptor_alignment.max(1);
     let res_heap_align = heap_props.resource_heap_alignment.max(1);
     let samp_heap_align = heap_props.sampler_heap_alignment.max(1);
 
-    // Pure image-only bindless ResourceHeapEXT: [tex 0 .. tex N-1 | driver reserved]
+    // Bindless ResourceHeapEXT: [tex 0 .. tex N-1 | TLAS | driver reserved]
     let img_stride = img_desc_size.max(img_align);
     let tex_count = texture_arena.entries.len() as u64;
-    let resource_reserved_offset = align_up(tex_count * img_stride, res_heap_align);
+    let tlas_offset = align_up(tex_count * img_stride, as_desc_size.max(buf_align));
+    let tlas_desc_idx = (tlas_offset / as_desc_size) as u32;
+    let resource_reserved_offset = align_up(tlas_offset + as_desc_size, res_heap_align);
     let resource_reserved_size = heap_props.min_resource_heap_reserved_range;
     let resource_heap_size = align_up(
         resource_reserved_offset + resource_reserved_size,
@@ -633,7 +639,10 @@ pub(super) fn create_host_bda_arena_and_heaps(
                     .layout(vk::ImageLayout::GENERAL)
             })
             .collect();
-        let resources: Vec<vk::ResourceDescriptorInfoEXT<'_>> = img_descs
+        let tlas_addr_range = vk::DeviceAddressRangeEXT::default()
+            .address(tlas_bda)
+            .size(0);
+        let mut resources: Vec<vk::ResourceDescriptorInfoEXT<'_>> = img_descs
             .iter()
             .map(|id| {
                 vk::ResourceDescriptorInfoEXT::default()
@@ -641,13 +650,25 @@ pub(super) fn create_host_bda_arena_and_heaps(
                     .data(vk::ResourceDescriptorDataEXT { p_image: id })
             })
             .collect();
-        let res_dst_ranges: Vec<vk::HostAddressRangeEXT<'_>> = (0..texture_arena.entries.len())
+        resources.push(
+            vk::ResourceDescriptorInfoEXT::default()
+                .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .data(vk::ResourceDescriptorDataEXT {
+                    p_address_range: &tlas_addr_range,
+                }),
+        );
+        let mut res_dst_ranges: Vec<vk::HostAddressRangeEXT<'_>> = (0..texture_arena.entries.len())
             .map(|i| vk::HostAddressRangeEXT {
                 address: res_ptr.add((i as u64 * img_stride) as usize).cast(),
                 size: img_desc_size as usize,
                 ..Default::default()
             })
             .collect();
+        res_dst_ranges.push(vk::HostAddressRangeEXT {
+            address: res_ptr.add(tlas_offset as usize).cast(),
+            size: as_desc_size as usize,
+            ..Default::default()
+        });
 
         let r_res = (descriptor_heap.fp().write_resource_descriptors_ext)(
             device.handle(),
@@ -664,7 +685,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
             .address_mode_v(vk::SamplerAddressMode::REPEAT)
             .address_mode_w(vk::SamplerAddressMode::REPEAT)
             .anisotropy_enable(true)
-            .max_anisotropy(8.0)
+            .max_anisotropy(16.0)
             .min_lod(0.0)
             .max_lod(vk::LOD_CLAMP_NONE)];
         let samp_dst_range = [vk::HostAddressRangeEXT {
@@ -760,6 +781,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
         env_cubemap_idx: texture_arena.env_cubemap_idx,
         brdf_lut_idx: texture_arena.brdf_lut_idx,
         ui_atlas_idx: texture_arena.ui_atlas_idx,
+        tlas_desc_idx,
     };
     Ok((arena, heaps))
 }

@@ -468,6 +468,9 @@ pub(super) fn create_logical_device(
         ext::descriptor_heap::NAME.as_ptr(),
         ext::mesh_shader::NAME.as_ptr(),
         ext::device_generated_commands::NAME.as_ptr(),
+        khr::deferred_host_operations::NAME.as_ptr(),
+        khr::acceleration_structure::NAME.as_ptr(),
+        khr::ray_query::NAME.as_ptr(),
     ];
     if gpu.zero_init_memory {
         device_extensions.push(ext::zero_initialize_device_memory::NAME.as_ptr());
@@ -583,6 +586,11 @@ pub(super) fn create_logical_device(
         .device_generated_commands(true)
         .dynamic_generated_pipeline_layout(true);
 
+    let mut as_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+        .acceleration_structure(true);
+
+    let mut rq_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+
     let mut zero_init_features =
         vk::PhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT::default()
             .zero_initialize_device_memory(true);
@@ -652,7 +660,9 @@ pub(super) fn create_logical_device(
         .push_next(&mut descriptor_heap_features)
         .push_next(&mut features11)
         .push_next(&mut mesh_shader_features)
-        .push_next(&mut dgc_features);
+        .push_next(&mut dgc_features)
+        .push_next(&mut as_features)
+        .push_next(&mut rq_features);
 
     if gpu.zero_init_memory {
         features2 = features2.push_next(&mut zero_init_features);

@@ -182,8 +182,17 @@ pub fn load_gltf_scene(path: &Path, max_instances: usize, openpbr_slot: u32) -> 
             .map(|t| get_tex(t.texture().source().index(), MipMode::Srgb))
             .unwrap_or(if emissive_factor.iter().any(|&c| c > 0.0) { 0 } else { 2 });
 
+        let alpha_cutoff = match mat.alpha_mode() {
+            gltf::material::AlphaMode::Mask => mat.alpha_cutoff().unwrap_or(0.5),
+            _ => 0.0,
+        };
         materials.push(MaterialGpu {
-            base_color_factor,
+            base_color_factor: [
+                base_color_factor[0],
+                base_color_factor[1],
+                base_color_factor[2],
+                alpha_cutoff,
+            ],
             emissive_roughness: [
                 emissive_factor[0],
                 emissive_factor[1],

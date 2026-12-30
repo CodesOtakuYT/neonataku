@@ -114,7 +114,7 @@ struct VertexData
 static VertexData vd;
 
 #define u_viewPosition ((*pc.globals).camera_pos_time.xyz)
-static const int u_numActiveLightSources = 2;
+static const int u_numActiveLightSources = 1;
 static const bool u_refractionTwoSided = false;
 
 #define M_FLOAT_EPS 1e-8
@@ -2343,7 +2343,12 @@ float4 main(VertexData _vd) : SV_Target0
     DescriptorHandle<Texture2D> aoTex = DescriptorHandle<Texture2D>(uint2(ao_idx, 0));
     DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
 
-    float3 albedo_tex = (*albedoTex).Sample(*linearSamp, vd.texcoord_0).rgb;
+    float4 albedo_rgba = (*albedoTex).Sample(*linearSamp, vd.texcoord_0);
+    if (mat.base_color_factor.a > 0.0 && albedo_rgba.a < mat.base_color_factor.a)
+    {
+        discard;
+    }
+    float3 albedo_tex = albedo_rgba.rgb;
     float3 mr_tex = (*mrTex).Sample(*linearSamp, vd.texcoord_0).rgb;
     float3 normal_tex = (*normalTex).Sample(*linearSamp, vd.texcoord_0).rgb;
     float3 emissive_tex = (*emissiveTex).Sample(*linearSamp, vd.texcoord_0).rgb;
@@ -2405,7 +2410,34 @@ float4 main(VertexData _vd) : SV_Target0
         openpbr_out
     );
 
-    // Apply micro-cavity AO + glTF emissive glow and ACES filmic tone mapping (linear -> B8G8R8A8_SRGB)
-    float3 hdr = openpbr_out.color * lerp(0.28, 1.0, ao) + emissive * 2.4;
-    return float4(aces_filmic(hdr * 0.55), 1.0);
+    // Hardware RT sun shadow query via VK_KHR_ray_query + ResourceHeapEXT TLAS
+    float sun_vis = 1.0;
+    {
+        float3 sun_dir = normalize(float3(0.45, 0.78, 0.42));
+        if (dot(N_geom, sun_dir) > 0.0)
+        {
+            DescriptorHandle<RaytracingAccelerationStructure> tlas =
+                DescriptorHandle<RaytracingAccelerationStructure>(uint2(g._pad0, 0));
+            RayDesc ray;
+            ray.Origin = vd.positionWorld + N_geom * 0.008;
+            ray.Direction = sun_dir;
+            ray.TMin = 0.005;
+            ray.TMax = 50.0;
+            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+            q.TraceRayInline(*tlas, 0, 0xFF, ray);
+            q.Proceed();
+            if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            {
+                sun_vis = 0.22;
+            }
+        }
+        else
+        {
+            sun_vis = 0.28;
+        }
+    }
+
+    // Apply hardware RT sun shadow + micro-cavity AO + glTF emissive glow + ACES filmic
+    float3 hdr = openpbr_out.color * lerp(0.28, 1.0, ao) * sun_vis + emissive * 2.4;
+    return float4(aces_filmic(hdr * 0.72), 1.0);
 }

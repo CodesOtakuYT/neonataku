@@ -2,6 +2,7 @@ mod device;
 mod dgc;
 mod gpu_types;
 mod memory;
+mod raytracing;
 mod retire;
 mod shaders;
 mod swapchain;
@@ -36,6 +37,9 @@ use self::gpu_types::{
 use self::memory::{
     DescriptorHeaps, DeviceTextureArena, HostBdaArena, create_host_bda_arena_and_heaps,
     create_texture_arena, destroy_host_bda_arena, destroy_texture_arena, upload_ui_atlas,
+};
+use self::raytracing::{
+    RayTracingState, build_scene_acceleration_structures, destroy_ray_tracing_state,
 };
 use self::retire::RetireQueue;
 use self::shaders::{SceneShaders, create_or_load_scene_shaders, destroy_scene_shaders};
@@ -122,6 +126,7 @@ pub struct VulkanRenderer {
 
     depth: DepthTarget,
     texture_arena: DeviceTextureArena,
+    rt_state: RayTracingState,
     host_arena: HostBdaArena,
     heaps: DescriptorHeaps,
     shaders: SceneShaders,
@@ -246,6 +251,16 @@ impl VulkanRenderer {
         )?;
 
         let desc_heap_instance = ext::descriptor_heap::Instance::new(&entry, &instance);
+        let rt_state = build_scene_acceleration_structures(
+            &instance,
+            gpu.physical_device,
+            &device,
+            &v14_fn,
+            queue,
+            gpu.queue_family_index,
+            &scene.geometry,
+        )?;
+
         let (host_arena, heaps) = create_host_bda_arena_and_heaps(
             &instance,
             &desc_heap_instance,
@@ -254,6 +269,7 @@ impl VulkanRenderer {
             &v14_fn,
             &descriptor_heap,
             &texture_arena,
+            rt_state.tlas_bda,
             &scene,
             gpu.zero_init_memory,
             gpu.memory_priority,
@@ -375,6 +391,7 @@ impl VulkanRenderer {
             present_id_counter: 0,
             depth,
             texture_arena,
+            rt_state,
             host_arena,
             heaps,
             shaders,
@@ -690,7 +707,7 @@ impl VulkanRenderer {
             sampler_desc_idx: self.heaps.sampler_desc_idx,
             env_cubemap_idx: self.heaps.env_cubemap_idx,
             brdf_lut_idx: self.heaps.brdf_lut_idx,
-            _pad0: 0,
+            _pad0: self.heaps.tlas_desc_idx,
             _pad1: 0,
         };
 
@@ -1095,6 +1112,7 @@ impl Drop for VulkanRenderer {
             destroy_scene_shaders(&self.shader_object, &self.shaders);
 
             destroy_host_bda_arena(&self.device, &self.v14_fn, &self.host_arena);
+            destroy_ray_tracing_state(&self.device, &self.rt_state);
             destroy_texture_arena(&self.device, &self.texture_arena);
             destroy_depth_target(&self.device, &self.depth);
 
@@ -1376,7 +1394,7 @@ unsafe fn record_gpu_driven_scene(
         shader_object.cmd_set_scissor_with_count(cmd, &[scissor]);
         shader_object.cmd_set_rasterizer_discard_enable(cmd, false);
         shader_object.cmd_set_polygon_mode(cmd, vk::PolygonMode::FILL);
-        shader_object.cmd_set_cull_mode(cmd, vk::CullModeFlags::BACK);
+        shader_object.cmd_set_cull_mode(cmd, vk::CullModeFlags::NONE);
         shader_object.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
         shader_object.cmd_set_rasterization_samples(cmd, vk::SampleCountFlags::TYPE_1);
         shader_object.cmd_set_sample_mask(cmd, vk::SampleCountFlags::TYPE_1, &[0x1]);

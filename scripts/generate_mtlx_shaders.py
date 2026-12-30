@@ -302,7 +302,7 @@ struct VertexData
 static VertexData vd;
 
 #define u_viewPosition ((*pc.globals).camera_pos_time.xyz)
-static const int u_numActiveLightSources = 2;
+static const int u_numActiveLightSources = 1;
 static const bool u_refractionTwoSided = false;
 
 """
@@ -340,7 +340,12 @@ float4 main(VertexData _vd) : SV_Target0
     DescriptorHandle<Texture2D> aoTex = DescriptorHandle<Texture2D>(uint2(ao_idx, 0));
     DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
 
-    float3 albedo_tex = (*albedoTex).Sample(*linearSamp, vd.texcoord_0).rgb;
+    float4 albedo_rgba = (*albedoTex).Sample(*linearSamp, vd.texcoord_0);
+    if (mat.base_color_factor.a > 0.0 && albedo_rgba.a < mat.base_color_factor.a)
+    {{
+        discard;
+    }}
+    float3 albedo_tex = albedo_rgba.rgb;
     float3 mr_tex = (*mrTex).Sample(*linearSamp, vd.texcoord_0).rgb;
     float3 normal_tex = (*normalTex).Sample(*linearSamp, vd.texcoord_0).rgb;
     float3 emissive_tex = (*emissiveTex).Sample(*linearSamp, vd.texcoord_0).rgb;
