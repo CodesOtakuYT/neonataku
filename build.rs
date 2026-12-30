@@ -115,4 +115,18 @@ fn main() {
         "fragment",
         &[],
     );
+    compile_slang(
+        &slangc,
+        "shaders/ui.vert.slang",
+        "ui.vert.spv",
+        "vertex",
+        &[],
+    );
+    compile_slang(
+        &slangc,
+        "shaders/ui.frag.slang",
+        "ui.frag.spv",
+        "fragment",
+        &[],
+    );
 }

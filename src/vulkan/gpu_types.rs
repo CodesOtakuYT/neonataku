@@ -69,6 +69,16 @@ pub(super) struct CullPushConstants {
     pub(super) globals_bda_copy: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(super) struct UiPushConstants {
+    pub(super) quads_bda: u64,
+    pub(super) screen_w: f32,
+    pub(super) screen_h: f32,
+    pub(super) atlas_tex_idx: u32,
+    pub(super) sampler_idx: u32,
+}
+
 // Compile-time layout guarantees matching Slang `-fvk-use-scalar-layout` byte-for-byte.
 const _: () = assert!(mem::size_of::<Vertex>() == 80);
 const _: () = assert!(mem::size_of::<Meshlet>() == 64);

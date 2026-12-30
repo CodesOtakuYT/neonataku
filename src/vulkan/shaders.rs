@@ -6,7 +6,7 @@ use jay_ash::{Instance, ext, vk};
 
 use super::{
     CULL_SPV, FRAG_DEBUG_SPV, FRAG_HOLO_SPV, FRAG_OPENPBR_SPV, MESH_SPV, SHADER_CACHE_DIR,
-    TASK_SPV,
+    TASK_SPV, UI_FRAG_SPV, UI_VERT_SPV,
 };
 
 pub(super) fn fnv1a_hash(chunks: &[&[u8]]) -> u64 {
@@ -28,6 +28,8 @@ pub(super) struct SceneShaders {
     pub(super) frag_openpbr: vk::ShaderEXT,
     pub(super) frag_holo: vk::ShaderEXT,
     pub(super) frag_debug: vk::ShaderEXT,
+    pub(super) ui_vert: vk::ShaderEXT,
+    pub(super) ui_frag: vk::ShaderEXT,
 }
 
 
@@ -57,11 +59,13 @@ pub(super) fn create_or_load_scene_shaders(
         FRAG_OPENPBR_SPV,
         FRAG_HOLO_SPV,
         FRAG_DEBUG_SPV,
+        UI_VERT_SPV,
+        UI_FRAG_SPV,
     ]);
 
     let cache_dir = PathBuf::from(SHADER_CACHE_DIR);
-    let names = ["cull", "task", "mesh", "openpbr", "holo", "debug"];
-    let paths: [PathBuf; 6] =
+    let names = ["cull", "task", "mesh", "openpbr", "holo", "debug", "ui_vert", "ui_frag"];
+    let paths: [PathBuf; 8] =
         std::array::from_fn(|i| cache_dir.join(format!("scene_{cache_hash:016x}.{}.bin", names[i])));
 
     let comp_flags = vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
@@ -113,6 +117,20 @@ pub(super) fn create_or_load_scene_shaders(
                 .code_type(vk::ShaderCodeTypeEXT::BINARY)
                 .code(&bins[5])
                 .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(comp_flags)
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .next_stage(vk::ShaderStageFlags::FRAGMENT)
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&bins[6])
+                .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(comp_flags)
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .next_stage(vk::ShaderStageFlags::empty())
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&bins[7])
+                .name(c"main"),
         ];
 
         match unsafe { shader_object.create_shaders(&infos, None) } {
@@ -120,10 +138,10 @@ pub(super) fn create_or_load_scene_shaders(
                 let total_bin_bytes: usize = bins.iter().map(Vec::len).sum();
                 tracing::info!(
                     cache_hit = true,
-                    shader_count = 6,
+                    shader_count = 8,
                     shader_load_ms = format_args!("{:.3}", start.elapsed().as_secs_f64() * 1_000.0),
                     total_binary_bytes = total_bin_bytes,
-                    "Loaded 6 native Shader Objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
+                    "Loaded 8 native Shader Objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
                 );
                 return Ok(SceneShaders {
                     cull: s[0],
@@ -132,6 +150,8 @@ pub(super) fn create_or_load_scene_shaders(
                     frag_openpbr: s[3],
                     frag_holo: s[4],
                     frag_debug: s[5],
+                    ui_vert: s[6],
+                    ui_frag: s[7],
                 });
             }
             Err((partial, err)) => {
@@ -214,6 +234,30 @@ pub(super) fn create_or_load_scene_shaders(
         format!("vkCreateShadersEXT(COMPUTE+FRAGS) failed: {e:?}")
     })?;
 
+    let ui_pair = unsafe {
+        let ui_flags = vk::ShaderCreateFlagsEXT::LINK_STAGE | vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
+        shader_object.create_shaders(
+            &[
+                vk::ShaderCreateInfoEXT::default()
+                    .flags(ui_flags)
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .next_stage(vk::ShaderStageFlags::FRAGMENT)
+                    .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+                    .code(UI_VERT_SPV)
+                    .name(c"main"),
+                vk::ShaderCreateInfoEXT::default()
+                    .flags(ui_flags)
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .next_stage(vk::ShaderStageFlags::empty())
+                    .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+                    .code(UI_FRAG_SPV)
+                    .name(c"main"),
+            ],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("vkCreateShadersEXT(UI_VERT+UI_FRAG) failed: {e:?}"))?;
+
     let out = SceneShaders {
         cull: singles[0],
         task: task_mesh[0],
@@ -221,6 +265,8 @@ pub(super) fn create_or_load_scene_shaders(
         frag_openpbr: singles[1],
         frag_holo: singles[2],
         frag_debug: singles[3],
+        ui_vert: ui_pair[0],
+        ui_frag: ui_pair[1],
     };
 
     let all_handles = [
@@ -230,6 +276,8 @@ pub(super) fn create_or_load_scene_shaders(
         out.frag_openpbr,
         out.frag_holo,
         out.frag_debug,
+        out.ui_vert,
+        out.ui_frag,
     ];
     let mut total_bin_bytes = 0usize;
     if fs::create_dir_all(&cache_dir).is_ok() {
@@ -257,6 +305,8 @@ pub(super) unsafe fn destroy_scene_shaders(
     shaders: &SceneShaders,
 ) {
     unsafe {
+        shader_object.destroy_shader(shaders.ui_frag, None);
+        shader_object.destroy_shader(shaders.ui_vert, None);
         shader_object.destroy_shader(shaders.frag_debug, None);
         shader_object.destroy_shader(shaders.frag_holo, None);
         shader_object.destroy_shader(shaders.frag_openpbr, None);

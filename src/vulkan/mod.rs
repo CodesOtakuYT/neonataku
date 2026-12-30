@@ -23,15 +23,16 @@ use crate::ibl::generate_studio_ibl;
 use crate::math::extract_frustum_planes_reverse_z;
 use crate::observability::{FrameTelemetry, GpuObservability, qpc_frequency, qpc_now};
 use crate::scene::{load_scene, render_mode_name};
+use crate::ui::{HudSnapshot, MAX_UI_QUADS, UiQuad, UiSystem};
 
 use self::device::{
     Vulkan14DeviceFn, create_instance, create_logical_device, create_surface, pick_physical_device,
 };
 use self::dgc::{DgcState, create_dgc_state, destroy_dgc_state};
-use self::gpu_types::{CullPushConstants, DgcMeshDrawCommand, DrawData, SceneGlobals};
+use self::gpu_types::{CullPushConstants, DgcMeshDrawCommand, DrawData, SceneGlobals, UiPushConstants};
 use self::memory::{
     DescriptorHeaps, DeviceTextureArena, HostBdaArena, create_host_bda_arena_and_heaps,
-    create_texture_arena, destroy_host_bda_arena, destroy_texture_arena,
+    create_texture_arena, destroy_host_bda_arena, destroy_texture_arena, upload_ui_atlas,
 };
 use self::retire::RetireQueue;
 use self::shaders::{SceneShaders, create_or_load_scene_shaders, destroy_scene_shaders};
@@ -46,6 +47,8 @@ const MESH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scene.mesh.spv
 const FRAG_OPENPBR_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.frag.spv"));
 const FRAG_HOLO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/holo.frag.spv"));
 const FRAG_DEBUG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/debug.frag.spv"));
+const UI_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.vert.spv"));
+const UI_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.frag.spv"));
 
 const FRAMES_IN_FLIGHT: usize = 2;
 pub(crate) const MAX_INSTANCES: usize = 16_384;
@@ -102,6 +105,10 @@ pub struct VulkanRenderer {
 
     obs: GpuObservability,
     telemetry: FrameTelemetry,
+    ui: UiSystem,
+    hud_fps: f64,
+    hud_cull_us: f64,
+    hud_render_us: f64,
 
     swapchain: SwapchainState,
     desired_present_mode: vk::PresentModeKHR,
@@ -342,6 +349,10 @@ impl VulkanRenderer {
             qpc_freq: qpc_frequency(),
             obs,
             telemetry: FrameTelemetry::new(),
+            ui: UiSystem::new(),
+            hud_fps: 0.0,
+            hud_cull_us: 0.0,
+            hud_render_us: 0.0,
             swapchain,
             desired_present_mode,
             pending_dynamic_present_mode: None,
@@ -666,6 +677,50 @@ impl VulkanRenderer {
             ptr::write(self.host_arena.scene_globals_mapped.add(slot_idx), globals);
         }
 
+        // 3b. Build Taffy + cosmic-text (English + Arabic RTL) HUD and upload dirty atlas via hostImageCopy.
+        if let Some(ref timing) = completed_gpu_timing {
+            self.hud_cull_us = timing.gpu_cull_us;
+            self.hud_render_us = timing.gpu_render_us;
+        }
+        if dt > 0.0001 {
+            let inst_fps = 1.0 / dt as f64;
+            self.hud_fps = if self.hud_fps <= 0.0 {
+                inst_fps
+            } else {
+                self.hud_fps * 0.92 + inst_fps * 0.08
+            };
+        }
+        let mode_str = format!("{:?}", self.swapchain.present_mode);
+        let hud = HudSnapshot {
+            scene_name: &self.scene_name,
+            present_mode: &mode_str,
+            shading_mode: render_mode_name(self.render_mode),
+            fps: self.hud_fps,
+            gpu_cull_us: self.hud_cull_us,
+            gpu_render_us: self.hud_render_us,
+            visible_draws: self.last_gpu_visible_draws,
+            total_instances: instance_count,
+        };
+        self.ui.build_hud(extent.width, extent.height, &hud);
+        if let Some(atlas_pixels) = self.ui.take_dirty_atlas() {
+            unsafe {
+                upload_ui_atlas(&self.device, &self.v14_fn, &self.texture_arena, atlas_pixels)?;
+            }
+        }
+        let ui_quads = self.ui.quads();
+        let ui_quad_count = ui_quads.len().min(MAX_UI_QUADS) as u32;
+        let slot_ui_quads_bda = self.host_arena.ui_quads.device_address
+            + (slot_idx * MAX_UI_QUADS * mem::size_of::<UiQuad>()) as u64;
+        if ui_quad_count > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ui_quads.as_ptr(),
+                    self.host_arena.ui_quads_mapped.add(slot_idx * MAX_UI_QUADS),
+                    ui_quad_count as usize,
+                );
+            }
+        }
+
         // 4. Record GPU Compute Cull -> DGC Indirect Render Pass.
         let cmd = self.frames[slot_idx].command_buffer;
         let pool = self.frames[slot_idx].command_pool;
@@ -706,6 +761,7 @@ impl VulkanRenderer {
                 instance_count,
                 timestamp_pool,
                 true,
+                Some((slot_ui_quads_bda, ui_quad_count)),
             );
 
             self.device
@@ -1059,6 +1115,7 @@ unsafe fn record_gpu_driven_scene(
     instance_count: u32,
     timestamp_pool: vk::QueryPool,
     transition_to_present: bool,
+    ui_pass: Option<(u64, u32)>,
 ) {
     let color_range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1301,6 +1358,60 @@ unsafe fn record_gpu_driven_scene(
 
         // Execute ALL surviving GPU-culled instances in ONE call (already preprocessed above!).
         (dgc.fp().cmd_execute_generated_commands_ext)(cmd, vk::TRUE, &gen_info);
+
+        // Optional Taffy + cosmic-text UI overlay (1 instanced draw call, zero vertex buffers!).
+        if let Some((ui_quads_bda, ui_quad_count)) = ui_pass
+            && ui_quad_count > 0
+        {
+            shader_object.cmd_bind_shaders(
+                cmd,
+                &[
+                    vk::ShaderStageFlags::TASK_EXT,
+                    vk::ShaderStageFlags::MESH_EXT,
+                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ],
+                &[
+                    vk::ShaderEXT::null(),
+                    vk::ShaderEXT::null(),
+                    shaders.ui_vert,
+                    shaders.ui_frag,
+                ],
+            );
+            shader_object.cmd_set_vertex_input(cmd, &[], &[]);
+            shader_object.cmd_set_primitive_topology(cmd, vk::PrimitiveTopology::TRIANGLE_LIST);
+            shader_object.cmd_set_primitive_restart_enable(cmd, false);
+            shader_object.cmd_set_cull_mode(cmd, vk::CullModeFlags::NONE);
+            shader_object.cmd_set_depth_test_enable(cmd, false);
+            shader_object.cmd_set_depth_write_enable(cmd, false);
+            shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::TRUE]);
+            shader_object.cmd_set_color_blend_equation(
+                cmd,
+                0,
+                &[vk::ColorBlendEquationEXT::default()
+                    .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                    .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                    .color_blend_op(vk::BlendOp::ADD)
+                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                    .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                    .alpha_blend_op(vk::BlendOp::ADD)],
+            );
+
+            let ui_pc = UiPushConstants {
+                quads_bda: ui_quads_bda,
+                screen_w: extent.width as f32,
+                screen_h: extent.height as f32,
+                atlas_tex_idx: heaps.ui_atlas_idx,
+                sampler_idx: heaps.sampler_desc_idx,
+            };
+            let ui_pc_bytes: &[u8] = bytemuck::bytes_of(&ui_pc);
+            let push_info = vk::PushDataInfoEXT::default()
+                .offset(0)
+                .data(vk::HostAddressRangeConstEXT::default().address(ui_pc_bytes));
+            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_info);
+
+            device.cmd_draw(cmd, 6, ui_quad_count, 0, 0);
+        }
 
         device.cmd_end_rendering(cmd);
 

@@ -545,10 +545,13 @@ pub(super) fn create_logical_device(
         .vulkan_memory_model(true)
         .vulkan_memory_model_device_scope(true);
 
+    let mut features11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+
     let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
         .synchronization2(true)
         .dynamic_rendering(true)
-        .maintenance4(true);
+        .maintenance4(true)
+        .shader_demote_to_helper_invocation(true);
 
     let mut features14 = vk::PhysicalDeviceVulkan14Features::default()
         .host_image_copy(true)
@@ -647,6 +650,7 @@ pub(super) fn create_logical_device(
         .push_next(&mut device_address_commands_features)
         .push_next(&mut shader_object_features)
         .push_next(&mut descriptor_heap_features)
+        .push_next(&mut features11)
         .push_next(&mut mesh_shader_features)
         .push_next(&mut dgc_features);
 

@@ -6,6 +6,7 @@ mod mesh;
 mod observability;
 mod scene;
 mod texture;
+mod ui;
 mod vulkan;
 
 use std::path::PathBuf;

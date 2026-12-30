@@ -9,6 +9,7 @@ use super::gpu_types::{SceneGlobals, align_up};
 use crate::gltf_loader::LoadedScene;
 use crate::ibl::IblAssets;
 use crate::texture::TextureSource;
+use crate::ui::{MAX_UI_QUADS, UI_ATLAS_SIZE, UiQuad};
 
 pub(super) struct SubBuffer {
     pub(super) buffer: vk::Buffer,
@@ -32,8 +33,10 @@ pub(super) struct HostBdaArena {
     pub(super) scene_globals: SubBuffer,
     pub(super) seeds: SubBuffer,
     pub(super) draw_count_readback: SubBuffer,
+    pub(super) ui_quads: SubBuffer,
     pub(super) scene_globals_mapped: *mut SceneGlobals,
     pub(super) draw_count_readback_mapped: *const u32,
+    pub(super) ui_quads_mapped: *mut UiQuad,
 }
 
 /// Single suballocated `DEVICE_LOCAL` BDA arena for GPU-generated indirect execution:
@@ -54,6 +57,7 @@ pub(super) struct DeviceTextureArena {
     pub(super) entries: Vec<TextureEntry>,
     pub(super) env_cubemap_idx: u32,
     pub(super) brdf_lut_idx: u32,
+    pub(super) ui_atlas_idx: u32,
 }
 
 
@@ -69,6 +73,7 @@ pub(super) struct DescriptorHeaps {
     pub(super) sampler_desc_idx: u32,
     pub(super) env_cubemap_idx: u32,
     pub(super) brdf_lut_idx: u32,
+    pub(super) ui_atlas_idx: u32,
 }
 
 
@@ -185,6 +190,37 @@ pub(super) fn create_texture_arena(
         common_type_bits &= reqs.memory_type_bits;
         images.push(img);
         formats.push(vk::Format::R16G16_SFLOAT);
+        mips_list.push(1);
+        view_types.push(vk::ImageViewType::TYPE_2D);
+        layer_counts.push(1);
+    }
+
+    // Dynamic UI Glyph Atlas (R8_UNORM, updated on-demand via hostImageCopy)
+    let ui_atlas_idx = images.len() as u32;
+    {
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8_UNORM)
+            .extent(vk::Extent3D {
+                width: UI_ATLAS_SIZE,
+                height: UI_ATLAS_SIZE,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let img = unsafe { device.create_image(&info, None) }
+            .map_err(|e| format!("create_image(ui_atlas) failed: {e:?}"))?;
+        let reqs = unsafe { device.get_image_memory_requirements(img) };
+        let offset = align_up(total_size, reqs.alignment.max(1));
+        offsets.push(offset);
+        total_size = offset + reqs.size;
+        common_type_bits &= reqs.memory_type_bits;
+        images.push(img);
+        formats.push(vk::Format::R8_UNORM);
         mips_list.push(1);
         view_types.push(vk::ImageViewType::TYPE_2D);
         layer_counts.push(1);
@@ -329,7 +365,35 @@ pub(super) fn create_texture_arena(
         entries,
         env_cubemap_idx,
         brdf_lut_idx,
+        ui_atlas_idx,
     })
+}
+
+pub(super) unsafe fn upload_ui_atlas(
+    device: &Device,
+    v14_fn: &Vulkan14DeviceFn,
+    arena: &DeviceTextureArena,
+    pixels: &[u8],
+) -> Result<(), String> {
+    let img = arena.entries[arena.ui_atlas_idx as usize].image;
+    let regions = [vk::MemoryToImageCopy::default()
+        .host_pointer(pixels.as_ptr().cast())
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .image_extent(vk::Extent3D {
+            width: UI_ATLAS_SIZE,
+            height: UI_ATLAS_SIZE,
+            depth: 1,
+        })];
+    let copy_info = vk::CopyMemoryToImageInfo::default()
+        .dst_image(img)
+        .dst_image_layout(vk::ImageLayout::GENERAL)
+        .regions(&regions);
+    unsafe { v14_fn.copy_memory_to_image(device, &copy_info) }
 }
 
 pub(super) unsafe fn destroy_texture_arena(device: &Device, arena: &DeviceTextureArena) {
@@ -399,6 +463,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
 
     let scene_globals_bytes = (FRAMES_IN_FLIGHT * mem::size_of::<SceneGlobals>()) as vk::DeviceSize;
     let draw_count_rb_bytes = (FRAMES_IN_FLIGHT * 16) as vk::DeviceSize;
+    let ui_quads_bytes = (FRAMES_IN_FLIGHT * MAX_UI_QUADS * mem::size_of::<UiQuad>()) as vk::DeviceSize;
 
     let bda_storage =
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -420,10 +485,11 @@ pub(super) fn create_host_bda_arena_and_heaps(
             draw_count_rb_bytes,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         ), // 10: async draw count readback
+        (ui_quads_bytes, bda_storage),                             // 11: per-frame UiQuad[]
     ];
 
-    let mut buffers = [vk::Buffer::null(); 11];
-    let mut mem_offsets = [0u64; 11];
+    let mut buffers = [vk::Buffer::null(); 12];
+    let mut mem_offsets = [0u64; 12];
     let mut total_size = 0u64;
     let mut common_type_bits = u32::MAX;
 
@@ -480,7 +546,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }
         .map_err(|e| format!("allocate_memory(host_bda_arena) failed: {e:?}"))?;
 
-    let mut bdas = [0u64; 11];
+    let mut bdas = [0u64; 12];
     for i in 0..11 {
         unsafe { device.bind_buffer_memory(buffers[i], memory, mem_offsets[i]) }
             .map_err(|e| format!("bind_buffer_memory(host_arena[{i}]) failed: {e:?}"))?;
@@ -500,7 +566,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
         size: sampler_heap_size,
     };
 
-    let (scene_globals_mapped, draw_count_readback_mapped) = unsafe {
+    let (scene_globals_mapped, draw_count_readback_mapped, ui_quads_mapped) = unsafe {
         let arena_ptr = v14_fn.map_memory2(device, memory, 0, total_size)? as *mut u8;
 
         ptr::copy_nonoverlapping(
@@ -625,6 +691,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
         (
             arena_ptr.add(mem_offsets[8] as usize).cast::<SceneGlobals>(),
             arena_ptr.add(mem_offsets[10] as usize).cast::<u32>(),
+            arena_ptr.add(mem_offsets[11] as usize).cast::<UiQuad>(),
         )
     };
 
@@ -674,8 +741,13 @@ pub(super) fn create_host_bda_arena_and_heaps(
             buffer: buffers[10],
             device_address: bdas[10],
         },
+        ui_quads: SubBuffer {
+            buffer: buffers[11],
+            device_address: bdas[11],
+        },
         scene_globals_mapped,
         draw_count_readback_mapped,
+        ui_quads_mapped,
     };
     let heaps = DescriptorHeaps {
         resource_bind_range,
@@ -687,6 +759,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
         sampler_desc_idx,
         env_cubemap_idx: texture_arena.env_cubemap_idx,
         brdf_lut_idx: texture_arena.brdf_lut_idx,
+        ui_atlas_idx: texture_arena.ui_atlas_idx,
     };
     Ok((arena, heaps))
 }
@@ -698,6 +771,7 @@ pub(super) unsafe fn destroy_host_bda_arena(
 ) {
     unsafe {
         let _ = v14_fn.unmap_memory2(device, arena.memory);
+        device.destroy_buffer(arena.ui_quads.buffer, None);
         device.destroy_buffer(arena.draw_count_readback.buffer, None);
         device.destroy_buffer(arena.seeds.buffer, None);
         device.destroy_buffer(arena.scene_globals.buffer, None);

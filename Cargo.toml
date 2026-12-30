@@ -12,3 +12,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 gltf = "1.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+taffy = "0.9"
+cosmic-text = "0.15"
