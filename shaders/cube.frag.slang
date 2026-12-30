@@ -2418,7 +2418,9 @@ float4 main(VertexData _vd) : SV_Target0
         mapped_normal = normalize(T * (invmax * n_ts.x) + B * (invmax * n_ts.y) + N_geom * n_ts.z);
     }
 
-    float3 V = normalize(g.camera_pos_time.xyz - vd.positionWorld);
+    float3 to_cam = g.camera_pos_time.xyz - vd.positionWorld;
+    float cam_dist = length(to_cam);
+    float3 V = to_cam / max(cam_dist, 1e-5);
     float3 N = normalize(mapped_normal);
     if (dot(N, V) < 0.0)
     {
@@ -2427,6 +2429,8 @@ float4 main(VertexData _vd) : SV_Target0
     float NdotV = max(dot(N, V), 1e-4);
 
     // 1. Hardware RT Sun Shadow + Sky-Visibility AO via VK_KHR_ray_query (2 RT rays/px on RTX 3050!)
+    // Distance-scaled ray origin bias prevents LOD1/LOD2 meshes from self-shadowing against LOD0 BLAS.
+    float rt_bias = max(0.008, cam_dist * 0.018);
     DescriptorHandle<RaytracingAccelerationStructure> tlas =
         DescriptorHandle<RaytracingAccelerationStructure>(uint2(g._pad0, 0));
     float3 sun_dir = normalize(float3(0.42, 0.82, 0.38));
@@ -2435,10 +2439,10 @@ float4 main(VertexData _vd) : SV_Target0
     if (NdotL > 0.0)
     {
         RayDesc sun_ray;
-        sun_ray.Origin = vd.positionWorld + N_geom * 0.008;
+        sun_ray.Origin = vd.positionWorld + N_geom * rt_bias;
         sun_ray.Direction = sun_dir;
-        sun_ray.TMin = 0.005;
-        sun_ray.TMax = 50.0;
+        sun_ray.TMin = rt_bias * 0.5;
+        sun_ray.TMax = max(50.0, cam_dist * 2.5);
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q_sun;
         q_sun.TraceRayInline(*tlas, 0, 0xFF, sun_ray);
         q_sun.Proceed();
@@ -2450,10 +2454,10 @@ float4 main(VertexData _vd) : SV_Target0
     {
         float3 sky_dir = normalize(N + float3(0.0, 0.75, 0.0));
         RayDesc sky_ray;
-        sky_ray.Origin = vd.positionWorld + N_geom * 0.012;
+        sky_ray.Origin = vd.positionWorld + N_geom * (rt_bias * 1.2);
         sky_ray.Direction = sky_dir;
-        sky_ray.TMin = 0.01;
-        sky_ray.TMax = 8.0;
+        sky_ray.TMin = rt_bias * 0.6;
+        sky_ray.TMax = max(8.0, rt_bias * 6.0);
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q_sky;
         q_sky.TraceRayInline(*tlas, 0, 0xFF, sky_ray);
         q_sky.Proceed();
