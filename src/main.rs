@@ -7,6 +7,7 @@ mod observability;
 mod scene;
 mod texture;
 mod ui;
+mod voxel_planet;
 mod vulkan;
 
 use std::path::PathBuf;
@@ -264,6 +265,9 @@ fn parse_gltf_arg() -> Option<PathBuf> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--galaxy") {
         return None;
+    }
+    if args.iter().any(|a| a == "--voxel-planet") {
+        return Some(PathBuf::from("builtin:voxel-planet"));
     }
     if let Some(pos) = args.iter().position(|a| a == "--gltf")
         && let Some(p) = args.get(pos + 1)

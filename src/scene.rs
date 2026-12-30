@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 pub fn discover_scene_catalog(initial: Option<&Path>) -> (Vec<Option<PathBuf>>, usize) {
     let mut catalog: Vec<Option<PathBuf>> = Vec::new();
+    catalog.push(Some(PathBuf::from("builtin:voxel-planet")));
     let sponza = PathBuf::from("assets/Sponza/Sponza.gltf");
     if sponza.is_file() {
         catalog.push(Some(sponza));
@@ -166,6 +167,9 @@ pub fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
 }
 
 pub fn load_scene(gltf_path: Option<&Path>) -> Result<LoadedScene, String> {
+    if gltf_path == Some(Path::new("builtin:voxel-planet")) {
+        return Ok(crate::voxel_planet::build_voxel_planet_scene());
+    }
     if let Some(path) = gltf_path {
         return load_gltf_scene(path, MAX_INSTANCES, SHADER_SLOT_OPENPBR);
     }
