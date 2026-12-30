@@ -6,10 +6,68 @@
 //! match 100% physically.
 
 use std::f32::consts::PI;
+use std::path::Path;
 
-pub const ENV_BASE_SIZE: u32 = 128;
-pub const ENV_MIP_LEVELS: u32 = 7; // 128, 64, 32, 16, 8, 4, 2
+pub const ENV_BASE_SIZE: u32 = 256;
+pub const ENV_MIP_LEVELS: u32 = 8; // 256, 128, 64, 32, 16, 8, 4, 2
 pub const BRDF_LUT_SIZE: u32 = 64;
+
+struct EquirectHdr {
+    width: u32,
+    height: u32,
+    rgb: Vec<f32>,
+}
+
+impl EquirectHdr {
+    fn load(path: &Path) -> Option<Self> {
+        let img = image::open(path).ok()?.into_rgb32f();
+        let (width, height) = img.dimensions();
+        tracing::info!(path = %path.display(), width, height, "Loaded real Radiance .hdr sky environment");
+        Some(Self {
+            width,
+            height,
+            rgb: img.into_raw(),
+        })
+    }
+
+    #[inline]
+    fn sample(&self, dir: [f32; 3]) -> [f32; 3] {
+        let d = norm3(dir);
+        let u = (d[2].atan2(d[0]) / (2.0 * PI) + 0.5).rem_euclid(1.0);
+        let v = (d[1].clamp(-1.0, 1.0).acos() / PI).clamp(0.0, 1.0);
+
+        let fx = u * (self.width - 1) as f32;
+        let fy = v * (self.height - 1) as f32;
+        let x0 = (fx.floor() as u32).min(self.width - 1);
+        let y0 = (fy.floor() as u32).min(self.height - 1);
+        let x1 = (x0 + 1) % self.width;
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let fetch = |x: u32, y: u32| -> [f32; 3] {
+            let i = ((y * self.width + x) * 3) as usize;
+            // Clamp extreme sun fireflies to keep f16 prefiltering artifact-free
+            [
+                self.rgb[i].min(64.0),
+                self.rgb[i + 1].min(64.0),
+                self.rgb[i + 2].min(64.0),
+            ]
+        };
+
+        let c00 = fetch(x0, y0);
+        let c10 = fetch(x1, y0);
+        let c01 = fetch(x0, y1);
+        let c11 = fetch(x1, y1);
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let top = c00[c] * (1.0 - tx) + c10[c] * tx;
+            let bot = c01[c] * (1.0 - tx) + c11[c] * tx;
+            out[c] = top * (1.0 - ty) + bot * ty;
+        }
+        out
+    }
+}
 
 pub struct EnvMipLevel {
     pub size: u32,
@@ -205,10 +263,17 @@ fn integrate_brdf(n_dot_v: f32, roughness: f32) -> (f32, f32) {
     (a / SAMPLES as f32, b / SAMPLES as f32)
 }
 
-fn generate_env_mip(mip: u32) -> EnvMipLevel {
+fn generate_env_mip(mip: u32, hdr: Option<&EquirectHdr>) -> EnvMipLevel {
     let size = (ENV_BASE_SIZE >> mip).max(1);
     let roughness = mip as f32 / (ENV_MIP_LEVELS - 1) as f32;
     let samples: u32 = if mip == 0 { 1 } else { 32 };
+    let sample_env = |dir: [f32; 3]| -> [f32; 3] {
+        if let Some(h) = hdr {
+            h.sample(dir)
+        } else {
+            sample_hdr_sky(dir)
+        }
+    };
     let mut faces = vec![0u16; (6 * size * size * 4) as usize];
     for face in 0..6u32 {
         for y in 0..size {
@@ -217,7 +282,7 @@ fn generate_env_mip(mip: u32) -> EnvMipLevel {
                 let u = ((x as f32 + 0.5) / size as f32) * 2.0 - 1.0;
                 let n = cubemap_dir(face, u, v);
                 let col = if samples == 1 {
-                    sample_hdr_sky(n)
+                    sample_env(n)
                 } else {
                     let mut acc = [0.0f32; 3];
                     let mut total_w = 0.0f32;
@@ -233,7 +298,7 @@ fn generate_env_mip(mip: u32) -> EnvMipLevel {
                         ]);
                         let w = dot3(n, l).max(0.0);
                         if w > 0.0 {
-                            let c = sample_hdr_sky(l);
+                            let c = sample_env(l);
                             acc[0] += c[0] * w;
                             acc[1] += c[1] * w;
                             acc[2] += c[2] * w;
@@ -258,9 +323,11 @@ fn generate_env_mip(mip: u32) -> EnvMipLevel {
 }
 
 pub fn generate_studio_ibl() -> IblAssets {
+    let hdr = EquirectHdr::load(Path::new("assets/sky.hdr"));
+    let hdr_ref = hdr.as_ref();
     std::thread::scope(|s| {
         let mip_handles: Vec<_> = (0..ENV_MIP_LEVELS)
-            .map(|mip| s.spawn(move || generate_env_mip(mip)))
+            .map(|mip| s.spawn(move || generate_env_mip(mip, hdr_ref)))
             .collect();
 
         let brdf_handle = s.spawn(|| {

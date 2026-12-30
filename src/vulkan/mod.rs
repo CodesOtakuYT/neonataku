@@ -307,7 +307,13 @@ impl VulkanRenderer {
 
         let vram = obs.query_vram_budget(&instance, gpu.physical_device);
         let mut camera = OrbitCamera::new();
-        camera.set_initial_distance(scene.camera_distance);
+        if scene.name.contains("Sponza") {
+            camera.position = [-0.55, 0.15, 0.0];
+            camera.yaw = std::f32::consts::FRAC_PI_2;
+            camera.pitch = 0.08;
+        } else {
+            camera.set_initial_distance(scene.camera_distance);
+        }
         tracing::info!(
             gpu = %gpu.name,
             scene = %scene.name,

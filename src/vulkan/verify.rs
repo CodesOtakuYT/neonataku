@@ -8,7 +8,7 @@ use super::device::{
     create_instance, create_logical_device, find_memory_type, pick_physical_device,
 };
 use super::dgc::{create_dgc_state, destroy_dgc_state};
-use super::gpu_types::{DgcMeshDrawCommand, DrawData, SceneGlobals};
+use super::gpu_types::{DgcMeshDrawCommand, DrawData, SceneGlobals, SkyPushConstants};
 use super::memory::{
     create_host_bda_arena_and_heaps, create_texture_arena, destroy_host_bda_arena,
     destroy_texture_arena,
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::camera::OrbitCamera;
 use crate::ibl::generate_studio_ibl;
-use crate::math::extract_frustum_planes_reverse_z;
+use crate::math::{extract_frustum_planes_reverse_z, vec3_cross, vec3_norm};
 use crate::observability::{GpuObservability, qpc_now};
 use crate::scene::load_scene;
 
@@ -215,7 +215,13 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         .map_err(|e| format!("bind_buffer_memory(verify_readback) failed: {e:?}"))?;
 
     let mut camera = OrbitCamera::new();
-    camera.set_initial_distance(scene.camera_distance);
+    if scene.name.contains("Sponza") {
+        camera.position = [-0.55, 0.15, 0.0];
+        camera.yaw = std::f32::consts::FRAC_PI_2;
+        camera.pitch = 0.08;
+    } else {
+        camera.set_initial_distance(scene.camera_distance);
+    }
     let (view_proj, cam_pos) = camera.view_proj(1.0);
     let frustum_planes = extract_frustum_planes_reverse_z(view_proj);
     let instance_count = scene.default_instances;
@@ -230,6 +236,19 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
             0
         } else {
             SHADER_SLOT_DEBUG
+        };
+        let screenshot_path = std::env::var("NEONATAKU_SCREENSHOT").ok();
+        let fwd = camera.forward();
+        let right = vec3_norm(vec3_cross(fwd, [0.0, 1.0, 0.0]));
+        let up = vec3_norm(vec3_cross(right, fwd));
+        let sky_pc = SkyPushConstants {
+            cam_forward: [fwd[0], fwd[1], fwd[2], (camera.fov_y_rad * 0.5).tan()],
+            cam_right: [right[0], right[1], right[2], WIDTH as f32 / HEIGHT as f32],
+            cam_up: [up[0], up[1], up[2], 0.0],
+            env_cubemap_idx: heaps.env_cubemap_idx,
+            sampler_idx: heaps.sampler_desc_idx,
+            _pad0: 0,
+            _pad1: 0,
         };
         let globals = SceneGlobals {
             view_proj,
@@ -296,7 +315,11 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
                 count,
                 timestamp_pool,
                 false,
-                None,
+                if render_mode == 0 && tl_val == 1 && screenshot_path.is_some() {
+                    Some(sky_pc)
+                } else {
+                    None
+                },
                 None,
             );
 
@@ -407,6 +430,16 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
             .src_image_layout(vk::ImageLayout::GENERAL)
             .regions(&regions);
         unsafe { v14_fn.copy_image_to_memory(&device, &copy_info)? };
+
+        if render_mode == 0
+            && tl_val == 1
+            && let Some(ref out_path) = screenshot_path
+        {
+            if let Some(img_buf) = image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels.clone()) {
+                let _ = img_buf.save(out_path);
+                tracing::info!(path = %out_path, "Saved verification screenshot");
+            }
+        }
 
         Ok((pixels, raw_ts, submit_qpc, gpu_draw_count, first_cmd))
     };
