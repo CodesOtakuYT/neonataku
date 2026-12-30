@@ -35,13 +35,15 @@ impl ApplicationHandler for App {
         let _span = tracing::info_span!("app_init").entered();
         let attrs = Window::default_attributes()
             .with_title("Neonataku Vulkan 1.4 GPU-Driven Engine (glTF + MaterialX OpenPBR + DGC + Mesh Shaders)")
-            .with_inner_size(LogicalSize::new(1280, 800));
+            .with_inner_size(LogicalSize::new(1280, 800))
+            .with_visible(false);
 
         let window = event_loop
             .create_window(attrs)
             .expect("failed to create window");
         let renderer = VulkanRenderer::new(&window, self.gltf_path.as_deref())
             .expect("failed to initialize Vulkan 1.4");
+        window.set_visible(true);
 
         self.window = Some(window);
         self.renderer = Some(renderer);

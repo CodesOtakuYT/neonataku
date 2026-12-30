@@ -14,3 +14,9 @@ gltf = "1.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 taffy = "0.9"
 cosmic-text = "0.15"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
