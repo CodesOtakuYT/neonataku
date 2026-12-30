@@ -1,12 +1,20 @@
 #version 460
 
+// Adapted from MaterialX 1.39.6 OpenPBR vertex shader (materials/generated/open_pbr_cube.vert.glsl)
+// for Neonataku's Vulkan 1.4 architecture:
+//   - Programmable vertex pulling from VK_EXT_descriptor_heap Resource Heap (set=0, binding=0)
+//   - Transforms pushed inline via vkCmdPushDataEXT (no UBO, no VkPipelineLayout)
+//   - Full world-space TBN frame (normal, tangent, bitangent) for MaterialX OpenPBR normalmap & GGX
+
 struct Vertex {
     vec3 position;
     float _pad0;
     vec3 normal;
     float _pad1;
+    vec3 tangent;
+    float _pad2;
     vec2 uv;
-    vec2 _pad2;
+    vec2 _pad3;
     vec4 color;
 };
 
@@ -23,17 +31,23 @@ layout(push_constant) uniform FrameConstants {
     float _pad2;
 } pc;
 
-layout(location = 0) out vec3 v_world_pos;
-layout(location = 1) out vec3 v_world_normal;
-layout(location = 2) out vec2 v_uv;
-layout(location = 3) out vec3 v_color;
+layout(location = 0) out vec3 v_normal_world;
+layout(location = 1) out vec3 v_tangent_world;
+layout(location = 2) out vec3 v_bitangent_world;
+layout(location = 3) out vec3 v_position_world;
+layout(location = 4) out vec2 v_uv;
+layout(location = 5) out vec3 v_color;
 
 void main() {
     Vertex v = vertices[gl_VertexIndex];
-    vec4 world_pos = pc.model * vec4(v.position, 1.0);
+    vec4 h_pos_world = pc.model * vec4(v.position, 1.0);
     gl_Position = pc.mvp * vec4(v.position, 1.0);
-    v_world_pos = world_pos.xyz;
-    v_world_normal = normalize(mat3(pc.model) * v.normal);
+
+    mat3 normal_mat = mat3(pc.model);
+    v_normal_world = normalize(normal_mat * v.normal);
+    v_tangent_world = normalize(normal_mat * v.tangent);
+    v_bitangent_world = cross(v_normal_world, v_tangent_world);
+    v_position_world = h_pos_world.xyz;
     v_uv = v.uv;
     v_color = v.color.rgb;
 }

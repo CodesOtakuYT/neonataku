@@ -1,0 +1,62 @@
+<?xml version="1.0"?>
+<materialx version="1.39" colorspace="lin_rec709">
+  <!-- Textured OpenPBR Surface material for the Vulkan 1.4 3D Cube -->
+  <nodegraph name="NG_neon_cube">
+    <texcoord name="uv0" type="vector2">
+      <input name="index" type="integer" value="0" />
+    </texcoord>
+
+    <image name="albedo_tex" type="color3">
+      <input name="file" type="filename" value="albedo.png" colorspace="srgb_texture" />
+      <input name="texcoord" type="vector2" nodename="uv0" />
+    </image>
+
+    <!-- Packed ARM texture: R = AO, G = Roughness, B = Metalness -->
+    <image name="arm_tex" type="vector3">
+      <input name="file" type="filename" value="arm.png" />
+      <input name="texcoord" type="vector2" nodename="uv0" />
+    </image>
+
+    <extract name="roughness_ch" type="float">
+      <input name="in" type="vector3" nodename="arm_tex" />
+      <input name="index" type="integer" value="1" />
+    </extract>
+
+    <extract name="metalness_ch" type="float">
+      <input name="in" type="vector3" nodename="arm_tex" />
+      <input name="index" type="integer" value="2" />
+    </extract>
+
+    <image name="normal_tex" type="vector3">
+      <input name="file" type="filename" value="normal.png" />
+      <input name="texcoord" type="vector2" nodename="uv0" />
+    </image>
+
+    <normalmap name="surface_normal" type="vector3">
+      <input name="in" type="vector3" nodename="normal_tex" />
+      <input name="scale" type="float" value="1.0" />
+    </normalmap>
+
+    <output name="out_base_color" type="color3" nodename="albedo_tex" />
+    <output name="out_roughness" type="float" nodename="roughness_ch" />
+    <output name="out_metalness" type="float" nodename="metalness_ch" />
+    <output name="out_normal" type="vector3" nodename="surface_normal" />
+  </nodegraph>
+
+  <open_pbr_surface name="SR_neon_cube" type="surfaceshader">
+    <input name="base_weight" type="float" value="1.0" />
+    <input name="base_color" type="color3" nodegraph="NG_neon_cube" output="out_base_color" />
+    <input name="base_metalness" type="float" nodegraph="NG_neon_cube" output="out_metalness" />
+    <input name="specular_weight" type="float" value="1.0" />
+    <input name="specular_roughness" type="float" nodegraph="NG_neon_cube" output="out_roughness" />
+    <input name="specular_ior" type="float" value="1.5" />
+    <input name="coat_weight" type="float" value="0.65" />
+    <input name="coat_roughness" type="float" value="0.08" />
+    <input name="coat_ior" type="float" value="1.5" />
+    <input name="geometry_normal" type="vector3" nodegraph="NG_neon_cube" output="out_normal" />
+  </open_pbr_surface>
+
+  <surfacematerial name="M_neon_cube" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="SR_neon_cube" />
+  </surfacematerial>
+</materialx>

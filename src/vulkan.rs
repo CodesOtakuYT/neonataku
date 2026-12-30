@@ -15,7 +15,7 @@ use crate::math::{
     mat4_translation,
 };
 use crate::observability::{FrameTelemetry, GpuObservability, qpc_now};
-use crate::texture::{ProceduralTexture, generate_albedo_texture, generate_detail_texture};
+use crate::texture::{ProceduralTexture, generate_pbr_texture_set};
 
 const VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.vert.spv"));
 const FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.frag.spv"));
@@ -33,8 +33,10 @@ pub struct Vertex {
     pub _pad0: f32,
     pub normal: [f32; 3],
     pub _pad1: f32,
+    pub tangent: [f32; 3],
+    pub _pad2: f32,
     pub uv: [f32; 2],
-    pub _pad2: [f32; 2],
+    pub _pad3: [f32; 2],
     pub color: [f32; 4],
 }
 
@@ -53,6 +55,7 @@ const fn make_face(
     p2: [f32; 3],
     p3: [f32; 3],
     normal: [f32; 3],
+    tangent: [f32; 3],
     color: [f32; 4],
 ) -> [Vertex; 4] {
     [
@@ -61,8 +64,10 @@ const fn make_face(
             _pad0: 0.0,
             normal,
             _pad1: 0.0,
+            tangent,
+            _pad2: 0.0,
             uv: [0.0, 1.0],
-            _pad2: [0.0, 0.0],
+            _pad3: [0.0, 0.0],
             color,
         },
         Vertex {
@@ -70,8 +75,10 @@ const fn make_face(
             _pad0: 0.0,
             normal,
             _pad1: 0.0,
+            tangent,
+            _pad2: 0.0,
             uv: [1.0, 1.0],
-            _pad2: [0.0, 0.0],
+            _pad3: [0.0, 0.0],
             color,
         },
         Vertex {
@@ -79,8 +86,10 @@ const fn make_face(
             _pad0: 0.0,
             normal,
             _pad1: 0.0,
+            tangent,
+            _pad2: 0.0,
             uv: [1.0, 0.0],
-            _pad2: [0.0, 0.0],
+            _pad3: [0.0, 0.0],
             color,
         },
         Vertex {
@@ -88,8 +97,10 @@ const fn make_face(
             _pad0: 0.0,
             normal,
             _pad1: 0.0,
+            tangent,
+            _pad2: 0.0,
             uv: [0.0, 0.0],
-            _pad2: [0.0, 0.0],
+            _pad3: [0.0, 0.0],
             color,
         },
     ]
@@ -105,7 +116,8 @@ fn cube_vertices() -> [Vertex; 24] {
             [H, H, H],
             [-H, H, H],
             [0.0, 0.0, 1.0],
-            [1.0, 0.36, 0.48, 1.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.42, 0.52, 1.0],
         ),
         // -Z Back (mint)
         make_face(
@@ -114,7 +126,8 @@ fn cube_vertices() -> [Vertex; 24] {
             [-H, H, -H],
             [H, H, -H],
             [0.0, 0.0, -1.0],
-            [0.20, 0.96, 0.72, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.24, 0.96, 0.74, 1.0],
         ),
         // +X Right (electric blue)
         make_face(
@@ -123,7 +136,8 @@ fn cube_vertices() -> [Vertex; 24] {
             [H, H, -H],
             [H, H, H],
             [1.0, 0.0, 0.0],
-            [0.32, 0.58, 1.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [0.36, 0.62, 1.0, 1.0],
         ),
         // -X Left (amber gold)
         make_face(
@@ -132,7 +146,8 @@ fn cube_vertices() -> [Vertex; 24] {
             [-H, H, H],
             [-H, H, -H],
             [-1.0, 0.0, 0.0],
-            [1.0, 0.78, 0.24, 1.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.80, 0.30, 1.0],
         ),
         // +Y Top (violet)
         make_face(
@@ -141,7 +156,8 @@ fn cube_vertices() -> [Vertex; 24] {
             [H, H, -H],
             [-H, H, -H],
             [0.0, 1.0, 0.0],
-            [0.74, 0.42, 1.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.78, 0.48, 1.0, 1.0],
         ),
         // -Y Bottom (cyan)
         make_face(
@@ -150,7 +166,8 @@ fn cube_vertices() -> [Vertex; 24] {
             [H, -H, H],
             [-H, -H, H],
             [0.0, -1.0, 0.0],
-            [0.18, 0.88, 1.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.22, 0.90, 1.0, 1.0],
         ),
     ];
 
@@ -389,7 +406,8 @@ struct DescriptorHeaps {
 
     vertex_desc_offset: u32,
     albedo_desc_offset: u32,
-    detail_desc_offset: u32,
+    arm_desc_offset: u32,
+    normal_desc_offset: u32,
     sampler_desc_offset: u32,
 }
 
@@ -473,7 +491,8 @@ pub struct VulkanRenderer {
     vertex_buffer: BufferAllocation,
     index_buffer: BufferAllocation,
     albedo_texture: TextureImage,
-    detail_texture: TextureImage,
+    arm_texture: TextureImage,
+    normal_texture: TextureImage,
     heaps: DescriptorHeaps,
     vert_shader: vk::ShaderEXT,
     frag_shader: vk::ShaderEXT,
@@ -569,27 +588,36 @@ impl VulkanRenderer {
         )?;
         obs.set_object_name(index_buffer.buffer, c"Cube Index Buffer (UINT8)");
 
-        let albedo_cpu = generate_albedo_texture(256);
-        let detail_cpu = generate_detail_texture(256);
+        let pbr_cpu = generate_pbr_texture_set(256);
         let albedo_texture = upload_texture_host_image_copy(
             &instance,
             gpu.physical_device,
             &device,
             &v14_fn,
-            &albedo_cpu,
+            &pbr_cpu.albedo,
             vk::Format::R8G8B8A8_SRGB,
         )?;
-        obs.set_object_name(albedo_texture.image, c"Albedo Texture (256x256, 9 mips)");
+        obs.set_object_name(albedo_texture.image, c"PBR Albedo Texture (256x256, 9 mips)");
 
-        let detail_texture = upload_texture_host_image_copy(
+        let arm_texture = upload_texture_host_image_copy(
             &instance,
             gpu.physical_device,
             &device,
             &v14_fn,
-            &detail_cpu,
+            &pbr_cpu.arm,
             vk::Format::R8G8B8A8_UNORM,
         )?;
-        obs.set_object_name(detail_texture.image, c"Detail Texture (256x256, 9 mips)");
+        obs.set_object_name(arm_texture.image, c"PBR ARM Texture (256x256, 9 mips)");
+
+        let normal_texture = upload_texture_host_image_copy(
+            &instance,
+            gpu.physical_device,
+            &device,
+            &v14_fn,
+            &pbr_cpu.normal,
+            vk::Format::R8G8B8A8_UNORM,
+        )?;
+        obs.set_object_name(normal_texture.image, c"PBR Normal Texture (256x256, 9 mips)");
 
         let desc_heap_instance = ext::descriptor_heap::Instance::new(&entry, &instance);
         let heaps = create_descriptor_heaps(
@@ -601,7 +629,8 @@ impl VulkanRenderer {
             &descriptor_heap,
             &vertex_buffer,
             &albedo_texture,
-            &detail_texture,
+            &arm_texture,
+            &normal_texture,
             gpu.zero_init_memory,
         )?;
         obs.set_object_name(
@@ -671,7 +700,8 @@ impl VulkanRenderer {
             vertex_buffer,
             index_buffer,
             albedo_texture,
-            detail_texture,
+            arm_texture,
+            normal_texture,
             heaps,
             vert_shader,
             frag_shader,
@@ -1198,7 +1228,8 @@ impl Drop for VulkanRenderer {
             destroy_buffer(&self.device, &self.heaps.resource_buffer);
             destroy_buffer(&self.device, &self.heaps.sampler_buffer);
             destroy_texture(&self.device, &self.albedo_texture);
-            destroy_texture(&self.device, &self.detail_texture);
+            destroy_texture(&self.device, &self.arm_texture);
+            destroy_texture(&self.device, &self.normal_texture);
             destroy_buffer(&self.device, &self.index_buffer);
             destroy_buffer(&self.device, &self.vertex_buffer);
             destroy_depth_target(&self.device, &self.depth);
@@ -1265,20 +1296,29 @@ pub fn run_headless_verify() -> Result<(), String> {
         &v14_fn,
         gpu.zero_init_memory,
     )?;
+    let pbr_cpu = generate_pbr_texture_set(256);
     let albedo_texture = upload_texture_host_image_copy(
         &instance,
         gpu.physical_device,
         &device,
         &v14_fn,
-        &generate_albedo_texture(256),
+        &pbr_cpu.albedo,
         vk::Format::R8G8B8A8_SRGB,
     )?;
-    let detail_texture = upload_texture_host_image_copy(
+    let arm_texture = upload_texture_host_image_copy(
         &instance,
         gpu.physical_device,
         &device,
         &v14_fn,
-        &generate_detail_texture(256),
+        &pbr_cpu.arm,
+        vk::Format::R8G8B8A8_UNORM,
+    )?;
+    let normal_texture = upload_texture_host_image_copy(
+        &instance,
+        gpu.physical_device,
+        &device,
+        &v14_fn,
+        &pbr_cpu.normal,
         vk::Format::R8G8B8A8_UNORM,
     )?;
 
@@ -1292,7 +1332,8 @@ pub fn run_headless_verify() -> Result<(), String> {
         &descriptor_heap,
         &vertex_buffer,
         &albedo_texture,
-        &detail_texture,
+        &arm_texture,
+        &normal_texture,
         gpu.zero_init_memory,
     )?;
     let (vert_shader, frag_shader) = create_or_load_heap_shader_objects(
@@ -1507,7 +1548,8 @@ pub fn run_headless_verify() -> Result<(), String> {
         destroy_buffer(&device, &heaps.resource_buffer);
         destroy_buffer(&device, &heaps.sampler_buffer);
         destroy_texture(&device, &albedo_texture);
-        destroy_texture(&device, &detail_texture);
+        destroy_texture(&device, &arm_texture);
+        destroy_texture(&device, &normal_texture);
         destroy_buffer(&device, &index_buffer);
         destroy_buffer(&device, &vertex_buffer);
         destroy_depth_target(&device, &depth);
@@ -2531,7 +2573,8 @@ fn create_descriptor_heaps(
     descriptor_heap: &ext::descriptor_heap::Device,
     vertex_buffer: &BufferAllocation,
     albedo_texture: &TextureImage,
-    detail_texture: &TextureImage,
+    arm_texture: &TextureImage,
+    normal_texture: &TextureImage,
     zero_init_memory: bool,
 ) -> Result<DescriptorHeaps, String> {
     let mut heap_props = vk::PhysicalDeviceDescriptorHeapPropertiesEXT::default();
@@ -2551,10 +2594,12 @@ fn create_descriptor_heaps(
     let res_heap_align = heap_props.resource_heap_alignment.max(1);
     let samp_heap_align = heap_props.sampler_heap_alignment.max(1);
 
+    // Resource Heap layout: [vertex storage buffer | albedo | arm | normal | driver reserved]
     let vertex_desc_offset = 0u64;
     let albedo_desc_offset = align_up(vertex_desc_offset + buf_desc_size, img_align);
-    let detail_desc_offset = align_up(albedo_desc_offset + img_desc_size, img_align);
-    let resource_reserved_offset = align_up(detail_desc_offset + img_desc_size, res_heap_align);
+    let arm_desc_offset = align_up(albedo_desc_offset + img_desc_size, img_align);
+    let normal_desc_offset = align_up(arm_desc_offset + img_desc_size, img_align);
+    let resource_reserved_offset = align_up(normal_desc_offset + img_desc_size, res_heap_align);
     let resource_reserved_size = heap_props.min_resource_heap_reserved_range;
     let resource_heap_size = align_up(
         resource_reserved_offset + resource_reserved_size,
@@ -2627,34 +2672,31 @@ fn create_descriptor_heaps(
             size: vertex_buffer.size,
         };
 
-        let albedo_view_info = vk::ImageViewCreateInfo::default()
-            .image(albedo_texture.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(albedo_texture.format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: albedo_texture.mip_levels,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
+        let make_view_info = |tex: &TextureImage| {
+            vk::ImageViewCreateInfo::default()
+                .image(tex.image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(tex.format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: tex.mip_levels,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+        };
+        let albedo_view_info = make_view_info(albedo_texture);
+        let arm_view_info = make_view_info(arm_texture);
+        let normal_view_info = make_view_info(normal_texture);
+
         let albedo_img_desc = vk::ImageDescriptorInfoEXT::default()
             .view(&albedo_view_info)
             .layout(vk::ImageLayout::GENERAL);
-
-        let detail_view_info = vk::ImageViewCreateInfo::default()
-            .image(detail_texture.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(detail_texture.format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: detail_texture.mip_levels,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
-        let detail_img_desc = vk::ImageDescriptorInfoEXT::default()
-            .view(&detail_view_info)
+        let arm_img_desc = vk::ImageDescriptorInfoEXT::default()
+            .view(&arm_view_info)
+            .layout(vk::ImageLayout::GENERAL);
+        let normal_img_desc = vk::ImageDescriptorInfoEXT::default()
+            .view(&normal_view_info)
             .layout(vk::ImageLayout::GENERAL);
 
         let resources = [
@@ -2671,7 +2713,12 @@ fn create_descriptor_heaps(
             vk::ResourceDescriptorInfoEXT::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
                 .data(vk::ResourceDescriptorDataEXT {
-                    p_image: &detail_img_desc,
+                    p_image: &arm_img_desc,
+                }),
+            vk::ResourceDescriptorInfoEXT::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .data(vk::ResourceDescriptorDataEXT {
+                    p_image: &normal_img_desc,
                 }),
         ];
 
@@ -2687,7 +2734,12 @@ fn create_descriptor_heaps(
                 ..Default::default()
             },
             vk::HostAddressRangeEXT {
-                address: base_ptr.add(detail_desc_offset as usize).cast(),
+                address: base_ptr.add(arm_desc_offset as usize).cast(),
+                size: img_desc_size as usize,
+                ..Default::default()
+            },
+            vk::HostAddressRangeEXT {
+                address: base_ptr.add(normal_desc_offset as usize).cast(),
                 size: img_desc_size as usize,
                 ..Default::default()
             },
@@ -2754,7 +2806,8 @@ fn create_descriptor_heaps(
         sampler_reserved_size,
         vertex_desc_offset: vertex_desc_offset as u32,
         albedo_desc_offset: albedo_desc_offset as u32,
-        detail_desc_offset: detail_desc_offset as u32,
+        arm_desc_offset: arm_desc_offset as u32,
+        normal_desc_offset: normal_desc_offset as u32,
         sampler_desc_offset: sampler_desc_offset as u32,
     })
 }
@@ -2780,7 +2833,8 @@ fn create_or_load_heap_shader_objects(
     let offsets_key = [
         heaps.vertex_desc_offset.to_le_bytes(),
         heaps.albedo_desc_offset.to_le_bytes(),
-        heaps.detail_desc_offset.to_le_bytes(),
+        heaps.arm_desc_offset.to_le_bytes(),
+        heaps.normal_desc_offset.to_le_bytes(),
         heaps.sampler_desc_offset.to_le_bytes(),
     ]
     .concat();
@@ -2874,11 +2928,21 @@ fn create_or_load_heap_shader_objects(
             .source(vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET)
             .source_data(vk::DescriptorMappingSourceDataEXT {
                 constant_offset: vk::DescriptorMappingSourceConstantOffsetEXT::default()
-                    .heap_offset(heaps.detail_desc_offset),
+                    .heap_offset(heaps.arm_desc_offset),
             }),
         vk::DescriptorSetAndBindingMappingEXT::default()
             .descriptor_set(0)
             .first_binding(3)
+            .binding_count(1)
+            .resource_mask(vk::SpirvResourceTypeFlagsEXT::SAMPLED_IMAGE)
+            .source(vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET)
+            .source_data(vk::DescriptorMappingSourceDataEXT {
+                constant_offset: vk::DescriptorMappingSourceConstantOffsetEXT::default()
+                    .heap_offset(heaps.normal_desc_offset),
+            }),
+        vk::DescriptorSetAndBindingMappingEXT::default()
+            .descriptor_set(0)
+            .first_binding(4)
             .binding_count(1)
             .resource_mask(vk::SpirvResourceTypeFlagsEXT::SAMPLER)
             .source(vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET)
