@@ -547,7 +547,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
         .map_err(|e| format!("allocate_memory(host_bda_arena) failed: {e:?}"))?;
 
     let mut bdas = [0u64; 12];
-    for i in 0..11 {
+    for i in 0..buffers.len() {
         unsafe { device.bind_buffer_memory(buffers[i], memory, mem_offsets[i]) }
             .map_err(|e| format!("bind_buffer_memory(host_arena[{i}]) failed: {e:?}"))?;
         bdas[i] = unsafe {
