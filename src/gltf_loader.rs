@@ -367,7 +367,7 @@ pub fn load_gltf_scene(path: &Path, max_instances: usize, openpbr_slot: u32) -> 
         }
         seeds.push(OrbitSeed {
             orbit_params: [0.0, 0.0, 0.0, 0.0],
-            transform_params: [0.0, 1.0, 0.35, 0.0],
+            transform_params: [0.0, 1.0, 0.0, 0.0],
             tint_roughness: [1.0, 1.0, 1.0, 1.0],
             material_mesh: [mat_idx as f32, asset_idx as f32, 0.0, openpbr_slot as f32],
         });
