@@ -376,6 +376,38 @@ fn extract_chunk_lod(
             } else {
                 indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
+            // For coarse LOD1/LOD2 chunks, drop a small inward skirt toward planet center on border
+            // quads to seal T-junction cracks against finer LOD0/LOD1 neighbors with ZERO Z-fighting!
+            if stride > 1 {
+                let skirt_depth = 1.15 * stride as f32 * CELL_SIZE;
+                let drop_inward = |mut v: Vertex| -> Vertex {
+                    let len = (v.position[0] * v.position[0]
+                        + v.position[1] * v.position[1]
+                        + v.position[2] * v.position[2])
+                        .sqrt()
+                        .max(1e-4);
+                    v.position[0] -= (v.position[0] / len) * skirt_depth;
+                    v.position[1] -= (v.position[1] / len) * skirt_depth;
+                    v.position[2] -= (v.position[2] / len) * skirt_depth;
+                    v
+                };
+                let sbase = verts.len() as u32;
+                verts.push(drop_inward(v0));
+                verts.push(drop_inward(v1));
+                verts.push(drop_inward(v2));
+                verts.push(drop_inward(v3));
+                // Connect the 4 outer edges of the border quad to their inward skirt vertices
+                for &(a, b) in &[(0u32, 1u32), (1, 2), (2, 3), (3, 0)] {
+                    indices.extend_from_slice(&[
+                        base + a,
+                        base + b,
+                        sbase + b,
+                        base + a,
+                        sbase + b,
+                        sbase + a,
+                    ]);
+                }
+            }
         }
     };
 
