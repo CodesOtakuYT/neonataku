@@ -41,15 +41,21 @@ LightData mx_get_light(int idx)
     return l;
 }
 
-struct FrameConstants
+struct DrawPushConstants
 {
     column_major float4x4 mvp;
     column_major float4x4 model;
+    float4 camera_pos_time;
+    float4 tint_roughness;
+    float4 metal_params;
     uint64_t vertices_bda;
     uint64_t meshlets_bda;
-    uint64_t tri_indices_bda;
+    uint64_t meshlet_verts_bda;
+    uint64_t meshlet_tris_bda;
+    uint meshlet_offset;
     uint meshlet_count;
-    float time;
+    uint instance_id;
+    uint debug_mode;
     uint albedo_desc_idx;
     uint arm_desc_idx;
     uint normal_desc_idx;
@@ -57,7 +63,7 @@ struct FrameConstants
 };
 
 [[vk::push_constant]]
-FrameConstants pc;
+DrawPushConstants pc;
 
 struct VertexData
 {
@@ -68,11 +74,13 @@ struct VertexData
     [[vk::location(3)]] float3 positionWorld : POSITION1;
     [[vk::location(4)]] float2 texcoord_0 : TEXCOORD0;
     [[vk::location(5)]] float3 color : COLOR0;
+    [[vk::location(6)]] nointerpolation uint meshlet_id : TEXCOORD1;
+    [[vk::location(7)]] nointerpolation uint instance_id : TEXCOORD2;
 };
 
 static VertexData vd;
 
-static const float3 u_viewPosition = float3(0.0, 0.0, 2.8);
+#define u_viewPosition (pc.camera_pos_time.xyz)
 static const int u_numActiveLightSources = 2;
 static const bool u_refractionTwoSided = false;
 
@@ -2306,9 +2314,10 @@ float4 main(VertexData _vd) : SV_Target0
     float3 normal_tex = (*normalTex).Sample(*linearSamp, vd.texcoord_0).rgb;
 
     float ao = arm_tex.r;
-    float roughness = clamp(arm_tex.g, 0.04, 1.0);
-    float metalness = clamp(arm_tex.b, 0.0, 1.0);
-    float3 base_color = albedo_tex * lerp(float3(0.88), vd.color * 1.12, 0.38);
+    float roughness = clamp(arm_tex.g * pc.tint_roughness.w, 0.04, 1.0);
+    float metalness = clamp(arm_tex.b + pc.metal_params.x, 0.0, 1.0);
+    float coat_w = clamp(0.650000 * pc.metal_params.y, 0.0, 1.0);
+    float3 base_color = albedo_tex * lerp(float3(0.88), vd.color * 1.12, 0.38) * pc.tint_roughness.rgb;
 
     float3 mapped_normal = float3(0.0);
     mx_normalmap_float(normal_tex, 1.0, N_geom, T_geom, B_geom, mapped_normal);
@@ -2339,7 +2348,7 @@ float4 main(VertexData _vd) : SV_Target0
         0.0,                        // fuzz_weight
         float3(1.0),                // fuzz_color
         0.5,                        // fuzz_roughness
-        0.650000,          // coat_weight
+        coat_w,                     // coat_weight
         float3(1.0),                // coat_color
         0.080000,       // coat_roughness
         0.0,                        // coat_roughness_anisotropy

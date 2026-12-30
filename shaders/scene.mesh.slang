@@ -1,7 +1,8 @@
 // Vulkan 1.4 Mesh Shader — compiled natively by Slang to SPIR-V 1.6
 // - Zero Input Assembler, zero VkBuffer index binding
-// - Pulls Vertex and packed 8-bit triangle indices directly via raw 64-bit BDA pointers
-// - Emits world-space TBN frame directly into MaterialX 1.39.6 OpenPBR Fragment Shader
+// - Pulls Vertex, uint32 meshlet vertex indirection, and packed uint8_t local triangle indices
+//   directly via raw 64-bit BDA pointers (max 64 vertices / 124 triangles per meshlet)
+// - Emits world-space TBN frame + flat meshlet_id / instance_id to Multi-Material Fragment Shaders
 
 struct Vertex
 {
@@ -23,18 +24,25 @@ struct Meshlet
     uint triangle_offset;
     uint triangle_count;
     float4 bound_center_radius;
+    float4 cone_apex_pad;
     float4 cone_axis_cutoff;
 };
 
-struct FrameConstants
+struct DrawPushConstants
 {
     column_major float4x4 mvp;
     column_major float4x4 model;
+    float4 camera_pos_time;
+    float4 tint_roughness;
+    float4 metal_params;
     Vertex* vertices;
     Meshlet* meshlets;
-    uint8_t* tri_indices;
+    uint* meshlet_verts;
+    uint8_t* meshlet_tris;
+    uint meshlet_offset;
     uint meshlet_count;
-    float time;
+    uint instance_id;
+    uint debug_mode;
     uint albedo_desc_idx;
     uint arm_desc_idx;
     uint normal_desc_idx;
@@ -42,7 +50,7 @@ struct FrameConstants
 };
 
 [[vk::push_constant]]
-FrameConstants pc;
+DrawPushConstants pc;
 
 struct TaskPayload
 {
@@ -58,6 +66,8 @@ struct VertexData
     [[vk::location(3)]] float3 positionWorld : POSITION1;
     [[vk::location(4)]] float2 texcoord_0 : TEXCOORD0;
     [[vk::location(5)]] float3 color : COLOR0;
+    [[vk::location(6)]] nointerpolation uint meshlet_id : TEXCOORD1;
+    [[vk::location(7)]] nointerpolation uint instance_id : TEXCOORD2;
 };
 
 [shader("mesh")]
@@ -68,7 +78,7 @@ void main(
     uint tid : SV_GroupThreadID,
     in payload TaskPayload task_payload,
     OutputVertices<VertexData, 64> out_verts,
-    OutputIndices<uint3, 126> out_tris)
+    OutputIndices<uint3, 124> out_tris)
 {
     uint meshlet_id = task_payload.meshlet_indices[group_id];
     Meshlet m = pc.meshlets[meshlet_id];
@@ -79,7 +89,8 @@ void main(
 
     for (uint i = tid; i < m.vertex_count; i += 32)
     {
-        Vertex v = pc.vertices[m.vertex_offset + i];
+        uint v_idx = pc.meshlet_verts[m.vertex_offset + i];
+        Vertex v = pc.vertices[v_idx];
         float4 h_pos_world = mul(pc.model, float4(v.position, 1.0));
 
         VertexData vd;
@@ -90,15 +101,17 @@ void main(
         vd.positionWorld = h_pos_world.xyz;
         vd.texcoord_0 = v.uv;
         vd.color = v.color.rgb;
+        vd.meshlet_id = meshlet_id;
+        vd.instance_id = pc.instance_id;
         out_verts[i] = vd;
     }
 
     for (uint t = tid; t < m.triangle_count; t += 32)
     {
         uint base = m.triangle_offset + t * 3;
-        uint i0 = uint(pc.tri_indices[base + 0]);
-        uint i1 = uint(pc.tri_indices[base + 1]);
-        uint i2 = uint(pc.tri_indices[base + 2]);
+        uint i0 = uint(pc.meshlet_tris[base + 0]);
+        uint i1 = uint(pc.meshlet_tris[base + 1]);
+        uint i2 = uint(pc.meshlet_tris[base + 2]);
         out_tris[t] = uint3(i0, i1, i2);
     }
 }

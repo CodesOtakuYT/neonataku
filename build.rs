@@ -70,8 +70,15 @@ fn main() {
     let slangc = find_slangc();
     compile_slang(
         &slangc,
-        "shaders/cube.task.slang",
-        "cube.task.spv",
+        "shaders/cull.comp.slang",
+        "cull.comp.spv",
+        "compute",
+        &["spvGroupNonUniform", "spvGroupNonUniformBallot"],
+    );
+    compile_slang(
+        &slangc,
+        "shaders/scene.task.slang",
+        "scene.task.spv",
         "amplification",
         &[
             "spvMeshShadingEXT",
@@ -81,8 +88,8 @@ fn main() {
     );
     compile_slang(
         &slangc,
-        "shaders/cube.mesh.slang",
-        "cube.mesh.spv",
+        "shaders/scene.mesh.slang",
+        "scene.mesh.spv",
         "mesh",
         &["spvMeshShadingEXT"],
     );
@@ -90,6 +97,20 @@ fn main() {
         &slangc,
         "shaders/cube.frag.slang",
         "cube.frag.spv",
+        "fragment",
+        &[],
+    );
+    compile_slang(
+        &slangc,
+        "shaders/holo.frag.slang",
+        "holo.frag.spv",
+        "fragment",
+        &[],
+    );
+    compile_slang(
+        &slangc,
+        "shaders/debug.frag.slang",
+        "debug.frag.spv",
         "fragment",
         &[],
     );

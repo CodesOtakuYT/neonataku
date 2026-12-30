@@ -1,11 +1,13 @@
+mod camera;
 mod math;
+mod mesh;
 mod observability;
 mod texture;
 mod vulkan;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -26,8 +28,8 @@ impl ApplicationHandler for App {
 
         let _span = tracing::info_span!("app_init").entered();
         let attrs = Window::default_attributes()
-            .with_title("Vulkan 1.4 3D Cube (Descriptor Heaps + Host Image Copy + Reverse-Z)")
-            .with_inner_size(LogicalSize::new(1024, 768));
+            .with_title("Neonataku Vulkan 1.4 GPU-Driven Engine (Compute Cull + DGC + Mesh Shaders + OpenPBR)")
+            .with_inner_size(LogicalSize::new(1280, 800));
 
         let window = event_loop
             .create_window(attrs)
@@ -47,27 +49,60 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
-                        physical_key: PhysicalKey::Code(KeyCode::Escape),
+                        physical_key: PhysicalKey::Code(code),
                         state: ElementState::Pressed,
+                        repeat,
                         ..
                     },
                 ..
-            } => {
-                tracing::info!("Escape pressed, shutting down cleanly");
-                event_loop.exit();
-            }
-            WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        physical_key: PhysicalKey::Code(KeyCode::KeyV),
-                        state: ElementState::Pressed,
-                        repeat: false,
-                        ..
-                    },
+            } => match code {
+                KeyCode::Escape => {
+                    tracing::info!("Escape pressed, shutting down cleanly");
+                    event_loop.exit();
+                }
+                KeyCode::KeyV if !repeat => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.toggle_present_mode();
+                    }
+                }
+                KeyCode::KeyM if !repeat => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.cycle_render_mode();
+                    }
+                }
+                KeyCode::Space if !repeat => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.toggle_pause();
+                    }
+                }
+                KeyCode::KeyR if !repeat => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.reset_camera();
+                    }
+                }
+                _ => {}
+            },
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
                 ..
             } => {
                 if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.toggle_present_mode();
+                    renderer.on_mouse_drag(state == ElementState::Pressed);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.on_cursor_moved(position.x, position.y);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 48.0,
+                };
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.on_scroll(lines);
                 }
             }
             WindowEvent::Resized(size) => {

@@ -51,6 +51,8 @@ pub struct VramBudget {
 
 #[derive(Clone, Copy, Debug)]
 pub struct GpuFrameTiming {
+    pub gpu_cull_us: f64,
+    pub gpu_render_us: f64,
     pub gpu_pass_us: f64,
     pub queue_latency_us: Option<f64>,
     pub cal_deviation_ns: Option<u64>,
@@ -191,12 +193,13 @@ impl GpuObservability {
         }
     }
 
-    /// Computes exact GPU pass duration (`start -> end`) and, when calibrated timestamps are
-    /// available, CPU-submit -> GPU-start queue latency in microseconds.
-    pub fn compute_timing(
+    /// Computes split GPU pass durations (`t0 -> t1` Compute Cull, `t1 -> t2` DGC Render Pass)
+    /// and, when calibrated timestamps are available, CPU-submit -> GPU-start queue latency.
+    pub fn compute_split_timing(
         &self,
-        gpu_start_tick: u64,
-        gpu_end_tick: u64,
+        t_start: u64,
+        t_post_cull: u64,
+        t_end: u64,
         submit_qpc: u64,
     ) -> GpuFrameTiming {
         let mask = if self.timestamp_valid_bits >= 64 {
@@ -204,12 +207,15 @@ impl GpuObservability {
         } else {
             (1u64 << self.timestamp_valid_bits) - 1
         };
-        let delta_ticks = gpu_end_tick.wrapping_sub(gpu_start_tick) & mask;
-        let gpu_pass_us = (delta_ticks as f64 * self.timestamp_period_ns) / 1_000.0;
+        let cull_ticks = t_post_cull.wrapping_sub(t_start) & mask;
+        let render_ticks = t_end.wrapping_sub(t_post_cull) & mask;
+        let total_ticks = t_end.wrapping_sub(t_start) & mask;
+        let gpu_cull_us = (cull_ticks as f64 * self.timestamp_period_ns) / 1_000.0;
+        let gpu_render_us = (render_ticks as f64 * self.timestamp_period_ns) / 1_000.0;
+        let gpu_pass_us = (total_ticks as f64 * self.timestamp_period_ns) / 1_000.0;
 
         let (queue_latency_us, cal_deviation_ns) = if let Some(ref cal) = self.calibrated_clock {
-            // Convert both gpu_start_tick and submit_qpc relative to the calibrated anchor
-            let gpu_delta_ticks = (gpu_start_tick as i128) - (cal.last_sample.gpu_tick as i128);
+            let gpu_delta_ticks = (t_start as i128) - (cal.last_sample.gpu_tick as i128);
             let gpu_delta_ns = gpu_delta_ticks as f64 * self.timestamp_period_ns;
 
             let qpc_delta_ticks = (submit_qpc as i128) - (cal.last_sample.qpc_tick as i128);
@@ -222,6 +228,8 @@ impl GpuObservability {
         };
 
         GpuFrameTiming {
+            gpu_cull_us,
+            gpu_render_us,
             gpu_pass_us,
             queue_latency_us,
             cal_deviation_ns,
@@ -328,6 +336,8 @@ impl GpuObservability {
 pub struct FrameTelemetry {
     window_start: Instant,
     frame_count: u64,
+    gpu_cull_us_sum: f64,
+    gpu_render_us_sum: f64,
     gpu_pass_us_sum: f64,
     gpu_samples: u64,
     queue_latency_us_sum: f64,
@@ -344,6 +354,8 @@ pub struct FrameTelemetry {
 pub struct TelemetrySummary {
     pub fps: f64,
     pub frame_ms: f64,
+    pub avg_gpu_cull_us: f64,
+    pub avg_gpu_render_us: f64,
     pub avg_gpu_pass_us: f64,
     pub avg_queue_latency_us: Option<f64>,
     pub avg_present_wait_ms: Option<f64>,
@@ -357,6 +369,8 @@ impl FrameTelemetry {
         Self {
             window_start: Instant::now(),
             frame_count: 0,
+            gpu_cull_us_sum: 0.0,
+            gpu_render_us_sum: 0.0,
             gpu_pass_us_sum: 0.0,
             gpu_samples: 0,
             queue_latency_us_sum: 0.0,
@@ -392,6 +406,8 @@ impl FrameTelemetry {
     ) -> Option<TelemetrySummary> {
         self.frame_count += 1;
         if let Some(t) = gpu_timing {
+            self.gpu_cull_us_sum += t.gpu_cull_us;
+            self.gpu_render_us_sum += t.gpu_render_us;
             self.gpu_pass_us_sum += t.gpu_pass_us;
             self.gpu_samples += 1;
             if let Some(lat) = t.queue_latency_us {
@@ -415,6 +431,16 @@ impl FrameTelemetry {
         let secs = elapsed.as_secs_f64();
         let fps = self.frame_count as f64 / secs;
         let frame_ms = (secs * 1_000.0) / self.frame_count.max(1) as f64;
+        let avg_gpu_cull_us = if self.gpu_samples > 0 {
+            self.gpu_cull_us_sum / self.gpu_samples as f64
+        } else {
+            0.0
+        };
+        let avg_gpu_render_us = if self.gpu_samples > 0 {
+            self.gpu_render_us_sum / self.gpu_samples as f64
+        } else {
+            0.0
+        };
         let avg_gpu_pass_us = if self.gpu_samples > 0 {
             self.gpu_pass_us_sum / self.gpu_samples as f64
         } else {
@@ -445,6 +471,8 @@ impl FrameTelemetry {
 
         self.window_start = Instant::now();
         self.frame_count = 0;
+        self.gpu_cull_us_sum = 0.0;
+        self.gpu_render_us_sum = 0.0;
         self.gpu_pass_us_sum = 0.0;
         self.gpu_samples = 0;
         self.queue_latency_us_sum = 0.0;
@@ -459,6 +487,8 @@ impl FrameTelemetry {
         Some(TelemetrySummary {
             fps,
             frame_ms,
+            avg_gpu_cull_us,
+            avg_gpu_render_us,
             avg_gpu_pass_us,
             avg_queue_latency_us,
             avg_present_wait_ms,
