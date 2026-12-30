@@ -2,7 +2,7 @@
 
 struct Vertex {
     vec2 position;
-    vec2 _pad;
+    vec2 uv;
     vec4 color;
 };
 
@@ -13,9 +13,12 @@ layout(set = 0, binding = 0) readonly buffer VertexBuffer {
 layout(push_constant) uniform FrameConstants {
     float angle;
     float aspect;
+    float time;
+    float _pad;
 } pc;
 
 layout(location = 0) out vec3 v_color;
+layout(location = 1) out vec2 v_uv;
 
 void main() {
     Vertex v = vertices[gl_VertexIndex];
@@ -28,4 +31,5 @@ void main() {
     rotated.x /= pc.aspect;
     gl_Position = vec4(rotated, 0.0, 1.0);
     v_color = v.color.rgb;
+    v_uv = v.uv;
 }

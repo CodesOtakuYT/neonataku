@@ -1,3 +1,4 @@
+mod texture;
 mod vulkan;
 
 use winit::application::ApplicationHandler;
@@ -22,7 +23,7 @@ impl ApplicationHandler for App {
         }
 
         let attrs = Window::default_attributes()
-            .with_title("Vulkan 1.4 Modern Triangle (Shader Objects + Unified Layouts)")
+            .with_title("Vulkan 1.4 Textured Triangle (Descriptor Heaps + Host Image Copy + Shader Objects)")
             .with_inner_size(LogicalSize::new(1024, 768));
 
         let window = event_loop
