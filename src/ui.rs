@@ -201,7 +201,7 @@ impl UiSystem {
         let title_node = taffy
             .new_leaf(Style {
                 size: Size {
-                    width: length(310.0_f32),
+                    width: length(390.0_f32),
                     height: length(24.0_f32),
                 },
                 ..Default::default()
@@ -210,7 +210,7 @@ impl UiSystem {
         let row1_node = taffy
             .new_leaf(Style {
                 size: Size {
-                    width: length(310.0_f32),
+                    width: length(390.0_f32),
                     height: length(20.0_f32),
                 },
                 ..Default::default()
@@ -219,7 +219,7 @@ impl UiSystem {
         let row2_node = taffy
             .new_leaf(Style {
                 size: Size {
-                    width: length(310.0_f32),
+                    width: length(390.0_f32),
                     height: length(20.0_f32),
                 },
                 ..Default::default()
@@ -228,7 +228,7 @@ impl UiSystem {
         let row3_node = taffy
             .new_leaf(Style {
                 size: Size {
-                    width: length(310.0_f32),
+                    width: length(390.0_f32),
                     height: length(20.0_f32),
                 },
                 ..Default::default()
