@@ -302,7 +302,7 @@ impl VulkanRenderer {
 
         let vram = obs.query_vram_budget(&instance, gpu.physical_device);
         let mut camera = OrbitCamera::new();
-        camera.distance = scene.camera_distance;
+        camera.set_initial_distance(scene.camera_distance);
         tracing::info!(
             gpu = %gpu.name,
             scene = %scene.name,
@@ -386,12 +386,16 @@ impl VulkanRenderer {
         })
     }
 
-    pub fn on_mouse_drag(&mut self, active: bool) {
-        self.camera.set_dragging(active);
+    pub fn on_mouse_delta(&mut self, dx: f64, dy: f64) {
+        self.camera.on_mouse_delta(dx, dy);
     }
 
-    pub fn on_cursor_moved(&mut self, x: f64, y: f64) {
-        self.camera.on_cursor_moved(x, y);
+    pub fn on_move_key(&mut self, key: char, pressed: bool) {
+        self.camera.set_move_key(key, pressed);
+    }
+
+    pub fn clear_camera_keys(&mut self) {
+        self.camera.clear_keys();
     }
 
     pub fn on_scroll(&mut self, delta_lines: f32) {
@@ -635,6 +639,7 @@ impl VulkanRenderer {
         if !self.paused {
             self.anim_time += dt;
         }
+        self.camera.update(dt);
 
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
         let (view_proj, cam_pos) = self.camera.view_proj(aspect);

@@ -215,7 +215,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         .map_err(|e| format!("bind_buffer_memory(verify_readback) failed: {e:?}"))?;
 
     let mut camera = OrbitCamera::new();
-    camera.distance = scene.camera_distance;
+    camera.set_initial_distance(scene.camera_distance);
     let (view_proj, cam_pos) = camera.view_proj(1.0);
     let frustum_planes = extract_frustum_planes_reverse_z(view_proj);
     let instance_count = scene.default_instances;

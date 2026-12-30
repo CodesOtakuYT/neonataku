@@ -13,10 +13,10 @@ use std::path::PathBuf;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use vulkan::VulkanRenderer;
 
@@ -24,6 +24,27 @@ struct App {
     gltf_path: Option<PathBuf>,
     window: Option<Window>,
     renderer: Option<VulkanRenderer>,
+    mouse_locked: bool,
+}
+
+impl App {
+    fn set_mouse_locked(&mut self, locked: bool) {
+        self.mouse_locked = locked;
+        if let Some(window) = self.window.as_ref() {
+            if locked {
+                let _ = window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+                window.set_cursor_visible(false);
+            } else {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
+            }
+        }
+        if !locked && let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_camera_keys();
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -59,70 +80,112 @@ impl ApplicationHandler for App {
                 event:
                     KeyEvent {
                         physical_key: PhysicalKey::Code(code),
-                        state: ElementState::Pressed,
+                        state,
                         repeat,
                         ..
                     },
                 ..
-            } => match code {
-                KeyCode::Escape => {
-                    tracing::info!("Escape pressed, shutting down cleanly");
-                    event_loop.exit();
-                }
-                KeyCode::KeyV if !repeat => {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.toggle_present_mode();
-                    }
-                }
-                KeyCode::KeyM if !repeat => {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.cycle_render_mode();
-                    }
-                }
-                KeyCode::Space if !repeat => {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.toggle_pause();
-                    }
-                }
-                KeyCode::KeyR if !repeat => {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.reset_camera();
-                    }
-                }
-                KeyCode::Digit1 if !repeat => {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.select_instance_preset(0);
-                    }
-                }
-                KeyCode::Digit2 if !repeat => {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.select_instance_preset(1);
-                    }
-                }
-                KeyCode::Digit3 if !repeat => {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.select_instance_preset(2);
-                    }
-                }
-                KeyCode::Digit4 if !repeat => {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.select_instance_preset(3);
-                    }
-                }
-                _ => {}
-            },
-            WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state,
-                ..
             } => {
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.on_mouse_drag(state == ElementState::Pressed);
+                let pressed = state == ElementState::Pressed;
+                match code {
+                    KeyCode::KeyW => {
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.on_move_key('w', pressed);
+                        }
+                    }
+                    KeyCode::KeyS => {
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.on_move_key('s', pressed);
+                        }
+                    }
+                    KeyCode::KeyA => {
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.on_move_key('a', pressed);
+                        }
+                    }
+                    KeyCode::KeyD => {
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.on_move_key('d', pressed);
+                        }
+                    }
+                    KeyCode::KeyE => {
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.on_move_key('e', pressed);
+                        }
+                    }
+                    KeyCode::KeyQ => {
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.on_move_key('q', pressed);
+                        }
+                    }
+                    KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.on_move_key('^', pressed);
+                        }
+                    }
+                    KeyCode::Escape if pressed && !repeat => {
+                        if self.mouse_locked {
+                            self.set_mouse_locked(false);
+                        } else {
+                            tracing::info!("Escape pressed, shutting down cleanly");
+                            event_loop.exit();
+                        }
+                    }
+                    KeyCode::KeyV if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.toggle_present_mode();
+                        }
+                    }
+                    KeyCode::KeyM if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.cycle_render_mode();
+                        }
+                    }
+                    KeyCode::Space if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.toggle_pause();
+                        }
+                    }
+                    KeyCode::KeyR if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.reset_camera();
+                        }
+                    }
+                    KeyCode::Digit1 if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.select_instance_preset(0);
+                        }
+                    }
+                    KeyCode::Digit2 if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.select_instance_preset(1);
+                        }
+                    }
+                    KeyCode::Digit3 if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.select_instance_preset(2);
+                        }
+                    }
+                    KeyCode::Digit4 if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.select_instance_preset(3);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.on_cursor_moved(position.x, position.y);
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state: ElementState::Pressed,
+                ..
+            } => {
+                if !self.mouse_locked {
+                    self.set_mouse_locked(true);
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if self.mouse_locked {
+                    self.set_mouse_locked(false);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -152,6 +215,20 @@ impl ApplicationHandler for App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if self.mouse_locked
+            && let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            renderer.on_mouse_delta(dx, dy);
         }
     }
 
@@ -199,6 +276,7 @@ fn main() {
         gltf_path,
         window: None,
         renderer: None,
+        mouse_locked: false,
     };
     event_loop.run_app(&mut app).expect("event loop error");
 }

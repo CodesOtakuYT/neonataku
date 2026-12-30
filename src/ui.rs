@@ -258,7 +258,7 @@ impl UiSystem {
         let footer_text_node = taffy
             .new_leaf(Style {
                 size: Size {
-                    width: length(460.0_f32),
+                    width: length(560.0_f32),
                     height: length(18.0_f32),
                 },
                 ..Default::default()
@@ -396,7 +396,7 @@ impl UiSystem {
         );
 
         self.push_text(
-            "[1-4] Presets   [M] Mode   [V] Sync   [Space] Pause   [Drag] Orbit",
+            "[Click] Lock Mouse  [WASD/QE] Fly  [Shift] Sprint  [Scroll] Speed  [M] Mode  [V] Sync  [Esc] Unlock",
             footer_l.location.x + ft_l.location.x,
             footer_l.location.y + ft_l.location.y,
             ft_l.size.width,

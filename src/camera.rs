@@ -1,78 +1,137 @@
-use crate::math::{Mat4, Vec3, mat4_look_at, mat4_mul, mat4_perspective_infinite_reverse_z};
+use crate::math::{
+    Mat4, Vec3, mat4_look_at, mat4_mul, mat4_perspective_infinite_reverse_z, vec3_add, vec3_cross,
+    vec3_norm, vec3_scale,
+};
 
-/// Interactive spherical orbit camera with smooth damping-ready state and keyboard/mouse controls.
+/// Locked-mouse FPS free-fly camera (WASD + Q/E + Shift sprint + raw mouse look).
 pub struct OrbitCamera {
+    pub position: Vec3,
     pub yaw: f32,
     pub pitch: f32,
-    pub distance: f32,
-    pub target: Vec3,
+    pub move_speed: f32,
     pub fov_y_rad: f32,
     pub near: f32,
-    dragging: bool,
-    last_cursor: Option<(f64, f64)>,
+    key_w: bool,
+    key_s: bool,
+    key_a: bool,
+    key_d: bool,
+    key_e: bool,
+    key_q: bool,
+    key_shift: bool,
 }
 
 impl OrbitCamera {
     pub fn new() -> Self {
-        Self {
-            yaw: 0.42,
-            pitch: 0.34,
-            distance: 5.4,
-            target: [0.0, 0.0, 0.0],
-            fov_y_rad: 50.0f32.to_radians(),
-            near: 0.1,
-            dragging: false,
-            last_cursor: None,
-        }
+        let mut cam = Self {
+            position: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            move_speed: 2.5,
+            fov_y_rad: 55.0f32.to_radians(),
+            near: 0.05,
+            key_w: false,
+            key_s: false,
+            key_a: false,
+            key_d: false,
+            key_e: false,
+            key_q: false,
+            key_shift: false,
+        };
+        cam.reset();
+        cam
     }
 
     pub fn reset(&mut self) {
-        self.yaw = 0.42;
-        self.pitch = 0.34;
-        self.distance = 5.4;
-        self.target = [0.0, 0.0, 0.0];
+        self.set_initial_distance(5.4);
+        self.move_speed = 2.5;
     }
 
-    pub fn set_dragging(&mut self, active: bool) {
-        self.dragging = active;
-        if !active {
-            self.last_cursor = None;
+    pub fn set_initial_distance(&mut self, distance: f32) {
+        let dir = vec3_norm([0.39, 0.33, 0.86]);
+        self.position = vec3_scale(dir, distance);
+        let to_origin = vec3_scale(dir, -1.0);
+        self.yaw = to_origin[0].atan2(to_origin[2]);
+        self.pitch = to_origin[1].clamp(-1.0, 1.0).asin();
+    }
+
+    pub fn clear_keys(&mut self) {
+        self.key_w = false;
+        self.key_s = false;
+        self.key_a = false;
+        self.key_d = false;
+        self.key_e = false;
+        self.key_q = false;
+        self.key_shift = false;
+    }
+
+    pub fn set_move_key(&mut self, key: char, pressed: bool) {
+        match key {
+            'w' => self.key_w = pressed,
+            's' => self.key_s = pressed,
+            'a' => self.key_a = pressed,
+            'd' => self.key_d = pressed,
+            'e' => self.key_e = pressed,
+            'q' => self.key_q = pressed,
+            '^' => self.key_shift = pressed,
+            _ => {}
         }
     }
 
-    pub fn on_cursor_moved(&mut self, x: f64, y: f64) {
-        if !self.dragging {
-            self.last_cursor = Some((x, y));
-            return;
-        }
-        if let Some((lx, ly)) = self.last_cursor {
-            let dx = (x - lx) as f32;
-            let dy = (y - ly) as f32;
-            self.yaw -= dx * 0.0065;
-            self.pitch = (self.pitch + dy * 0.0065).clamp(-1.42, 1.42);
-        }
-        self.last_cursor = Some((x, y));
+    pub fn on_mouse_delta(&mut self, dx: f64, dy: f64) {
+        const SENSITIVITY: f32 = 0.0022;
+        self.yaw -= dx as f32 * SENSITIVITY;
+        self.pitch = (self.pitch - dy as f32 * SENSITIVITY).clamp(-1.52, 1.52);
     }
 
     pub fn on_scroll(&mut self, delta_lines: f32) {
-        let factor = (1.0 - delta_lines * 0.10).clamp(0.75, 1.35);
-        self.distance = (self.distance * factor).clamp(1.6, 65.0);
+        let factor = (1.0 + delta_lines * 0.12).clamp(0.75, 1.35);
+        self.move_speed = (self.move_speed * factor).clamp(0.25, 25.0);
     }
 
-    pub fn eye_position(&self) -> Vec3 {
+    pub fn forward(&self) -> Vec3 {
         let (sin_p, cos_p) = self.pitch.sin_cos();
         let (sin_y, cos_y) = self.yaw.sin_cos();
-        [
-            self.target[0] + self.distance * cos_p * sin_y,
-            self.target[1] + self.distance * sin_p,
-            self.target[2] + self.distance * cos_p * cos_y,
-        ]
+        [cos_p * sin_y, sin_p, cos_p * cos_y]
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        let fwd = self.forward();
+        let right = vec3_norm(vec3_cross(fwd, [0.0, 1.0, 0.0]));
+        let up = [0.0, 1.0, 0.0];
+
+        let mut dir = [0.0f32; 3];
+        if self.key_w {
+            dir = vec3_add(dir, fwd);
+        }
+        if self.key_s {
+            dir = vec3_add(dir, vec3_scale(fwd, -1.0));
+        }
+        if self.key_d {
+            dir = vec3_add(dir, right);
+        }
+        if self.key_a {
+            dir = vec3_add(dir, vec3_scale(right, -1.0));
+        }
+        if self.key_e {
+            dir = vec3_add(dir, up);
+        }
+        if self.key_q {
+            dir = vec3_add(dir, vec3_scale(up, -1.0));
+        }
+
+        let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        if len_sq > 1e-6 {
+            let speed = self.move_speed * if self.key_shift { 3.0 } else { 1.0 };
+            let step = vec3_scale(vec3_norm(dir), speed * dt);
+            self.position = vec3_add(self.position, step);
+        }
     }
 
     pub fn view_proj(&self, aspect: f32) -> (Mat4, Vec3) {
-        let eye = self.eye_position();
-        let view = mat4_look_at(eye, self.target, [0.0, 1.0, 0.0]);
+        let fwd = self.forward();
+        let target = vec3_add(self.position, fwd);
+        let view = mat4_look_at(self.position, target, [0.0, 1.0, 0.0]);
         let proj = mat4_perspective_infinite_reverse_z(self.fov_y_rad, aspect, self.near);
-        (mat4_mul(proj, view), eye)
+        (mat4_mul(proj, view), self.position)
     }
 }
