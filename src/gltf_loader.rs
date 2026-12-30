@@ -190,7 +190,7 @@ pub fn load_gltf_scene(path: &Path, max_instances: usize, openpbr_slot: u32) -> 
                 emissive_factor[2],
                 pbr.roughness_factor(),
             ],
-            metallic_coat_normal_ao: [pbr.metallic_factor(), 0.25, normal_scale, ao_strength],
+            metallic_coat_normal_ao: [pbr.metallic_factor(), 0.0, normal_scale, ao_strength],
             albedo_tex_idx,
             mr_tex_idx,
             normal_tex_idx,
@@ -201,7 +201,7 @@ pub fn load_gltf_scene(path: &Path, max_instances: usize, openpbr_slot: u32) -> 
         materials.push(MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.5],
-            metallic_coat_normal_ao: [0.0, 0.25, 1.0, 1.0],
+            metallic_coat_normal_ao: [0.0, 0.0, 1.0, 1.0],
             albedo_tex_idx: 0,
             mr_tex_idx: 0,
             normal_tex_idx: 1,
