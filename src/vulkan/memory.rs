@@ -5,7 +5,10 @@ use jay_ash::{Device, Instance, ext, vk};
 
 use super::FRAMES_IN_FLIGHT;
 use super::device::{Vulkan14DeviceFn, find_memory_type};
-use super::gpu_types::{SceneGlobals, align_up};
+use super::gpu_types::{
+    CLUSTER_COUNT, ClusterCell, MAX_CLUSTER_INDICES, MAX_POINT_LIGHTS, PointLightGpu, SceneGlobals,
+    align_up,
+};
 use crate::gltf_loader::LoadedScene;
 use crate::ibl::IblAssets;
 use crate::texture::TextureSource;
@@ -34,9 +37,14 @@ pub(super) struct HostBdaArena {
     pub(super) seeds: SubBuffer,
     pub(super) draw_count_readback: SubBuffer,
     pub(super) ui_quads: SubBuffer,
+    pub(super) point_lights: SubBuffer,
+    pub(super) clusters: SubBuffer,
+    pub(super) cluster_indices: SubBuffer,
+    pub(super) cluster_counter: SubBuffer,
     pub(super) scene_globals_mapped: *mut SceneGlobals,
     pub(super) draw_count_readback_mapped: *const u32,
     pub(super) ui_quads_mapped: *mut UiQuad,
+    pub(super) point_lights_mapped: *mut PointLightGpu,
 }
 
 /// Single suballocated `DEVICE_LOCAL` BDA arena for GPU-generated indirect execution:
@@ -470,9 +478,14 @@ pub(super) fn create_host_bda_arena_and_heaps(
     let scene_globals_bytes = (FRAMES_IN_FLIGHT * mem::size_of::<SceneGlobals>()) as vk::DeviceSize;
     let draw_count_rb_bytes = (FRAMES_IN_FLIGHT * 16) as vk::DeviceSize;
     let ui_quads_bytes = (FRAMES_IN_FLIGHT * MAX_UI_QUADS * mem::size_of::<UiQuad>()) as vk::DeviceSize;
+    let lights_bytes = (FRAMES_IN_FLIGHT * MAX_POINT_LIGHTS * mem::size_of::<PointLightGpu>()) as vk::DeviceSize;
+    let clusters_bytes = (FRAMES_IN_FLIGHT * CLUSTER_COUNT * mem::size_of::<ClusterCell>()) as vk::DeviceSize;
+    let cluster_indices_bytes = (FRAMES_IN_FLIGHT * MAX_CLUSTER_INDICES * mem::size_of::<u32>()) as vk::DeviceSize;
+    let cluster_counter_bytes = (FRAMES_IN_FLIGHT * 16) as vk::DeviceSize;
 
     let bda_storage =
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+    let bda_storage_dst = bda_storage | vk::BufferUsageFlags::TRANSFER_DST;
     let bda_heap =
         vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
 
@@ -492,10 +505,14 @@ pub(super) fn create_host_bda_arena_and_heaps(
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         ), // 10: async draw count readback
         (ui_quads_bytes, bda_storage),                             // 11: per-frame UiQuad[]
+        (lights_bytes, bda_storage),                               // 12: per-frame PointLightGpu[]
+        (clusters_bytes, bda_storage),                             // 13: per-frame ClusterCell[]
+        (cluster_indices_bytes, bda_storage),                      // 14: per-frame cluster light indices
+        (cluster_counter_bytes, bda_storage_dst),                  // 15: per-frame cluster atomic counter
     ];
 
-    let mut buffers = [vk::Buffer::null(); 12];
-    let mut mem_offsets = [0u64; 12];
+    let mut buffers = [vk::Buffer::null(); 16];
+    let mut mem_offsets = [0u64; 16];
     let mut total_size = 0u64;
     let mut common_type_bits = u32::MAX;
 
@@ -552,7 +569,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }
         .map_err(|e| format!("allocate_memory(host_bda_arena) failed: {e:?}"))?;
 
-    let mut bdas = [0u64; 12];
+    let mut bdas = [0u64; 16];
     for i in 0..buffers.len() {
         unsafe { device.bind_buffer_memory(buffers[i], memory, mem_offsets[i]) }
             .map_err(|e| format!("bind_buffer_memory(host_arena[{i}]) failed: {e:?}"))?;
@@ -572,7 +589,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
         size: sampler_heap_size,
     };
 
-    let (scene_globals_mapped, draw_count_readback_mapped, ui_quads_mapped) = unsafe {
+    let (scene_globals_mapped, draw_count_readback_mapped, ui_quads_mapped, point_lights_mapped) = unsafe {
         let arena_ptr = v14_fn.map_memory2(device, memory, 0, total_size)? as *mut u8;
 
         ptr::copy_nonoverlapping(
@@ -713,6 +730,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
             arena_ptr.add(mem_offsets[8] as usize).cast::<SceneGlobals>(),
             arena_ptr.add(mem_offsets[10] as usize).cast::<u32>(),
             arena_ptr.add(mem_offsets[11] as usize).cast::<UiQuad>(),
+            arena_ptr.add(mem_offsets[12] as usize).cast::<PointLightGpu>(),
         )
     };
 
@@ -766,9 +784,26 @@ pub(super) fn create_host_bda_arena_and_heaps(
             buffer: buffers[11],
             device_address: bdas[11],
         },
+        point_lights: SubBuffer {
+            buffer: buffers[12],
+            device_address: bdas[12],
+        },
+        clusters: SubBuffer {
+            buffer: buffers[13],
+            device_address: bdas[13],
+        },
+        cluster_indices: SubBuffer {
+            buffer: buffers[14],
+            device_address: bdas[14],
+        },
+        cluster_counter: SubBuffer {
+            buffer: buffers[15],
+            device_address: bdas[15],
+        },
         scene_globals_mapped,
         draw_count_readback_mapped,
         ui_quads_mapped,
+        point_lights_mapped,
     };
     let heaps = DescriptorHeaps {
         resource_bind_range,
@@ -793,6 +828,10 @@ pub(super) unsafe fn destroy_host_bda_arena(
 ) {
     unsafe {
         let _ = v14_fn.unmap_memory2(device, arena.memory);
+        device.destroy_buffer(arena.cluster_counter.buffer, None);
+        device.destroy_buffer(arena.cluster_indices.buffer, None);
+        device.destroy_buffer(arena.clusters.buffer, None);
+        device.destroy_buffer(arena.point_lights.buffer, None);
         device.destroy_buffer(arena.ui_quads.buffer, None);
         device.destroy_buffer(arena.draw_count_readback.buffer, None);
         device.destroy_buffer(arena.seeds.buffer, None);

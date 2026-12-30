@@ -143,4 +143,11 @@ fn main() {
         "fragment",
         &[],
     );
+    compile_slang(
+        &slangc,
+        "shaders/cluster_cull.comp.slang",
+        "cluster_cull.comp.spv",
+        "compute",
+        &[],
+    );
 }

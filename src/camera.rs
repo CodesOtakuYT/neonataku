@@ -134,4 +134,19 @@ impl OrbitCamera {
         let proj = mat4_perspective_infinite_reverse_z(self.fov_y_rad, aspect, self.near);
         (mat4_mul(proj, view), self.position)
     }
+
+    pub fn view_and_inv_proj(&self, aspect: f32) -> (Mat4, Mat4) {
+        let fwd = self.forward();
+        let target = vec3_add(self.position, fwd);
+        let view = mat4_look_at(self.position, target, [0.0, 1.0, 0.0]);
+        // Analytical inverse of infinite Reverse-Z perspective matrix (Vulkan +Y down)
+        let f = 1.0 / (self.fov_y_rad * 0.5).tan();
+        let inv_proj: Mat4 = [
+            [aspect / f, 0.0, 0.0, 0.0],
+            [0.0, -1.0 / f, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0 / self.near],
+            [0.0, 0.0, -1.0, 0.0],
+        ];
+        (view, inv_proj)
+    }
 }

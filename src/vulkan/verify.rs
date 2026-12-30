@@ -269,6 +269,29 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
             _pad0: 0,
             _pad1: 0,
         };
+        let aspect = WIDTH as f32 / HEIGHT as f32;
+        let (view_mat, inv_proj) = camera.view_and_inv_proj(aspect);
+        let point_lights = super::build_scene_point_lights(&scene.name, 0.6);
+        let light_count = point_lights.len().min(super::gpu_types::MAX_POINT_LIGHTS) as u32;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                point_lights.as_ptr(),
+                host_arena.point_lights_mapped,
+                light_count as usize,
+            );
+        }
+        let cluster_pc = super::gpu_types::ClusterPushConstants {
+            view: view_mat,
+            inv_proj,
+            lights_bda: host_arena.point_lights.device_address,
+            clusters_bda: host_arena.clusters.device_address,
+            cluster_indices_bda: host_arena.cluster_indices.device_address,
+            global_counter_bda: host_arena.cluster_counter.device_address,
+            light_count,
+            _pad0: 0,
+            time: 0.6,
+            _pad1: 0,
+        };
         let globals = SceneGlobals {
             view_proj,
             frustum_planes,
@@ -293,6 +316,13 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
             brdf_lut_idx: heaps.brdf_lut_idx,
             _pad0: heaps.tlas_desc_idx,
             _pad1: 0,
+            lights_bda: host_arena.point_lights.device_address,
+            clusters_bda: host_arena.clusters.device_address,
+            cluster_indices_bda: host_arena.cluster_indices.device_address,
+            light_count,
+            _pad2: 0,
+            screen_size_near_far: [WIDTH as f32, HEIGHT as f32, 0.05, 60.0],
+            cam_forward_pad: [fwd[0], fwd[1], fwd[2], 0.0],
         };
         unsafe {
             ptr::write(host_arena.scene_globals_mapped.add(slot), globals);
@@ -340,6 +370,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
                     None
                 },
                 None,
+                Some((cluster_pc, host_arena.cluster_counter.buffer)),
             );
 
             // Copy GPU-written draw_count + first DGC command back for verification.

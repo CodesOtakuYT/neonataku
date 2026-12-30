@@ -81,6 +81,18 @@ struct DgcMeshDrawCommand
     uint _pad_end;
 };
 
+struct PointLightGpu
+{
+    float4 pos_radius;      // xyz = world position, w = radius
+    float4 color_intensity; // rgb = linear color, w = intensity
+};
+
+struct ClusterCell
+{
+    uint offset;
+    uint count;
+};
+
 struct SceneGlobals
 {
     column_major float4x4 view_proj;
@@ -104,6 +116,13 @@ struct SceneGlobals
     uint brdf_lut_idx;
     uint _pad0;
     uint _pad1;
+    PointLightGpu* lights;
+    ClusterCell* clusters;
+    uint* cluster_indices;
+    uint light_count;
+    uint _pad2;
+    float4 screen_size_near_far;
+    float4 cam_forward_pad;
 };
 
 struct CullPushConstants

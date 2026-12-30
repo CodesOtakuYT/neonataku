@@ -36,6 +36,39 @@ pub(super) struct DgcMeshDrawCommand {
     pub(super) _pad_end: u32,
 }
 
+pub(super) const MAX_POINT_LIGHTS: usize = 64;
+pub(super) const CLUSTER_COUNT: usize = 16 * 9 * 24;
+pub(super) const MAX_CLUSTER_INDICES: usize = CLUSTER_COUNT * 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(super) struct PointLightGpu {
+    pub(super) pos_radius: [f32; 4],
+    pub(super) color_intensity: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(super) struct ClusterCell {
+    pub(super) offset: u32,
+    pub(super) count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(super) struct ClusterPushConstants {
+    pub(super) inv_proj: Mat4,
+    pub(super) view: Mat4,
+    pub(super) lights_bda: u64,
+    pub(super) clusters_bda: u64,
+    pub(super) cluster_indices_bda: u64,
+    pub(super) global_counter_bda: u64,
+    pub(super) light_count: u32,
+    pub(super) time: f32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct SceneGlobals {
@@ -60,6 +93,13 @@ pub(super) struct SceneGlobals {
     pub(super) brdf_lut_idx: u32,
     pub(super) _pad0: u32,
     pub(super) _pad1: u32,
+    pub(super) lights_bda: u64,
+    pub(super) clusters_bda: u64,
+    pub(super) cluster_indices_bda: u64,
+    pub(super) light_count: u32,
+    pub(super) _pad2: u32,
+    pub(super) screen_size_near_far: [f32; 4],
+    pub(super) cam_forward_pad: [f32; 4],
 }
 
 #[repr(C)]
@@ -101,7 +141,9 @@ const _: () = assert!(mem::size_of::<DrawData>() == 176);
 const _: () = assert!(mem::size_of::<DgcMeshDrawCommand>() == 48);
 const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, draw_data_bda) == 16);
 const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, dispatch) == 32);
-const _: () = assert!(mem::size_of::<SceneGlobals>() == 288);
+const _: () = assert!(mem::size_of::<SceneGlobals>() == 352);
+const _: () = assert!(mem::size_of::<PointLightGpu>() == 32);
+const _: () = assert!(mem::size_of::<ClusterCell>() == 8);
 
 #[inline]
 pub(super) fn align_up(value: u64, alignment: u64) -> u64 {

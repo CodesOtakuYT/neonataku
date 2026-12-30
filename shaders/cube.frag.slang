@@ -64,6 +64,18 @@ struct DrawData
     uint material_id;
 };
 
+struct PointLightGpu
+{
+    float4 pos_radius;
+    float4 color_intensity;
+};
+
+struct ClusterCell
+{
+    uint offset;
+    uint count;
+};
+
 struct SceneGlobals
 {
     column_major float4x4 view_proj;
@@ -87,6 +99,13 @@ struct SceneGlobals
     uint brdf_lut_idx;
     uint _pad0;
     uint _pad1;
+    PointLightGpu* lights;
+    ClusterCell* clusters;
+    uint* cluster_indices;
+    uint light_count;
+    uint _pad2;
+    float4 screen_size_near_far;
+    float4 cam_forward_pad;
 };
 
 struct DrawRefPushData
@@ -2473,6 +2492,63 @@ float4 main(VertexData _vd) : SV_Target0
 
         float3 sun_radiance = float3(3.6, 3.35, 2.90);
         direct = (diff + spec) * sun_radiance * NdotL * sun_vis;
+    }
+
+    // 2b. Clustered Forward+ Point Lights (16x9x24 Froxels via Raw 64-bit BDA!)
+    if (g.light_count > 0u)
+    {
+        float view_z = dot(vd.positionWorld - g.camera_pos_time.xyz, g.cam_forward_pad.xyz);
+        float z_near = g.screen_size_near_far.z;
+        float z_far = g.screen_size_near_far.w;
+        if (view_z >= z_near && view_z <= z_far)
+        {
+            uint cx = min(uint((vd.SV_Position.x / max(g.screen_size_near_far.x, 1.0)) * 16.0), 15u);
+            uint cy = min(uint((vd.SV_Position.y / max(g.screen_size_near_far.y, 1.0)) * 9.0), 8u);
+            float slice_f = log(view_z / z_near) / log(z_far / z_near) * 24.0;
+            uint cz = min(uint(max(slice_f, 0.0)), 23u);
+            uint cidx = cx + cy * 16u + cz * 144u;
+
+            ClusterCell cell = g.clusters[cidx];
+            uint n_lights = min(cell.count, 32u);
+            for (uint i = 0u; i < n_lights; ++i)
+            {
+                uint li = g.cluster_indices[cell.offset + i];
+                PointLightGpu pl = g.lights[li];
+                float3 to_l = pl.pos_radius.xyz - vd.positionWorld;
+                float dist_sq = dot(to_l, to_l);
+                float r = pl.pos_radius.w;
+                if (dist_sq >= r * r)
+                {
+                    continue;
+                }
+                float dist = sqrt(max(dist_sq, 1e-5));
+                float3 L = to_l / dist;
+                float pl_ndotl = max(dot(N, L), 0.0);
+                if (pl_ndotl <= 0.0)
+                {
+                    continue;
+                }
+                // Smooth windowing attenuation (Karis / Frostbite)
+                float ratio = dist / r;
+                float r2 = ratio * ratio;
+                float win = saturate(1.0 - r2 * r2);
+                float atten = (win * win) / (dist_sq + 0.08);
+
+                float3 H = normalize(V + L);
+                float NdotH = max(dot(N, H), 0.0);
+                float VdotH = max(dot(V, H), 0.0);
+                float denom = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+                float D = a2 / max(3.14159265 * denom * denom, 1e-5);
+                float k = (roughness + 1.0);
+                k = (k * k) * 0.125;
+                float G = (NdotV / (NdotV * (1.0 - k) + k)) * (pl_ndotl / (pl_ndotl * (1.0 - k) + k));
+                float3 F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+                float3 spec = (D * G * F) / max(4.0 * NdotV * pl_ndotl, 1e-4);
+                float3 diff = (1.0 - F) * (1.0 - metalness) * base_color * (1.0 / 3.14159265);
+
+                direct += (diff + spec) * pl.color_intensity.rgb * pl.color_intensity.w * atten * pl_ndotl;
+            }
+        }
     }
 
     // 3. Clean Poly Haven HDRI Sky IBL with Lagarde Roughness-Attenuated Fresnel + RT Sky Occlusion

@@ -31,8 +31,8 @@ use self::device::{
 };
 use self::dgc::{DgcState, create_dgc_state, destroy_dgc_state};
 use self::gpu_types::{
-    CullPushConstants, DgcMeshDrawCommand, DrawData, SceneGlobals, SkyPushConstants,
-    UiPushConstants,
+    ClusterPushConstants, CullPushConstants, DgcMeshDrawCommand, DrawData, MAX_POINT_LIGHTS,
+    PointLightGpu, SceneGlobals, SkyPushConstants, UiPushConstants,
 };
 use self::memory::{
     DescriptorHeaps, DeviceTextureArena, HostBdaArena, create_host_bda_arena_and_heaps,
@@ -49,6 +49,8 @@ use self::swapchain::{
 };
 
 const CULL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cull.comp.spv"));
+pub(super) const CLUSTER_CULL_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cluster_cull.comp.spv"));
 const TASK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scene.task.spv"));
 const MESH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scene.mesh.spv"));
 const FRAG_OPENPBR_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.frag.spv"));
@@ -783,8 +785,19 @@ impl VulkanRenderer {
 
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
         let (view_proj, cam_pos) = self.camera.view_proj(aspect);
+        let (view_mat, inv_proj) = self.camera.view_and_inv_proj(aspect);
         let frustum_planes = extract_frustum_planes_reverse_z(view_proj);
         let instance_count = self.active_instances;
+
+        let point_lights = build_scene_point_lights(&self.scene_name, self.anim_time);
+        let light_count = point_lights.len().min(MAX_POINT_LIGHTS) as u32;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                point_lights.as_ptr(),
+                self.host_arena.point_lights_mapped,
+                light_count as usize,
+            );
+        }
 
         let slot_globals_bda = self.host_arena.scene_globals.device_address
             + (slot_idx * mem::size_of::<SceneGlobals>()) as u64;
@@ -792,6 +805,13 @@ impl VulkanRenderer {
             + (slot_idx * MAX_INSTANCES * mem::size_of::<DgcMeshDrawCommand>()) as u64;
         let slot_draw_count_offset = (slot_idx * 16) as vk::DeviceSize;
         let slot_draw_count_bda = self.dgc_state.draw_count.device_address + slot_draw_count_offset;
+
+        let fwd = self.camera.forward();
+        let right = vec3_norm(vec3_cross(fwd, [0.0, 1.0, 0.0]));
+        let up = vec3_norm(vec3_cross(right, fwd));
+
+        let cluster_near = 0.05_f32;
+        let cluster_far = 60.0_f32;
 
         let forced_shader_idx = if self.render_mode == 0 {
             0
@@ -821,11 +841,33 @@ impl VulkanRenderer {
             brdf_lut_idx: self.heaps.brdf_lut_idx,
             _pad0: self.heaps.tlas_desc_idx,
             _pad1: 0,
+            lights_bda: self.host_arena.point_lights.device_address,
+            clusters_bda: self.host_arena.clusters.device_address,
+            cluster_indices_bda: self.host_arena.cluster_indices.device_address,
+            light_count,
+            _pad2: 0,
+            screen_size_near_far: [
+                extent.width as f32,
+                extent.height as f32,
+                cluster_near,
+                cluster_far,
+            ],
+            cam_forward_pad: [fwd[0], fwd[1], fwd[2], 0.0],
         };
 
-        let fwd = self.camera.forward();
-        let right = vec3_norm(vec3_cross(fwd, [0.0, 1.0, 0.0]));
-        let up = vec3_norm(vec3_cross(right, fwd));
+        let cluster_pc = ClusterPushConstants {
+            view: view_mat,
+            inv_proj,
+            lights_bda: self.host_arena.point_lights.device_address,
+            clusters_bda: self.host_arena.clusters.device_address,
+            cluster_indices_bda: self.host_arena.cluster_indices.device_address,
+            global_counter_bda: self.host_arena.cluster_counter.device_address,
+            light_count,
+            _pad0: 0,
+            time: self.anim_time,
+            _pad1: 0,
+        };
+
         let sky_pc = SkyPushConstants {
             cam_forward: [fwd[0], fwd[1], fwd[2], (self.camera.fov_y_rad * 0.5).tan()],
             cam_right: [right[0], right[1], right[2], aspect],
@@ -926,6 +968,7 @@ impl VulkanRenderer {
                 true,
                 Some(sky_pc),
                 Some((slot_ui_quads_bda, ui_quad_count)),
+                Some((cluster_pc, self.host_arena.cluster_counter.buffer)),
             );
 
             self.device
@@ -1292,6 +1335,7 @@ unsafe fn record_gpu_driven_scene(
     transition_to_present: bool,
     sky_pass: Option<SkyPushConstants>,
     ui_pass: Option<(u64, u32)>,
+    cluster_pass: Option<(ClusterPushConstants, vk::Buffer)>,
 ) {
     let color_range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1337,6 +1381,32 @@ unsafe fn record_gpu_driven_scene(
         (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_data_info);
 
         device.cmd_dispatch(cmd, instance_count.div_ceil(32).max(1), 1, 1);
+
+        // --- Pass 1b: GPU Clustered Forward+ Light Culling (16x9x24 = 3,456 froxels) ---
+        if let Some((cluster_pc, counter_buf)) = cluster_pass {
+            device.cmd_fill_buffer(cmd, counter_buf, 0, 4, 0);
+            let counter_barrier = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                )];
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&counter_barrier),
+            );
+            shader_object.cmd_bind_shaders(
+                cmd,
+                &[vk::ShaderStageFlags::COMPUTE],
+                &[shaders.cluster_cull],
+            );
+            let cluster_push_info = vk::PushDataInfoEXT::default()
+                .offset(0)
+                .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&cluster_pc)));
+            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &cluster_push_info);
+            device.cmd_dispatch(cmd, 54, 1, 1);
+        }
 
         device.cmd_write_timestamp2(
             cmd,
@@ -1735,4 +1805,79 @@ fn create_frame_slots(
     }
     Ok(slots)
 }
+
+pub(in crate::vulkan) fn build_scene_point_lights(scene_name: &str, time: f32) -> Vec<PointLightGpu> {
+    let mut lights = Vec::with_capacity(MAX_POINT_LIGHTS);
+    if scene_name.contains("Sponza") {
+        // Ground-floor colonnade torches & braziers (left + right aisles)
+        let xs = [-0.68_f32, -0.40, -0.12, 0.16, 0.44, 0.70];
+        for (i, &x) in xs.iter().enumerate() {
+            let phase = time * 5.2 + i as f32 * 1.73;
+            let flicker = 0.92 + 0.08 * (phase.sin() * 0.6 + (phase * 2.3).cos() * 0.4);
+            // Inner colonnade sconces (near the hanging cauldrons & curtains)
+            lights.push(PointLightGpu {
+                pos_radius: [x, 0.18, 0.24, 0.55],
+                color_intensity: [1.0, 0.62, 0.28, 0.55 * flicker],
+            });
+            lights.push(PointLightGpu {
+                pos_radius: [x, 0.18, -0.24, 0.55],
+                color_intensity: [1.0, 0.62, 0.28, 0.55 * flicker],
+            });
+            // Outer walkway wall-wash lights (illuminating the deep shadowed side corridors)
+            if i % 2 == 0 {
+                lights.push(PointLightGpu {
+                    pos_radius: [x + 0.10, 0.20, 0.44, 0.60],
+                    color_intensity: [1.0, 0.68, 0.35, 0.48 * flicker],
+                });
+                lights.push(PointLightGpu {
+                    pos_radius: [x + 0.10, 0.20, -0.44, 0.60],
+                    color_intensity: [1.0, 0.68, 0.35, 0.48 * flicker],
+                });
+            }
+        }
+        // Upper-gallery warm sconces along both sides
+        let upper_xs = [-0.55_f32, -0.18, 0.18, 0.55];
+        for (i, &x) in upper_xs.iter().enumerate() {
+            let phase = time * 4.1 + i as f32 * 2.1;
+            let flicker = 0.94 + 0.06 * phase.sin();
+            lights.push(PointLightGpu {
+                pos_radius: [x, 0.44, 0.32, 0.60],
+                color_intensity: [1.0, 0.72, 0.40, 0.45 * flicker],
+            });
+            lights.push(PointLightGpu {
+                pos_radius: [x, 0.44, -0.32, 0.60],
+                color_intensity: [1.0, 0.72, 0.40, 0.45 * flicker],
+            });
+        }
+        // Hero lion-head alcove accent lights at both ends of the courtyard
+        lights.push(PointLightGpu {
+            pos_radius: [0.76, 0.20, 0.0, 0.65],
+            color_intensity: [1.0, 0.74, 0.42, 0.85],
+        });
+        lights.push(PointLightGpu {
+            pos_radius: [-0.76, 0.20, 0.0, 0.65],
+            color_intensity: [1.0, 0.74, 0.42, 0.85],
+        });
+        // Subtle sky-bounce fill along the central courtyard
+        for &x in &[-0.45_f32, 0.0, 0.45] {
+            lights.push(PointLightGpu {
+                pos_radius: [x, 0.26, 0.0, 0.90],
+                color_intensity: [0.85, 0.92, 1.0, 0.22],
+            });
+        }
+    } else {
+        // Warm key + cool rim studio point lights for hero glTF models
+        lights.push(PointLightGpu {
+            pos_radius: [1.8, 1.4, 1.6, 5.0],
+            color_intensity: [1.0, 0.88, 0.72, 2.2],
+        });
+        lights.push(PointLightGpu {
+            pos_radius: [-1.8, 0.8, -1.4, 5.0],
+            color_intensity: [0.55, 0.75, 1.0, 1.6],
+        });
+    }
+    lights.truncate(MAX_POINT_LIGHTS);
+    lights
+}
+
 
