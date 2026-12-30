@@ -8,6 +8,8 @@ jay-ash = "0.28"
 winit = { version = "0.30", features = ["rwh_06"] }
 raw-window-handle = "0.6"
 bytemuck = { version = "1.22", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [build-dependencies]
 naga = { version = "31", features = ["glsl-in", "spv-out"] }

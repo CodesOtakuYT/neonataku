@@ -12,6 +12,7 @@ use crate::math::{
     Mat4, mat4_mul, mat4_perspective_infinite_reverse_z, mat4_rotation_x, mat4_rotation_y,
     mat4_translation,
 };
+use crate::observability::{FrameTelemetry, GpuObservability, qpc_now};
 use crate::texture::{ProceduralTexture, generate_albedo_texture, generate_detail_texture};
 
 const VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.vert.spv"));
@@ -348,9 +349,6 @@ struct BufferAllocation {
     size: vk::DeviceSize,
 }
 
-/// GPU image uploaded directly via Vulkan 1.4 `hostImageCopy` — no staging buffer,
-/// no transfer command buffer, and no `VkImageView` handle needed (descriptor heap
-/// writes descriptors directly from `VkImageViewCreateInfo`).
 struct TextureImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -389,6 +387,9 @@ struct FrameSlot {
     present_fence: vk::Fence,
     present_fence_in_use: bool,
     timeline_value: u64,
+    timestamp_pool: vk::QueryPool,
+    has_timestamps: bool,
+    submit_qpc: u64,
 }
 
 struct SwapchainState {
@@ -427,7 +428,7 @@ impl SwapchainState {
 pub struct VulkanRenderer {
     _entry: Entry,
     instance: Instance,
-    debug_utils: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    debug_utils_messenger: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     surface_loader: khr::surface::Instance,
     surface: vk::SurfaceKHR,
     physical_device: vk::PhysicalDevice,
@@ -438,6 +439,9 @@ pub struct VulkanRenderer {
     swapchain_loader: khr::swapchain::Device,
     queue: vk::Queue,
     fifo_latest_ready_supported: bool,
+
+    obs: GpuObservability,
+    telemetry: FrameTelemetry,
 
     swapchain: SwapchainState,
     depth: DepthTarget,
@@ -459,25 +463,33 @@ pub struct VulkanRenderer {
 
 impl VulkanRenderer {
     pub fn new(window: &Window) -> Result<Self, String> {
+        let _init_span = tracing::info_span!("vulkan_init").entered();
         let entry = unsafe { Entry::load() }.map_err(|e| format!("Failed to load Vulkan: {e}"))?;
 
-        let (instance, debug_utils) = create_instance(&entry, true)?;
+        let (instance, debug_utils_enabled, debug_utils_messenger) = create_instance(&entry, true)?;
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
         let surface = create_surface(&entry, &instance, window)?;
 
         let gpu = pick_physical_device(&instance, Some((&surface_loader, surface)))?;
 
-        let (device, v14_fn, shader_object, descriptor_heap) = create_logical_device(
+        let (device, v14_fn, shader_object, descriptor_heap) =
+            create_logical_device(&instance, &gpu, true)?;
+
+        let obs = GpuObservability::new(
+            &entry,
             &instance,
             gpu.physical_device,
+            &device,
             gpu.queue_family_index,
-            true,
-            gpu.fifo_latest_ready,
-            gpu.zero_init_memory,
-        )?;
+            debug_utils_enabled,
+            gpu.calibrated_timestamps,
+            gpu.memory_budget,
+            gpu.device_fault,
+        );
 
         let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
         let queue = unsafe { device.get_device_queue(gpu.queue_family_index, 0) };
+        obs.set_object_name(queue, c"Main Graphics Queue");
 
         let size = window.inner_size();
         let swapchain = create_swapchain(
@@ -492,7 +504,11 @@ impl VulkanRenderer {
             gpu.fifo_latest_ready,
             vk::SwapchainKHR::null(),
         )?;
+        obs.set_object_name(swapchain.handle, c"Main Swapchain");
+
         let depth = create_depth_target(&instance, gpu.physical_device, &device, swapchain.extent)?;
+        obs.set_object_name(depth.image, c"Reverse-Z Depth Image (D32_SFLOAT)");
+        obs.set_object_name(depth.view, c"Reverse-Z Depth View");
 
         let vertex_buffer = create_vertex_buffer(
             &instance,
@@ -501,6 +517,8 @@ impl VulkanRenderer {
             &v14_fn,
             gpu.zero_init_memory,
         )?;
+        obs.set_object_name(vertex_buffer.buffer, c"Cube Vertex Storage Buffer");
+
         let index_buffer = create_index_buffer_u8(
             &instance,
             gpu.physical_device,
@@ -508,6 +526,7 @@ impl VulkanRenderer {
             &v14_fn,
             gpu.zero_init_memory,
         )?;
+        obs.set_object_name(index_buffer.buffer, c"Cube Index Buffer (UINT8)");
 
         let albedo_cpu = generate_albedo_texture(256);
         let detail_cpu = generate_detail_texture(256);
@@ -519,6 +538,8 @@ impl VulkanRenderer {
             &albedo_cpu,
             vk::Format::R8G8B8A8_SRGB,
         )?;
+        obs.set_object_name(albedo_texture.image, c"Albedo Texture (256x256, 9 mips)");
+
         let detail_texture = upload_texture_host_image_copy(
             &instance,
             gpu.physical_device,
@@ -527,6 +548,7 @@ impl VulkanRenderer {
             &detail_cpu,
             vk::Format::R8G8B8A8_UNORM,
         )?;
+        obs.set_object_name(detail_texture.image, c"Detail Texture (256x256, 9 mips)");
 
         let desc_heap_instance = ext::descriptor_heap::Instance::new(&entry, &instance);
         let heaps = create_descriptor_heaps(
@@ -541,39 +563,52 @@ impl VulkanRenderer {
             &detail_texture,
             gpu.zero_init_memory,
         )?;
+        obs.set_object_name(heaps.resource_buffer.buffer, c"VK_EXT_descriptor_heap Resource Heap");
+        obs.set_object_name(heaps.sampler_buffer.buffer, c"VK_EXT_descriptor_heap Sampler Heap");
 
         let (vert_shader, frag_shader) = create_heap_shader_objects(&shader_object, &heaps)?;
-        let timeline_semaphore = create_timeline_semaphore(&device)?;
-        let frames = create_frame_slots(&device, gpu.queue_family_index)?;
+        obs.set_object_name(vert_shader, c"Cube Vertex Shader Object");
+        obs.set_object_name(frag_shader, c"Cube Fragment Shader Object");
+        log_shader_binary_sizes(&shader_object, vert_shader, frag_shader);
 
-        println!(
-            "Vulkan 1.4 3D Cube initialized on {} | swapchain {}x{} ({:?}, {:?}, deferred-alloc) + Reverse-Z {:?}",
-            gpu.name,
-            swapchain.extent.width,
-            swapchain.extent.height,
-            swapchain.format.format,
-            swapchain.present_mode,
-            DEPTH_FORMAT,
+        let timeline_semaphore = create_timeline_semaphore(&device)?;
+        obs.set_object_name(timeline_semaphore, c"Frame Pacing Timeline Semaphore");
+
+        let frames = create_frame_slots(&device, gpu.queue_family_index, &obs)?;
+
+        let vram = obs.query_vram_budget(&instance, gpu.physical_device);
+        tracing::info!(
+            gpu = %gpu.name,
+            extent = format_args!("{}x{}", swapchain.extent.width, swapchain.extent.height),
+            format = ?swapchain.format.format,
+            present_mode = ?swapchain.present_mode,
+            depth_format = ?DEPTH_FORMAT,
+            mips = albedo_texture.mip_levels,
+            vram_used_mb = vram.map(|v| format!("{:.1}", v.used_mb)).unwrap_or_else(|| "n/a".into()),
+            vram_budget_mb = vram.map(|v| format!("{:.0}", v.budget_mb)).unwrap_or_else(|| "n/a".into()),
+            "Vulkan 1.4 3D Cube initialized"
         );
-        println!(
-            "Active modern stack: Vulkan 1.4 core (Dynamic Rendering, Sync2, Timeline Semaphores, Host Image Copy [{} mips x2], IndexType::UINT8 + BindIndexBuffer2, MapMemory2) + VK_EXT_descriptor_heap + VK_EXT_shader_object + VK_KHR_unified_image_layouts + VK_KHR_swapchain_maintenance1{}{}",
-            albedo_texture.mip_levels,
-            if gpu.zero_init_memory {
-                " + VK_EXT_zero_initialize_device_memory"
-            } else {
-                ""
-            },
-            if gpu.fifo_latest_ready {
-                " + VK_KHR_present_mode_fifo_latest_ready"
-            } else {
-                ""
-            },
+        tracing::info!(
+            descriptor_heap = true,
+            shader_object = true,
+            unified_image_layouts = true,
+            swapchain_maintenance1 = true,
+            host_image_copy = true,
+            index_type_uint8 = true,
+            host_query_reset = true,
+            calibrated_timestamps = gpu.calibrated_timestamps,
+            memory_budget = gpu.memory_budget,
+            device_fault = gpu.device_fault,
+            zero_init_memory = gpu.zero_init_memory,
+            fifo_latest_ready = gpu.fifo_latest_ready,
+            debug_utils = debug_utils_enabled,
+            "Active Vulkan 1.4 features & extensions"
         );
 
         Ok(Self {
             _entry: entry,
             instance,
-            debug_utils,
+            debug_utils_messenger,
             surface_loader,
             surface,
             physical_device: gpu.physical_device,
@@ -584,6 +619,8 @@ impl VulkanRenderer {
             swapchain_loader,
             queue,
             fifo_latest_ready_supported: gpu.fifo_latest_ready,
+            obs,
+            telemetry: FrameTelemetry::new(),
             swapchain,
             depth,
             vertex_buffer,
@@ -607,6 +644,8 @@ impl VulkanRenderer {
     }
 
     pub fn render(&mut self, window: &Window) -> Result<(), String> {
+        let _frame_span = tracing::trace_span!("render_frame", frame = self.frame_index).entered();
+
         let inner = window.inner_size();
         if inner.width == 0 || inner.height == 0 {
             return Ok(());
@@ -619,6 +658,8 @@ impl VulkanRenderer {
 
         let slot_idx = self.frame_index % FRAMES_IN_FLIGHT;
 
+        // 1. Wait for this slot's prior GPU submission + present fence, then collect its GPU timestamps.
+        let mut completed_gpu_timing = None;
         unsafe {
             let slot = &mut self.frames[slot_idx];
             if slot.timeline_value > 0 {
@@ -627,14 +668,37 @@ impl VulkanRenderer {
                 let wait_info = vk::SemaphoreWaitInfo::default()
                     .semaphores(&wait_sems)
                     .values(&wait_values);
-                self.device
-                    .wait_semaphores(&wait_info, u64::MAX)
-                    .map_err(|e| format!("wait_semaphores failed: {e:?}"))?;
+                if let Err(e) = self.device.wait_semaphores(&wait_info, u64::MAX) {
+                    self.obs.report_fault_if_device_lost(e);
+                    return Err(format!("wait_semaphores failed: {e:?}"));
+                }
+
+                if slot.has_timestamps {
+                    let mut raw_ts = [0u64; 2];
+                    if self
+                        .device
+                        .get_query_pool_results(
+                            slot.timestamp_pool,
+                            0,
+                            &mut raw_ts,
+                            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                        )
+                        .is_ok()
+                    {
+                        completed_gpu_timing =
+                            Some(self.obs.compute_timing(raw_ts[0], raw_ts[1], slot.submit_qpc));
+                    }
+                    slot.has_timestamps = false;
+                }
             }
             if slot.present_fence_in_use {
-                self.device
+                if let Err(e) = self
+                    .device
                     .wait_for_fences(&[slot.present_fence], true, u64::MAX)
-                    .map_err(|e| format!("wait_for_fences failed: {e:?}"))?;
+                {
+                    self.obs.report_fault_if_device_lost(e);
+                    return Err(format!("wait_for_fences failed: {e:?}"));
+                }
                 self.device
                     .reset_fences(&[slot.present_fence])
                     .map_err(|e| format!("reset_fences failed: {e:?}"))?;
@@ -642,6 +706,7 @@ impl VulkanRenderer {
             }
         }
 
+        // 2. Acquire next swapchain image and lazily create its view.
         let acquire_semaphore = self.frames[slot_idx].acquire_semaphore;
         let (image_index, acquire_suboptimal) = match unsafe {
             self.swapchain_loader.acquire_next_image(
@@ -656,7 +721,10 @@ impl VulkanRenderer {
                 self.recreate_swapchain(inner.width, inner.height)?;
                 return Ok(());
             }
-            Err(e) => return Err(format!("acquire_next_image failed: {e:?}")),
+            Err(e) => {
+                self.obs.report_fault_if_device_lost(e);
+                return Err(format!("acquire_next_image failed: {e:?}"));
+            }
         };
 
         let swapchain_image = self.swapchain.images[image_index as usize];
@@ -665,15 +733,23 @@ impl VulkanRenderer {
             .ensure_view(&self.device, image_index as usize)?;
         let extent = self.swapchain.extent;
 
+        // 3. Reset slot's timestamp queries on CPU (hostQueryReset) and record frame commands.
         let cmd = self.frames[slot_idx].command_buffer;
         let pool = self.frames[slot_idx].command_pool;
+        let timestamp_pool = self.frames[slot_idx].timestamp_pool;
 
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
-        let push_constants =
-            build_cube_push_constants(elapsed, aspect, elapsed * 0.85, 0.45 + (elapsed * 0.55).sin() * 0.35);
+        let push_constants = build_cube_push_constants(
+            elapsed,
+            aspect,
+            elapsed * 0.85,
+            0.45 + (elapsed * 0.55).sin() * 0.35,
+        );
 
         unsafe {
+            self.device.reset_query_pool(timestamp_pool, 0, 2);
+
             self.device
                 .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
                 .map_err(|e| format!("reset_command_pool failed: {e:?}"))?;
@@ -689,6 +765,7 @@ impl VulkanRenderer {
                 &self.v14_fn,
                 &self.shader_object,
                 &self.descriptor_heap,
+                &self.obs,
                 &self.heaps,
                 cmd,
                 swapchain_image,
@@ -698,6 +775,7 @@ impl VulkanRenderer {
                 self.vert_shader,
                 self.frag_shader,
                 &self.index_buffer,
+                timestamp_pool,
                 push_constants,
                 true,
             );
@@ -707,6 +785,7 @@ impl VulkanRenderer {
                 .map_err(|e| format!("end_command_buffer failed: {e:?}"))?;
         }
 
+        // 4. Submit with Synchronization2 + Timeline Semaphore + QPC submit anchor for calibrated latency.
         self.timeline_counter += 1;
         let signal_value = self.timeline_counter;
         let present_semaphore = self.frames[slot_idx].present_semaphore;
@@ -729,13 +808,24 @@ impl VulkanRenderer {
             .command_buffer_infos(&cmd_infos)
             .signal_semaphore_infos(&signal_infos);
 
-        unsafe {
+        self.obs
+            .queue_begin_label(self.queue, c"Cube Frame Submit", [0.30, 0.90, 0.62, 1.0]);
+        let submit_qpc = qpc_now();
+        let submit_res = unsafe {
             self.device
                 .queue_submit2(self.queue, &[submit_info], vk::Fence::null())
-                .map_err(|e| format!("queue_submit2 failed: {e:?}"))?;
+        };
+        self.obs.queue_end_label(self.queue);
+        if let Err(e) = submit_res {
+            self.obs.report_fault_if_device_lost(e);
+            return Err(format!("queue_submit2 failed: {e:?}"));
         }
-        self.frames[slot_idx].timeline_value = signal_value;
 
+        self.frames[slot_idx].timeline_value = signal_value;
+        self.frames[slot_idx].submit_qpc = submit_qpc;
+        self.frames[slot_idx].has_timestamps = true;
+
+        // 5. Present with VK_KHR_swapchain_maintenance1 present fence.
         let present_fences = [self.frames[slot_idx].present_fence];
         let mut present_fence_info =
             vk::SwapchainPresentFenceInfoKHR::default().fences(&present_fences);
@@ -760,7 +850,47 @@ impl VulkanRenderer {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.recreate_swapchain(inner.width, inner.height)?;
             }
-            Err(e) => return Err(format!("queue_present failed: {e:?}")),
+            Err(e) => {
+                self.obs.report_fault_if_device_lost(e);
+                return Err(format!("queue_present failed: {e:?}"));
+            }
+        }
+
+        // 6. Emit structured 1-second telemetry & refresh CPU<->GPU clock calibration.
+        if let Some(summary) = self.telemetry.record_frame(completed_gpu_timing) {
+            let cal = self.obs.refresh_calibration();
+            let vram = self
+                .obs
+                .query_vram_budget(&self.instance, self.physical_device);
+
+            tracing::info!(
+                fps = format_args!("{:.1}", summary.fps),
+                cpu_frame_ms = format_args!("{:.3}", summary.frame_ms),
+                gpu_pass_us = format_args!("{:.1}", summary.avg_gpu_pass_us),
+                queue_latency_us = summary
+                    .avg_queue_latency_us
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "n/a".into()),
+                cal_max_dev_ns = cal
+                    .map(|c| c.max_deviation_ns)
+                    .or(summary.cal_dev_ns)
+                    .unwrap_or(0),
+                vram_used_mb = vram
+                    .map(|v| format!("{:.1}", v.used_mb))
+                    .unwrap_or_else(|| "n/a".into()),
+                vram_budget_mb = vram
+                    .map(|v| format!("{:.0}", v.budget_mb))
+                    .unwrap_or_else(|| "n/a".into()),
+                "Frame telemetry"
+            );
+
+            let vram_str = vram
+                .map(|v| format!(" | VRAM {:.0}/{:.0} MiB", v.used_mb, v.budget_mb))
+                .unwrap_or_default();
+            window.set_title(&format!(
+                "Vulkan 1.4 3D Cube | {:.0} FPS | GPU {:.1} us{}",
+                summary.fps, summary.avg_gpu_pass_us, vram_str
+            ));
         }
 
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -768,6 +898,7 @@ impl VulkanRenderer {
     }
 
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let _span = tracing::info_span!("recreate_swapchain", width, height).entered();
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -784,6 +915,7 @@ impl VulkanRenderer {
                         .map_err(|e| format!("reset_fences failed: {e:?}"))?;
                     slot.present_fence_in_use = false;
                 }
+                slot.has_timestamps = false;
             }
         }
 
@@ -797,12 +929,16 @@ impl VulkanRenderer {
             self.fifo_latest_ready_supported,
             old_handle,
         )?;
+        self.obs.set_object_name(new_swapchain.handle, c"Main Swapchain");
+
         let new_depth = create_depth_target(
             &self.instance,
             self.physical_device,
             &self.device,
             new_swapchain.extent,
         )?;
+        self.obs
+            .set_object_name(new_depth.image, c"Reverse-Z Depth Image (D32_SFLOAT)");
 
         unsafe {
             destroy_depth_target(&self.device, &self.depth);
@@ -812,6 +948,10 @@ impl VulkanRenderer {
             self.swapchain_loader.destroy_swapchain(old_handle, None);
         }
 
+        tracing::info!(
+            extent = format_args!("{}x{}", new_swapchain.extent.width, new_swapchain.extent.height),
+            "Swapchain and Reverse-Z depth recreated"
+        );
         self.swapchain = new_swapchain;
         self.depth = new_depth;
         Ok(())
@@ -820,10 +960,12 @@ impl VulkanRenderer {
 
 impl Drop for VulkanRenderer {
     fn drop(&mut self) {
+        let _span = tracing::debug_span!("vulkan_shutdown").entered();
         unsafe {
             let _ = self.device.device_wait_idle();
 
             for slot in &self.frames {
+                self.device.destroy_query_pool(slot.timestamp_pool, None);
                 self.device.destroy_fence(slot.present_fence, None);
                 self.device.destroy_semaphore(slot.present_semaphore, None);
                 self.device.destroy_semaphore(slot.acquire_semaphore, None);
@@ -851,7 +993,7 @@ impl Drop for VulkanRenderer {
             self.device.destroy_device(None);
             self.surface_loader.destroy_surface(self.surface, None);
 
-            if let Some((ref loader, messenger)) = self.debug_utils {
+            if let Some((ref loader, messenger)) = self.debug_utils_messenger {
                 loader.destroy_debug_utils_messenger(messenger, None);
             }
             self.instance.destroy_instance(None);
@@ -859,10 +1001,9 @@ impl Drop for VulkanRenderer {
     }
 }
 
-/// Headless GPU self-test for the 3D textured cube:
-/// verifies Reverse-Z `D32_SFLOAT` depth testing, back-face culling, `IndexType::UINT8` + `vkCmdBindIndexBuffer2`,
-/// `VK_EXT_descriptor_heap` (zero `VkPipelineLayout`/`VkDescriptorSet`/`VkSampler`), and `hostImageCopy`
-/// upload + direct CPU readback (`vkCopyImageToMemory`).
+/// Headless GPU self-test verifying rendering, GPU timestamps (`vkCmdWriteTimestamp2` + `hostQueryReset`),
+/// `VK_KHR_calibrated_timestamps`, `VK_EXT_memory_budget`, `VK_EXT_shader_object`, `VK_EXT_descriptor_heap`,
+/// and `hostImageCopy` upload + readback.
 pub fn run_headless_verify() -> Result<(), String> {
     const WIDTH: u32 = 256;
     const HEIGHT: u32 = 256;
@@ -872,17 +1013,23 @@ pub fn run_headless_verify() -> Result<(), String> {
     };
 
     let entry = unsafe { Entry::load() }.map_err(|e| format!("Failed to load Vulkan: {e}"))?;
-    let (instance, debug_utils) = create_instance(&entry, false)?;
+    let (instance, debug_utils_enabled, debug_utils_messenger) = create_instance(&entry, false)?;
     let gpu = pick_physical_device(&instance, None)?;
-    let (device, v14_fn, shader_object, descriptor_heap) = create_logical_device(
+    let (device, v14_fn, shader_object, descriptor_heap) =
+        create_logical_device(&instance, &gpu, false)?;
+    let obs = GpuObservability::new(
+        &entry,
         &instance,
         gpu.physical_device,
+        &device,
         gpu.queue_family_index,
-        false,
-        false,
-        gpu.zero_init_memory,
-    )?;
+        debug_utils_enabled,
+        gpu.calibrated_timestamps,
+        gpu.memory_budget,
+        gpu.device_fault,
+    );
     let queue = unsafe { device.get_device_queue(gpu.queue_family_index, 0) };
+    obs.set_object_name(queue, c"Headless Verify Queue");
 
     let depth = create_depth_target(&instance, gpu.physical_device, &device, extent)?;
     let vertex_buffer = create_vertex_buffer(
@@ -930,7 +1077,9 @@ pub fn run_headless_verify() -> Result<(), String> {
         gpu.zero_init_memory,
     )?;
     let (vert_shader, frag_shader) = create_heap_shader_objects(&shader_object, &heaps)?;
+    log_shader_binary_sizes(&shader_object, vert_shader, frag_shader);
     let timeline_semaphore = create_timeline_semaphore(&device)?;
+    let timestamp_pool = create_timestamp_query_pool(&device)?;
 
     let image = unsafe {
         device.create_image(
@@ -1009,10 +1158,10 @@ pub fn run_headless_verify() -> Result<(), String> {
     }
     .map_err(|e| format!("allocate_command_buffers failed: {e:?}"))?[0];
 
-    // Angle showing three distinct lit faces (Front, Right, Top) simultaneously
     let push_constants = build_cube_push_constants(0.0, 1.0, 0.65, 0.50);
 
-    unsafe {
+    let submit_qpc = unsafe {
+        device.reset_query_pool(timestamp_pool, 0, 2);
         device
             .begin_command_buffer(
                 cmd,
@@ -1026,6 +1175,7 @@ pub fn run_headless_verify() -> Result<(), String> {
             &v14_fn,
             &shader_object,
             &descriptor_heap,
+            &obs,
             &heaps,
             cmd,
             image,
@@ -1035,6 +1185,7 @@ pub fn run_headless_verify() -> Result<(), String> {
             vert_shader,
             frag_shader,
             &index_buffer,
+            timestamp_pool,
             push_constants,
             false,
         );
@@ -1048,6 +1199,7 @@ pub fn run_headless_verify() -> Result<(), String> {
             .semaphore(timeline_semaphore)
             .value(1)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let qpc = qpc_now();
         device
             .queue_submit2(
                 queue,
@@ -1068,7 +1220,22 @@ pub fn run_headless_verify() -> Result<(), String> {
                 u64::MAX,
             )
             .map_err(|e| format!("wait_semaphores failed: {e:?}"))?;
+        qpc
+    };
+
+    let mut raw_ts = [0u64; 2];
+    unsafe {
+        device
+            .get_query_pool_results(
+                timestamp_pool,
+                0,
+                &mut raw_ts,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+            .map_err(|e| format!("get_query_pool_results failed: {e:?}"))?;
     }
+    let timing = obs.compute_timing(raw_ts[0], raw_ts[1], submit_qpc);
+    let vram = obs.query_vram_budget(&instance, gpu.physical_device);
 
     let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
     let regions = [vk::ImageToMemoryCopy::default()
@@ -1106,6 +1273,7 @@ pub fn run_headless_verify() -> Result<(), String> {
 
     unsafe {
         let _ = device.device_wait_idle();
+        device.destroy_query_pool(timestamp_pool, None);
         device.destroy_command_pool(pool, None);
         device.destroy_image_view(image_view, None);
         device.destroy_image(image, None);
@@ -1121,19 +1289,32 @@ pub fn run_headless_verify() -> Result<(), String> {
         destroy_buffer(&device, &vertex_buffer);
         destroy_depth_target(&device, &depth);
         device.destroy_device(None);
-        if let Some((ref loader, messenger)) = debug_utils {
+        if let Some((ref loader, messenger)) = debug_utils_messenger {
             loader.destroy_debug_utils_messenger(messenger, None);
         }
         instance.destroy_instance(None);
     }
 
-    println!("GPU Verify PASSED on {} (Vulkan 1.4 3D Cube)", gpu.name);
-    println!("  Index buffer: 36 x u8 (Vulkan 1.4 IndexType::UINT8 + vkCmdBindIndexBuffer2)");
-    println!("  Depth buffer: Reverse-Z D32_SFLOAT in GENERAL layout (CompareOp::GREATER)");
-    println!("  Corner (4, 4)        RGBA = {corner:?} (clear background)");
-    println!("  Center (128, 128)    RGBA = {p_center:?} (cube interior)");
-    println!("  Top face (128, 92)   RGBA = {p_top_face:?}");
-    println!("  Side face (160, 140) RGBA = {p_side_face:?}");
+    tracing::info!(
+        gpu = %gpu.name,
+        gpu_pass_us = format_args!("{:.2}", timing.gpu_pass_us),
+        queue_latency_us = timing
+            .queue_latency_us
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "n/a".into()),
+        cal_max_dev_ns = timing.cal_deviation_ns.unwrap_or(0),
+        vram_used_mb = vram
+            .map(|v| format!("{:.1}", v.used_mb))
+            .unwrap_or_else(|| "n/a".into()),
+        vram_budget_mb = vram
+            .map(|v| format!("{:.0}", v.budget_mb))
+            .unwrap_or_else(|| "n/a".into()),
+        ?corner,
+        ?p_center,
+        ?p_top_face,
+        ?p_side_face,
+        "GPU Verify PASSED"
+    );
 
     if corner[0] > 20 || corner[1] > 20 || corner[2] > 25 {
         return Err(format!("Unexpected corner background pixel: {corner:?}"));
@@ -1148,6 +1329,12 @@ pub fn run_headless_verify() -> Result<(), String> {
             "Top and side cube faces produced identical RGBA {p_top_face:?}"
         ));
     }
+    if timing.gpu_pass_us <= 0.0 {
+        return Err(format!(
+            "Expected positive GPU timestamp duration, got {:.3} us",
+            timing.gpu_pass_us
+        ));
+    }
     Ok(())
 }
 
@@ -1157,6 +1344,7 @@ unsafe fn record_cube_draw(
     v14_fn: &Vulkan14DeviceFn,
     shader_object: &ext::shader_object::Device,
     descriptor_heap: &ext::descriptor_heap::Device,
+    obs: &GpuObservability,
     heaps: &DescriptorHeaps,
     cmd: vk::CommandBuffer,
     color_image: vk::Image,
@@ -1166,6 +1354,7 @@ unsafe fn record_cube_draw(
     vert_shader: vk::ShaderEXT,
     frag_shader: vk::ShaderEXT,
     index_buffer: &BufferAllocation,
+    timestamp_pool: vk::QueryPool,
     push_constants: FramePushConstants,
     transition_to_present: bool,
 ) {
@@ -1184,7 +1373,11 @@ unsafe fn record_cube_draw(
         layer_count: 1,
     };
 
-    // Transition both Color and Reverse-Z Depth UNDEFINED -> GENERAL (VK_KHR_unified_image_layouts)
+    obs.cmd_begin_label(cmd, c"3D Cube Render Pass", [0.22, 0.72, 1.0, 1.0]);
+    unsafe {
+        device.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::TOP_OF_PIPE, timestamp_pool, 0);
+    }
+
     let barriers = [
         vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
@@ -1228,7 +1421,6 @@ unsafe fn record_cube_draw(
                 float32: CLEAR_COLOR,
             },
         })];
-    // Reverse-Z depth clears to 0.0 (far = 0.0, near = 1.0)
     let depth_attachment = vk::RenderingAttachmentInfo::default()
         .image_view(depth.view)
         .image_layout(vk::ImageLayout::GENERAL)
@@ -1252,7 +1444,6 @@ unsafe fn record_cube_draw(
     unsafe {
         device.cmd_begin_rendering(cmd, &rendering_info);
 
-        // Bind VK_EXT_descriptor_heap Resource & Sampler Heaps
         let res_heap_bind = vk::BindHeapInfoEXT::default()
             .heap_range(heaps.resource_bind_range)
             .reserved_range_offset(heaps.resource_reserved_offset)
@@ -1264,7 +1455,6 @@ unsafe fn record_cube_draw(
         (descriptor_heap.fp().cmd_bind_resource_heap_ext)(cmd, &res_heap_bind);
         (descriptor_heap.fp().cmd_bind_sampler_heap_ext)(cmd, &samp_heap_bind);
 
-        // Bind linked shader objects directly (VK_EXT_shader_object)
         shader_object.cmd_bind_shaders(
             cmd,
             &[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT],
@@ -1306,7 +1496,6 @@ unsafe fn record_cube_draw(
         shader_object.cmd_set_color_blend_equation(cmd, 0, &[vk::ColorBlendEquationEXT::default()]);
         shader_object.cmd_set_color_write_mask(cmd, 0, &[vk::ColorComponentFlags::RGBA]);
 
-        // Vulkan 1.4 Core: bind 8-bit index buffer with explicit size via vkCmdBindIndexBuffer2
         v14_fn.cmd_bind_index_buffer2(
             cmd,
             index_buffer.buffer,
@@ -1315,7 +1504,6 @@ unsafe fn record_cube_draw(
             vk::IndexType::UINT8,
         );
 
-        // Push MVP + model matrices + time via VK_EXT_descriptor_heap vkCmdPushDataEXT
         let pc_bytes = bytemuck::bytes_of(&push_constants);
         let push_data_info = vk::PushDataInfoEXT::default()
             .offset(0)
@@ -1325,22 +1513,62 @@ unsafe fn record_cube_draw(
         device.cmd_draw_indexed(cmd, CUBE_INDICES_U8.len() as u32, 1, 0, 0, 0);
         device.cmd_end_rendering(cmd);
 
-        if transition_to_present {
-            let to_present = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::NONE)
-                .dst_access_mask(vk::AccessFlags2::NONE)
-                .old_layout(vk::ImageLayout::GENERAL)
-                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .image(color_image)
-                .subresource_range(color_range)];
+        device.cmd_write_timestamp2(
+            cmd,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            timestamp_pool,
+            1,
+        );
+    }
+    obs.cmd_end_label(cmd);
+
+    if transition_to_present {
+        obs.cmd_begin_label(cmd, c"Present Layout Transition", [0.85, 0.65, 0.25, 1.0]);
+        let to_present = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+            .dst_access_mask(vk::AccessFlags2::NONE)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .image(color_image)
+            .subresource_range(color_range)];
+        unsafe {
             device.cmd_pipeline_barrier2(
                 cmd,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_present),
             );
         }
+        obs.cmd_end_label(cmd);
     }
+}
+
+fn log_shader_binary_sizes(
+    shader_object: &ext::shader_object::Device,
+    vert_shader: vk::ShaderEXT,
+    frag_shader: vk::ShaderEXT,
+) {
+    let vert_bin = unsafe { shader_object.get_shader_binary_data(vert_shader) }
+        .map(|b| b.len())
+        .unwrap_or(0);
+    let frag_bin = unsafe { shader_object.get_shader_binary_data(frag_shader) }
+        .map(|b| b.len())
+        .unwrap_or(0);
+    tracing::info!(
+        vert_spv_bytes = VERT_SPV.len(),
+        vert_driver_binary_bytes = vert_bin,
+        frag_spv_bytes = FRAG_SPV.len(),
+        frag_driver_binary_bytes = frag_bin,
+        "Shader objects compiled & linked (VK_EXT_shader_object)"
+    );
+}
+
+fn create_timestamp_query_pool(device: &Device) -> Result<vk::QueryPool, String> {
+    let info = vk::QueryPoolCreateInfo::default()
+        .query_type(vk::QueryType::TIMESTAMP)
+        .query_count(2);
+    unsafe { device.create_query_pool(&info, None) }
+        .map_err(|e| format!("create_query_pool(TIMESTAMP) failed: {e:?}"))
 }
 
 fn create_depth_target(
@@ -1428,6 +1656,7 @@ fn create_instance(
 ) -> Result<
     (
         Instance,
+        bool,
         Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     ),
     String,
@@ -1482,9 +1711,9 @@ fn create_instance(
     let engine_name = CString::new("Neonataku").unwrap();
     let app_info = vk::ApplicationInfo::default()
         .application_name(&app_name)
-        .application_version(vk::make_api_version(0, 0, 3, 0))
+        .application_version(vk::make_api_version(0, 0, 4, 0))
         .engine_name(&engine_name)
-        .engine_version(vk::make_api_version(0, 0, 3, 0))
+        .engine_version(vk::make_api_version(0, 0, 4, 0))
         .api_version(vk::API_VERSION_1_4);
 
     let create_info = vk::InstanceCreateInfo::default()
@@ -1495,7 +1724,7 @@ fn create_instance(
     let instance = unsafe { entry.create_instance(&create_info, None) }
         .map_err(|e| format!("create_instance failed: {e:?}"))?;
 
-    let debug_utils = if enable_debug_utils && !layers.is_empty() {
+    let debug_utils_messenger = if enable_debug_utils && !layers.is_empty() {
         let loader = ext::debug_utils::Instance::new(entry, &instance);
         let messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
             .message_severity(
@@ -1515,18 +1744,24 @@ fn create_instance(
         None
     };
 
-    Ok((instance, debug_utils))
+    Ok((instance, enable_debug_utils, debug_utils_messenger))
 }
 
 unsafe extern "system" fn vulkan_debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
-    _ty: vk::DebugUtilsMessageTypeFlagsEXT,
+    ty: vk::DebugUtilsMessageTypeFlagsEXT,
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     _user_data: *mut c_void,
 ) -> vk::Bool32 {
     if !data.is_null() {
         let msg = unsafe { CStr::from_ptr((*data).p_message) }.to_string_lossy();
-        eprintln!("[Vulkan {severity:?}] {msg}");
+        if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+            tracing::error!(?ty, "{msg}");
+        } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
+            tracing::warn!(?ty, "{msg}");
+        } else {
+            tracing::info!(?ty, "{msg}");
+        }
     }
     vk::FALSE
 }
@@ -1564,6 +1799,9 @@ struct SelectedGpu {
     name: String,
     fifo_latest_ready: bool,
     zero_init_memory: bool,
+    calibrated_timestamps: bool,
+    memory_budget: bool,
+    device_fault: bool,
 }
 
 fn pick_physical_device(
@@ -1605,7 +1843,7 @@ fn pick_physical_device(
 
         let queue_families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
         let Some(q_idx) = queue_families.iter().enumerate().find_map(|(i, qf)| {
-            if !qf.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+            if !qf.queue_flags.contains(vk::QueueFlags::GRAPHICS) || qf.timestamp_valid_bits == 0 {
                 return None;
             }
             if let Some((loader, surface)) = surface_check {
@@ -1631,8 +1869,6 @@ fn pick_physical_device(
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
-        let fifo_latest_ready = has_ext(khr::present_mode_fifo_latest_ready::NAME);
-        let zero_init_memory = has_ext(ext::zero_initialize_device_memory::NAME);
 
         if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
             best = Some((
@@ -1641,8 +1877,11 @@ fn pick_physical_device(
                     physical_device: pd,
                     queue_family_index: q_idx,
                     name,
-                    fifo_latest_ready,
-                    zero_init_memory,
+                    fifo_latest_ready: has_ext(khr::present_mode_fifo_latest_ready::NAME),
+                    zero_init_memory: has_ext(ext::zero_initialize_device_memory::NAME),
+                    calibrated_timestamps: has_ext(khr::calibrated_timestamps::NAME),
+                    memory_budget: has_ext(ext::memory_budget::NAME),
+                    device_fault: has_ext(ext::device_fault::NAME),
                 },
             ));
         }
@@ -1655,11 +1894,8 @@ fn pick_physical_device(
 
 fn create_logical_device(
     instance: &Instance,
-    physical_device: vk::PhysicalDevice,
-    queue_family_index: u32,
+    gpu: &SelectedGpu,
     with_swapchain: bool,
-    enable_fifo_latest_ready: bool,
-    enable_zero_init_memory: bool,
 ) -> Result<
     (
         Device,
@@ -1671,7 +1907,7 @@ fn create_logical_device(
 > {
     let priorities = [1.0f32];
     let queue_infos = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(queue_family_index)
+        .queue_family_index(gpu.queue_family_index)
         .queue_priorities(&priorities)];
 
     let mut device_extensions: Vec<*const i8> = vec![
@@ -1679,13 +1915,22 @@ fn create_logical_device(
         ext::shader_object::NAME.as_ptr(),
         ext::descriptor_heap::NAME.as_ptr(),
     ];
-    if enable_zero_init_memory {
+    if gpu.zero_init_memory {
         device_extensions.push(ext::zero_initialize_device_memory::NAME.as_ptr());
+    }
+    if gpu.calibrated_timestamps {
+        device_extensions.push(khr::calibrated_timestamps::NAME.as_ptr());
+    }
+    if gpu.memory_budget {
+        device_extensions.push(ext::memory_budget::NAME.as_ptr());
+    }
+    if gpu.device_fault {
+        device_extensions.push(ext::device_fault::NAME.as_ptr());
     }
     if with_swapchain {
         device_extensions.push(khr::swapchain::NAME.as_ptr());
         device_extensions.push(khr::swapchain_maintenance1::NAME.as_ptr());
-        if enable_fifo_latest_ready {
+        if gpu.fifo_latest_ready {
             device_extensions.push(khr::present_mode_fifo_latest_ready::NAME.as_ptr());
         }
     }
@@ -1695,7 +1940,8 @@ fn create_logical_device(
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
         .scalar_block_layout(true)
-        .buffer_device_address(true);
+        .buffer_device_address(true)
+        .host_query_reset(true);
 
     let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
         .synchronization2(true)
@@ -1722,6 +1968,9 @@ fn create_logical_device(
         vk::PhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT::default()
             .zero_initialize_device_memory(true);
 
+    let mut device_fault_features =
+        vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+
     let mut swapchain_maint1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR::default()
         .swapchain_maintenance1(true);
 
@@ -1738,12 +1987,15 @@ fn create_logical_device(
         .push_next(&mut shader_object_features)
         .push_next(&mut descriptor_heap_features);
 
-    if enable_zero_init_memory {
+    if gpu.zero_init_memory {
         features2 = features2.push_next(&mut zero_init_features);
+    }
+    if gpu.device_fault {
+        features2 = features2.push_next(&mut device_fault_features);
     }
     if with_swapchain {
         features2 = features2.push_next(&mut swapchain_maint1);
-        if enable_fifo_latest_ready {
+        if gpu.fifo_latest_ready {
             features2 = features2.push_next(&mut fifo_latest_ready_features);
         }
     }
@@ -1753,7 +2005,7 @@ fn create_logical_device(
         .enabled_extension_names(&device_extensions)
         .push_next(&mut features2);
 
-    let device = unsafe { instance.create_device(physical_device, &create_info, None) }
+    let device = unsafe { instance.create_device(gpu.physical_device, &create_info, None) }
         .map_err(|e| format!("create_device failed: {e:?}"))?;
 
     let v14_fn = unsafe { Vulkan14DeviceFn::load(instance, &device)? };
@@ -1868,6 +2120,15 @@ fn upload_texture_host_image_copy(
     tex: &ProceduralTexture,
     format: vk::Format,
 ) -> Result<TextureImage, String> {
+    let _span = tracing::debug_span!(
+        "host_image_copy_upload",
+        width = tex.width,
+        height = tex.height,
+        mips = tex.mips.len(),
+        ?format
+    )
+    .entered();
+
     let mip_levels = tex.mips.len() as u32;
 
     let image_info = vk::ImageCreateInfo::default()
@@ -2003,6 +2264,18 @@ fn create_descriptor_heaps(
     let sampler_heap_size = align_up(
         sampler_reserved_offset + sampler_reserved_size,
         samp_heap_align,
+    );
+
+    tracing::debug!(
+        buf_desc_size,
+        img_desc_size,
+        samp_desc_size,
+        resource_heap_size,
+        resource_reserved_size,
+        sampler_heap_size,
+        sampler_reserved_size,
+        max_push_data_size = heap_props.max_push_data_size,
+        "Descriptor heap layout computed"
     );
 
     let heap_usage =
@@ -2406,9 +2679,10 @@ fn create_timeline_semaphore(device: &Device) -> Result<vk::Semaphore, String> {
 fn create_frame_slots(
     device: &Device,
     queue_family_index: u32,
+    obs: &GpuObservability,
 ) -> Result<Vec<FrameSlot>, String> {
     let mut slots = Vec::with_capacity(FRAMES_IN_FLIGHT);
-    for _ in 0..FRAMES_IN_FLIGHT {
+    for i in 0..FRAMES_IN_FLIGHT {
         let pool = unsafe {
             device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -2442,6 +2716,11 @@ fn create_frame_slots(
         let present_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| format!("create_fence(present) failed: {e:?}"))?;
 
+        let timestamp_pool = create_timestamp_query_pool(device)?;
+        if let Ok(name) = CString::new(format!("FrameSlot[{i}] Timestamp QueryPool")) {
+            obs.set_object_name(timestamp_pool, &name);
+        }
+
         slots.push(FrameSlot {
             command_pool: pool,
             command_buffer,
@@ -2450,6 +2729,9 @@ fn create_frame_slots(
             present_fence,
             present_fence_in_use: false,
             timeline_value: 0,
+            timestamp_pool,
+            has_timestamps: false,
+            submit_qpc: 0,
         });
     }
     Ok(slots)

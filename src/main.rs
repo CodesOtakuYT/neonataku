@@ -1,4 +1,5 @@
 mod math;
+mod observability;
 mod texture;
 mod vulkan;
 
@@ -23,6 +24,7 @@ impl ApplicationHandler for App {
             return;
         }
 
+        let _span = tracing::info_span!("app_init").entered();
         let attrs = Window::default_attributes()
             .with_title("Vulkan 1.4 3D Cube (Descriptor Heaps + Host Image Copy + Reverse-Z)")
             .with_inner_size(LogicalSize::new(1024, 768));
@@ -38,7 +40,10 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                tracing::info!("Close requested, shutting down cleanly");
+                event_loop.exit();
+            }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -47,8 +52,12 @@ impl ApplicationHandler for App {
                         ..
                     },
                 ..
-            } => event_loop.exit(),
-            WindowEvent::Resized(_) => {
+            } => {
+                tracing::info!("Escape pressed, shutting down cleanly");
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                tracing::debug!(width = size.width, height = size.height, "Window resized");
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.mark_resized();
                 }
@@ -58,7 +67,7 @@ impl ApplicationHandler for App {
                     (self.window.as_ref(), self.renderer.as_mut())
                 {
                     if let Err(err) = renderer.render(window) {
-                        eprintln!("Render error: {err}");
+                        tracing::error!(error = %err, "Render error");
                         event_loop.exit();
                     }
                     window.request_redraw();
@@ -76,9 +85,12 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
+    observability::init_tracing();
+
     if std::env::args().any(|arg| arg == "--verify") {
+        let _span = tracing::info_span!("headless_verify").entered();
         if let Err(err) = vulkan::run_headless_verify() {
-            eprintln!("Headless GPU verification failed: {err}");
+            tracing::error!(error = %err, "Headless GPU verification failed");
             std::process::exit(1);
         }
         return;
