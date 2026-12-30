@@ -1162,22 +1162,16 @@ impl VulkanRenderer {
                 .map_err(|e| format!("device_wait_idle failed: {e:?}"))?;
         }
 
-        let old_handle = self.swapchain.handle;
-        let mode_changed = self.desired_present_mode != self.swapchain.present_mode;
-
-        // When changing present modes across incompatible WSI flip chains (e.g. FIFO_LATEST_READY <-> MAILBOX),
-        // destroy the old swapchain first before creating the new one to avoid NVIDIA WSI driver state reuse bugs.
-        let pass_old = if mode_changed {
-            unsafe {
-                for view in self.swapchain.views.drain(..).flatten() {
-                    self.device.destroy_image_view(view, None);
-                }
-                self.swapchain_loader.destroy_swapchain(old_handle, None);
+        // Always retire the old swapchain before creating the replacement (we already called
+        // device_wait_idle above). Passing a non-null oldSwapchain with DEFERRED_MEMORY_ALLOCATION +
+        // PRESENT_TIMING_EXT / PRESENT_ID_2 triggers an NVIDIA 621.47 WSI stall/crash on resize.
+        unsafe {
+            for view in self.swapchain.views.drain(..).flatten() {
+                self.device.destroy_image_view(view, None);
             }
-            vk::SwapchainKHR::null()
-        } else {
-            old_handle
-        };
+            self.swapchain_loader
+                .destroy_swapchain(self.swapchain.handle, None);
+        }
 
         let new_swapchain = create_swapchain(
             &self.surface_loader,
@@ -1192,7 +1186,7 @@ impl VulkanRenderer {
             self.present_id2_device_enabled,
             self.present_wait2_device_enabled,
             self.present_timing_device_enabled,
-            pass_old,
+            vk::SwapchainKHR::null(),
         )?;
         self.obs
             .set_object_name(new_swapchain.handle, c"Main Swapchain");
@@ -1209,12 +1203,6 @@ impl VulkanRenderer {
 
         unsafe {
             destroy_depth_target(&self.device, &self.depth);
-            if !mode_changed {
-                for view in self.swapchain.views.drain(..).flatten() {
-                    self.device.destroy_image_view(view, None);
-                }
-                self.swapchain_loader.destroy_swapchain(old_handle, None);
-            }
 
             // Replace present sync objects cleanly after destroying old_swapchain so we never
             // call vkResetFences on a fence that was still pending in WSI on the retired swapchain.
