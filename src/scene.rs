@@ -1,5 +1,43 @@
 use std::f32::consts::TAU;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub fn discover_scene_catalog(initial: Option<&Path>) -> (Vec<Option<PathBuf>>, usize) {
+    let mut catalog: Vec<Option<PathBuf>> = Vec::new();
+    let sponza = PathBuf::from("assets/Sponza/Sponza.gltf");
+    if sponza.is_file() {
+        catalog.push(Some(sponza));
+    }
+    if let Ok(entries) = std::fs::read_dir("assets") {
+        let mut glbs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("glb"))
+            .collect();
+        glbs.sort();
+        for p in glbs {
+            catalog.push(Some(p));
+        }
+    }
+    // Always include the 16K Procedural Galaxy stress-test scene at the end!
+    catalog.push(None);
+
+    let active_idx = match initial {
+        Some(init_p) => {
+            let init_name = init_p.file_name();
+            catalog
+                .iter()
+                .position(|entry| {
+                    entry
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        == init_name
+                })
+                .unwrap_or(0)
+        }
+        None => catalog.len().saturating_sub(1),
+    };
+    (catalog, active_idx)
+}
 
 use crate::gltf_loader::{LoadedScene, load_gltf_scene};
 use crate::mesh::{MaterialGpu, OrbitSeed, SceneGeometry};

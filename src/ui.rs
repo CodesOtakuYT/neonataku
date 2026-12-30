@@ -176,6 +176,10 @@ impl UiSystem {
         }
     }
 
+    pub fn mark_atlas_dirty(&mut self) {
+        self.atlas.dirty = true;
+    }
+
     pub fn take_dirty_atlas(&mut self) -> Option<&[u8]> {
         if self.atlas.dirty {
             self.atlas.dirty = false;
@@ -396,7 +400,7 @@ impl UiSystem {
         );
 
         self.push_text(
-            "[Click] Lock Mouse  [WASD/QE] Fly  [Shift] Sprint  [Scroll] Speed  [M] Mode  [V] Sync  [Esc] Unlock",
+            "[Click] Lock  [WASD/QE] Fly  [Shift] Sprint  [Tab] Scene  [M] Mode  [V] Sync  [Esc] Unlock",
             footer_l.location.x + ft_l.location.x,
             footer_l.location.y + ft_l.location.y,
             ft_l.size.width,

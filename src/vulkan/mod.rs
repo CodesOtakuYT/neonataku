@@ -12,7 +12,7 @@ pub use verify::run_headless_verify;
 
 use std::ffi::CString;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Instant;
 
@@ -20,10 +20,10 @@ use jay_ash::{Device, Entry, Instance, ext, khr, vk};
 use winit::window::Window;
 
 use crate::camera::OrbitCamera;
-use crate::ibl::generate_studio_ibl;
+use crate::ibl::{IblAssets, generate_studio_ibl};
 use crate::math::{extract_frustum_planes_reverse_z, vec3_cross, vec3_norm};
 use crate::observability::{FrameTelemetry, GpuObservability, qpc_frequency, qpc_now};
-use crate::scene::{load_scene, render_mode_name};
+use crate::scene::{discover_scene_catalog, load_scene, render_mode_name};
 use crate::ui::{HudSnapshot, MAX_UI_QUADS, UiQuad, UiSystem};
 
 use self::device::{
@@ -110,6 +110,11 @@ pub struct VulkanRenderer {
     present_wait2_device_enabled: bool,
     present_timing_device_enabled: bool,
     memory_priority_enabled: bool,
+    zero_init_memory: bool,
+    queue_family_index: u32,
+    ibl: IblAssets,
+    scene_catalog: Vec<Option<PathBuf>>,
+    active_scene_idx: usize,
     qpc_freq: f64,
 
     obs: GpuObservability,
@@ -233,9 +238,14 @@ impl VulkanRenderer {
         obs.set_object_name(depth.image, c"Reverse-Z Depth Image (D32_SFLOAT, Dedicated)");
         obs.set_object_name(depth.view, c"Reverse-Z Depth View");
 
+        let (scene_catalog, active_scene_idx) = discover_scene_catalog(gltf_path);
+        let initial_path = scene_catalog
+            .get(active_scene_idx)
+            .and_then(|p| p.as_deref())
+            .or(gltf_path);
         let (scene_res, ibl) = std::thread::scope(|s| {
             let ibl_handle = s.spawn(generate_studio_ibl);
-            let scene_res = load_scene(gltf_path);
+            let scene_res = load_scene(initial_path);
             let ibl = ibl_handle.join().expect("IBL generator panicked");
             (scene_res, ibl)
         });
@@ -378,6 +388,11 @@ impl VulkanRenderer {
             present_wait2_device_enabled: gpu.present_wait2,
             present_timing_device_enabled: gpu.present_timing,
             memory_priority_enabled: gpu.memory_priority,
+            zero_init_memory: gpu.zero_init_memory,
+            queue_family_index: gpu.queue_family_index,
+            ibl,
+            scene_catalog,
+            active_scene_idx,
             qpc_freq: qpc_frequency(),
             obs,
             telemetry: FrameTelemetry::new(),
@@ -446,7 +461,104 @@ impl VulkanRenderer {
 
     pub fn reset_camera(&mut self) {
         self.camera.reset();
-        tracing::info!("Orbit camera reset");
+        tracing::info!("Camera reset");
+    }
+
+    pub fn switch_scene(&mut self, delta: isize) -> Result<(), String> {
+        if self.scene_catalog.len() <= 1 {
+            return Ok(());
+        }
+        let len = self.scene_catalog.len() as isize;
+        let next_idx = ((self.active_scene_idx as isize + delta).rem_euclid(len)) as usize;
+        let target_path = self.scene_catalog[next_idx].as_deref();
+
+        tracing::info!(
+            index = next_idx,
+            total = self.scene_catalog.len(),
+            path = ?target_path,
+            "Switching live scene..."
+        );
+
+        let scene = load_scene(target_path)?;
+
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            destroy_dgc_state(&self.device, &self.dgc, &self.dgc_state);
+            destroy_host_bda_arena(&self.device, &self.v14_fn, &self.host_arena);
+            destroy_ray_tracing_state(&self.device, &self.rt_state);
+            destroy_texture_arena(&self.device, &self.texture_arena);
+        }
+
+        let texture_arena = create_texture_arena(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            &self.v14_fn,
+            &scene.textures,
+            &self.ibl,
+            self.memory_priority_enabled,
+        )?;
+        let rt_state = build_scene_acceleration_structures(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            &self.v14_fn,
+            self.queue,
+            self.queue_family_index,
+            &scene.geometry,
+        )?;
+        let desc_heap_instance = ext::descriptor_heap::Instance::new(&self._entry, &self.instance);
+        let (host_arena, heaps) = create_host_bda_arena_and_heaps(
+            &self.instance,
+            &desc_heap_instance,
+            self.physical_device,
+            &self.device,
+            &self.v14_fn,
+            &self.descriptor_heap,
+            &texture_arena,
+            rt_state.tlas_bda,
+            &scene,
+            self.zero_init_memory,
+            self.memory_priority_enabled,
+        )?;
+        let dgc_state = create_dgc_state(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            &self.shader_object,
+            &self.dgc,
+            self.queue_family_index,
+            &self.shaders,
+            self.memory_priority_enabled,
+        )?;
+
+        self.texture_arena = texture_arena;
+        self.rt_state = rt_state;
+        self.host_arena = host_arena;
+        self.heaps = heaps;
+        self.dgc_state = dgc_state;
+        self.active_scene_idx = next_idx;
+        self.scene_name = scene.name;
+        self.active_instances = scene.default_instances;
+        self.preset_counts = scene.preset_counts;
+        self.last_gpu_visible_draws = 0;
+        self.ui.mark_atlas_dirty();
+
+        self.camera.clear_keys();
+        if self.scene_name.contains("Sponza") {
+            self.camera.position = [-0.55, 0.15, 0.0];
+            self.camera.yaw = std::f32::consts::FRAC_PI_2;
+            self.camera.pitch = 0.08;
+        } else {
+            self.camera.set_initial_distance(scene.camera_distance);
+        }
+
+        tracing::info!(
+            scene = %self.scene_name,
+            active_instances = self.active_instances,
+            "Switched live scene successfully"
+        );
+        Ok(())
     }
 
     pub fn select_instance_preset(&mut self, preset_idx: usize) {

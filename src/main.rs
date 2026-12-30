@@ -146,6 +146,27 @@ impl ApplicationHandler for App {
                             renderer.toggle_pause();
                         }
                     }
+                    KeyCode::Tab if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut()
+                            && let Err(e) = renderer.switch_scene(1)
+                        {
+                            tracing::error!(error = %e, "Scene switch failed");
+                        }
+                    }
+                    KeyCode::BracketRight if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut()
+                            && let Err(e) = renderer.switch_scene(1)
+                        {
+                            tracing::error!(error = %e, "Scene switch failed");
+                        }
+                    }
+                    KeyCode::BracketLeft if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut()
+                            && let Err(e) = renderer.switch_scene(-1)
+                        {
+                            tracing::error!(error = %e, "Scene switch failed");
+                        }
+                    }
                     KeyCode::KeyR if pressed && !repeat => {
                         if let Some(renderer) = self.renderer.as_mut() {
                             renderer.reset_camera();
