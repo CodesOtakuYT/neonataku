@@ -56,6 +56,12 @@ pub struct GpuFrameTiming {
     pub cal_deviation_ns: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PresentScanoutSample {
+    pub gpu_to_scanout_ms: Option<f64>,
+    pub scanout_interval_ms: Option<f64>,
+}
+
 struct CalibratedClock {
     loader: khr::calibrated_timestamps::Device,
     qpc_freq: f64,
@@ -65,7 +71,7 @@ struct CalibratedClock {
 pub struct GpuObservability {
     debug_utils: Option<ext::debug_utils::Device>,
     calibrated_clock: Option<CalibratedClock>,
-    device_fault: Option<ext::device_fault::Device>,
+    device_fault: Option<khr::device_fault::Device>,
     memory_budget_enabled: bool,
     pub timestamp_period_ns: f64,
     pub timestamp_valid_bits: u32,
@@ -92,7 +98,7 @@ impl GpuObservability {
 
         let debug_utils = debug_utils_enabled.then(|| ext::debug_utils::Device::new(instance, device));
         let device_fault =
-            device_fault_enabled.then(|| ext::device_fault::Device::new(instance, device));
+            device_fault_enabled.then(|| khr::device_fault::Device::new(instance, device));
 
         let calibrated_clock = if calibrated_timestamps_enabled {
             init_calibrated_clock(entry, instance, physical_device, device)
@@ -259,66 +265,59 @@ impl GpuObservability {
         })
     }
 
-    /// If Vulkan reports `VK_ERROR_DEVICE_LOST`, inspects hardware fault telemetry via `VK_EXT_device_fault`.
+    /// If Vulkan reports `VK_ERROR_DEVICE_LOST`, inspects hardware fault telemetry via `VK_KHR_device_fault`.
     pub fn report_fault_if_device_lost(&self, err: vk::Result) {
         if err != vk::Result::ERROR_DEVICE_LOST {
             return;
         }
         let Some(ref fault) = self.device_fault else {
-            tracing::error!("VK_ERROR_DEVICE_LOST (VK_EXT_device_fault not enabled)");
+            tracing::error!("VK_ERROR_DEVICE_LOST (VK_KHR_device_fault not enabled)");
             return;
         };
 
-        let mut counts = vk::DeviceFaultCountsEXT::default();
+        let mut fault_count = 0u32;
         let res = unsafe {
-            (fault.fp().get_device_fault_info_ext)(
+            (fault.fp().get_device_fault_reports_khr)(
                 fault.device(),
-                &mut counts,
+                1_000_000_000, // 1s timeout
+                &mut fault_count,
                 std::ptr::null_mut(),
             )
         };
-        if res != vk::Result::SUCCESS && res != vk::Result::INCOMPLETE {
-            tracing::error!(?res, "vkGetDeviceFaultInfoEXT count query failed");
+        if (res != vk::Result::SUCCESS && res != vk::Result::INCOMPLETE) || fault_count == 0 {
+            tracing::error!(?res, fault_count, "vkGetDeviceFaultReportsKHR returned no reports");
             return;
         }
 
-        let mut addr_infos =
-            vec![vk::DeviceFaultAddressInfoKHR::default(); counts.address_info_count as usize];
-        let mut vendor_infos =
-            vec![vk::DeviceFaultVendorInfoKHR::default(); counts.vendor_info_count as usize];
-        let mut fault_info = vk::DeviceFaultInfoEXT::default();
-        fault_info.p_address_infos = addr_infos.as_mut_ptr();
-        fault_info.p_vendor_infos = vendor_infos.as_mut_ptr();
-        counts.vendor_binary_size = 0;
-
+        let mut reports = vec![vk::DeviceFaultInfoKHR::default(); fault_count as usize];
         let res2 = unsafe {
-            (fault.fp().get_device_fault_info_ext)(fault.device(), &mut counts, &mut fault_info)
+            (fault.fp().get_device_fault_reports_khr)(
+                fault.device(),
+                1_000_000_000,
+                &mut fault_count,
+                reports.as_mut_ptr(),
+            )
         };
         if res2 == vk::Result::SUCCESS || res2 == vk::Result::INCOMPLETE {
-            let desc = unsafe { CStr::from_ptr(fault_info.description.as_ptr()) }.to_string_lossy();
             tracing::error!(
-                description = %desc,
-                address_faults = addr_infos.len(),
-                vendor_faults = vendor_infos.len(),
-                "VK_EXT_device_fault diagnostics captured after DEVICE_LOST"
+                report_count = fault_count,
+                "VK_KHR_device_fault diagnostics captured after DEVICE_LOST"
             );
-            for (i, addr) in addr_infos.iter().enumerate() {
+            for (i, info) in reports.iter().take(fault_count as usize).enumerate() {
+                let desc = unsafe { CStr::from_ptr(info.description.as_ptr()) }.to_string_lossy();
+                let vdesc = unsafe { CStr::from_ptr(info.vendor_info.description.as_ptr()) }
+                    .to_string_lossy();
                 tracing::error!(
                     index = i,
-                    fault_type = ?addr.address_type,
-                    reported_address = format_args!("0x{:016x}", addr.reported_address),
-                    address_precision = addr.address_precision,
-                    "GPU page fault address"
-                );
-            }
-            for (i, vendor) in vendor_infos.iter().enumerate() {
-                let vdesc = unsafe { CStr::from_ptr(vendor.description.as_ptr()) }.to_string_lossy();
-                tracing::error!(
-                    index = i,
-                    vendor_fault_code = vendor.vendor_fault_code,
-                    vendor_fault_data = vendor.vendor_fault_data,
-                    description = %vdesc,
-                    "GPU vendor fault detail"
+                    group_id = info.group_id,
+                    description = %desc,
+                    fault_addr_type = ?info.fault_address_info.address_type,
+                    fault_addr = format_args!("0x{:016x}", info.fault_address_info.reported_address),
+                    instr_addr = format_args!("0x{:016x}", info.instruction_address_info.reported_address),
+                    vendor_code = info.vendor_info.vendor_fault_code,
+                    vendor_data = info.vendor_info.vendor_fault_data,
+                    vendor_desc = %vdesc,
+                    "GPU fault report"
                 );
             }
         }
@@ -335,6 +334,10 @@ pub struct FrameTelemetry {
     queue_latency_samples: u64,
     present_wait_ms_sum: f64,
     present_wait_samples: u64,
+    gpu_to_scanout_ms_sum: f64,
+    gpu_to_scanout_samples: u64,
+    scanout_interval_ms_sum: f64,
+    scanout_interval_samples: u64,
     last_cal_dev_ns: Option<u64>,
 }
 
@@ -344,6 +347,8 @@ pub struct TelemetrySummary {
     pub avg_gpu_pass_us: f64,
     pub avg_queue_latency_us: Option<f64>,
     pub avg_present_wait_ms: Option<f64>,
+    pub avg_gpu_to_scanout_ms: Option<f64>,
+    pub avg_scanout_hz: Option<f64>,
     pub cal_dev_ns: Option<u64>,
 }
 
@@ -358,7 +363,25 @@ impl FrameTelemetry {
             queue_latency_samples: 0,
             present_wait_ms_sum: 0.0,
             present_wait_samples: 0,
+            gpu_to_scanout_ms_sum: 0.0,
+            gpu_to_scanout_samples: 0,
+            scanout_interval_ms_sum: 0.0,
+            scanout_interval_samples: 0,
             last_cal_dev_ns: None,
+        }
+    }
+
+    pub fn record_scanout(&mut self, sample: PresentScanoutSample) {
+        if let Some(ms) = sample.gpu_to_scanout_ms {
+            self.gpu_to_scanout_ms_sum += ms;
+            self.gpu_to_scanout_samples += 1;
+        }
+        if let Some(iv) = sample.scanout_interval_ms
+            && iv > 0.1
+            && iv < 1_000.0
+        {
+            self.scanout_interval_ms_sum += iv;
+            self.scanout_interval_samples += 1;
         }
     }
 
@@ -407,6 +430,17 @@ impl FrameTelemetry {
         } else {
             None
         };
+        let avg_gpu_to_scanout_ms = if self.gpu_to_scanout_samples > 0 {
+            Some(self.gpu_to_scanout_ms_sum / self.gpu_to_scanout_samples as f64)
+        } else {
+            None
+        };
+        let avg_scanout_hz = if self.scanout_interval_samples > 0 {
+            let avg_iv = self.scanout_interval_ms_sum / self.scanout_interval_samples as f64;
+            Some(1_000.0 / avg_iv)
+        } else {
+            None
+        };
         let cal_dev_ns = self.last_cal_dev_ns;
 
         self.window_start = Instant::now();
@@ -417,6 +451,10 @@ impl FrameTelemetry {
         self.queue_latency_samples = 0;
         self.present_wait_ms_sum = 0.0;
         self.present_wait_samples = 0;
+        self.gpu_to_scanout_ms_sum = 0.0;
+        self.gpu_to_scanout_samples = 0;
+        self.scanout_interval_ms_sum = 0.0;
+        self.scanout_interval_samples = 0;
 
         Some(TelemetrySummary {
             fps,
@@ -424,6 +462,8 @@ impl FrameTelemetry {
             avg_gpu_pass_us,
             avg_queue_latency_us,
             avg_present_wait_ms,
+            avg_gpu_to_scanout_ms,
+            avg_scanout_hz,
             cal_dev_ns,
         })
     }
