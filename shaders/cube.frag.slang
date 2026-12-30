@@ -2385,53 +2385,99 @@ float4 main(VertexData _vd) : SV_Target0
     float3 mapped_normal = float3(0.0);
     mx_normalmap_float(normal_tex, mat.metallic_coat_normal_ao.z, N_geom, T_geom, B_geom, mapped_normal);
 
-    surfaceshader openpbr_out = { float3(0.0), float3(0.0) };
-    NG_open_pbr_surface_surfaceshader(
-        1.000000,          // base_weight
-        base_color,                 // base_color
-        0.0,                        // base_diffuse_roughness
-        metalness,                  // base_metalness
-        1.000000,      // specular_weight
-        float3(1.0),                // specular_color
-        roughness,                  // specular_roughness
-        1.500000,         // specular_ior
-        0.0,                        // specular_roughness_anisotropy
-        0.0,                        // transmission_weight
-        float3(1.0),                // transmission_color
-        0.0,                        // transmission_depth
-        float3(0.0),                // transmission_scatter
-        0.0,                        // transmission_scatter_anisotropy
-        0.0,                        // transmission_dispersion_scale
-        20.0,                       // transmission_dispersion_abbe_number
-        0.0,                        // subsurface_weight
-        float3(0.8),                // subsurface_color
-        1.0,                        // subsurface_radius
-        float3(1.0, 0.5, 0.25),     // subsurface_radius_scale
-        0.0,                        // subsurface_scatter_anisotropy
-        0.0,                        // fuzz_weight
-        float3(1.0),                // fuzz_color
-        0.5,                        // fuzz_roughness
-        coat_w,                     // coat_weight
-        float3(1.0),                // coat_color
-        0.080000,       // coat_roughness
-        0.0,                        // coat_roughness_anisotropy
-        1.500000,             // coat_ior
-        1.0,                        // coat_darkening
-        0.0,                        // thin_film_weight
-        0.5,                        // thin_film_thickness
-        1.4,                        // thin_film_ior
-        0.0,                        // emission_luminance
-        float3(1.0),                // emission_color
-        1.0,                        // geometry_opacity
-        false,                      // geometry_thin_walled
-        mapped_normal,              // geometry_normal
-        N_geom,                     // geometry_coat_normal
-        T_geom,                     // geometry_tangent
-        T_geom,                     // geometry_coat_tangent
-        openpbr_out
-    );
+    float3 V = normalize(g.camera_pos_time.xyz - vd.positionWorld);
+    float3 N = normalize(mapped_normal);
+    if (dot(N, V) < 0.0)
+    {
+        N = -N;
+    }
+    float NdotV = max(dot(N, V), 1e-4);
 
-    // Apply micro-cavity AO + glTF emissive glow + ACES filmic (RT shadow already applied to direct sun only!)
-    float3 hdr = openpbr_out.color * lerp(0.35, 1.0, ao) + emissive * 2.4;
-    return float4(aces_filmic(hdr * 0.65), 1.0);
+    // 1. Hardware RT Sun Shadow + Sky-Visibility AO via VK_KHR_ray_query (2 RT rays/px on RTX 3050!)
+    DescriptorHandle<RaytracingAccelerationStructure> tlas =
+        DescriptorHandle<RaytracingAccelerationStructure>(uint2(g._pad0, 0));
+    float3 sun_dir = normalize(float3(0.42, 0.82, 0.38));
+    float NdotL = max(dot(N, sun_dir), 0.0);
+    float sun_vis = 0.0;
+    if (NdotL > 0.0)
+    {
+        RayDesc sun_ray;
+        sun_ray.Origin = vd.positionWorld + N_geom * 0.008;
+        sun_ray.Direction = sun_dir;
+        sun_ray.TMin = 0.005;
+        sun_ray.TMax = 50.0;
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q_sun;
+        q_sun.TraceRayInline(*tlas, 0, 0xFF, sun_ray);
+        q_sun.Proceed();
+        sun_vis = (q_sun.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.0 : 1.0;
+    }
+
+    // Hardware RT sky-occlusion ray along upward-biased normal (prevents sky specular leaking under roofs!)
+    float sky_vis = 1.0;
+    {
+        float3 sky_dir = normalize(N + float3(0.0, 0.75, 0.0));
+        RayDesc sky_ray;
+        sky_ray.Origin = vd.positionWorld + N_geom * 0.012;
+        sky_ray.Direction = sky_dir;
+        sky_ray.TMin = 0.01;
+        sky_ray.TMax = 8.0;
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q_sky;
+        q_sky.TraceRayInline(*tlas, 0, 0xFF, sky_ray);
+        q_sky.Proceed();
+        if (q_sky.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            float hit_t = q_sky.CommittedRayT();
+            sky_vis = lerp(0.28, 0.65, saturate(hit_t / 8.0));
+        }
+    }
+
+    // 2. Clean Physically-Based GGX Direct Sun Light
+    float3 F0 = lerp(float3(0.04, 0.04, 0.04), base_color, metalness);
+    float a = roughness * roughness;
+    float a2 = a * a;
+
+    float3 direct = float3(0.0, 0.0, 0.0);
+    if (sun_vis > 0.0 && NdotL > 0.0)
+    {
+        float3 H = normalize(V + sun_dir);
+        float NdotH = max(dot(N, H), 0.0);
+        float VdotH = max(dot(V, H), 0.0);
+
+        float denom = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+        float D = a2 / max(3.14159265 * denom * denom, 1e-5);
+
+        float k = (roughness + 1.0);
+        k = (k * k) * 0.125;
+        float Gv = NdotV / (NdotV * (1.0 - k) + k);
+        float Gl = NdotL / (NdotL * (1.0 - k) + k);
+        float G = Gv * Gl;
+
+        float3 F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+        float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+        float3 kD = (1.0 - F) * (1.0 - metalness);
+        float3 diff = kD * base_color * (1.0 / 3.14159265);
+
+        float3 sun_radiance = float3(3.6, 3.35, 2.90);
+        direct = (diff + spec) * sun_radiance * NdotL * sun_vis;
+    }
+
+    // 3. Clean Poly Haven HDRI Sky IBL with Lagarde Roughness-Attenuated Fresnel + RT Sky Occlusion
+    DescriptorHandle<TextureCube> envCube =
+        DescriptorHandle<TextureCube>(uint2(g.env_cubemap_idx, 0));
+    DescriptorHandle<Texture2D> brdfLut =
+        DescriptorHandle<Texture2D>(uint2(g.brdf_lut_idx, 0));
+
+    float3 R = reflect(-V, N);
+    float3 irradiance = (*envCube).SampleLevel(*linearSamp, N, 7.0).rgb;
+    float3 prefiltered = (*envCube).SampleLevel(*linearSamp, R, roughness * 7.0).rgb;
+    float2 brdf = (*brdfLut).SampleLevel(*linearSamp, clamp(float2(NdotV, roughness), 0.01, 0.99), 0.0).rg;
+
+    float3 F_ibl = F0 + (max(float3(1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 5.0);
+    float3 kD_ibl = (1.0 - F_ibl) * (1.0 - metalness);
+    float3 ibl_diff = kD_ibl * base_color * irradiance * 0.42;
+    float3 ibl_spec = prefiltered * (F_ibl * brdf.x + brdf.y * (1.0 - roughness)) * (1.0 - roughness * 0.55) * 0.55;
+    float3 ambient = (ibl_diff + ibl_spec) * sky_vis * lerp(0.35, 1.0, ao);
+
+    float3 hdr = direct + ambient + emissive * 2.4;
+    return float4(aces_filmic(hdr * 0.72), 1.0);
 }
