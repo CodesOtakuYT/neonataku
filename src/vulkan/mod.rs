@@ -271,6 +271,7 @@ impl VulkanRenderer {
             queue,
             gpu.queue_family_index,
             &scene.geometry,
+            &scene.seeds,
         )?;
 
         let (host_arena, heaps) = create_host_bda_arena_and_heaps(
@@ -508,6 +509,7 @@ impl VulkanRenderer {
             self.queue,
             self.queue_family_index,
             &scene.geometry,
+            &scene.seeds,
         )?;
         let desc_heap_instance = ext::descriptor_heap::Instance::new(&self._entry, &self.instance);
         let (host_arena, heaps) = create_host_bda_arena_and_heaps(

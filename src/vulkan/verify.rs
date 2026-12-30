@@ -97,6 +97,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         queue,
         gpu.queue_family_index,
         &scene.geometry,
+        &scene.seeds,
     )?;
 
     let (host_arena, heaps) = create_host_bda_arena_and_heaps(

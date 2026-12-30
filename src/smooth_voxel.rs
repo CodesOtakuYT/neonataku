@@ -87,7 +87,7 @@ fn eval_planet_sdf(gx: f32, gy: f32, gz: f32) -> f32 {
     let ridge_raw = fbm3(nx * 5.2 - 2.3, ny * 5.2 + 4.1, nz * 5.2 - 3.4, 3);
     let ridge = (1.0 - (ridge_raw * 2.0 - 1.0).abs()).powi(2);
 
-    let elevation = (continent - 0.50) * 18.0 + ridge * 5.5;
+    let elevation = (continent - 0.525) * 16.0 + ridge * 4.5;
     let surface_r = SEA_RADIUS_CELLS + elevation;
     let mut sdf = dist - surface_r;
 

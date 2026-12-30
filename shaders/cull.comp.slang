@@ -84,11 +84,11 @@ void main(uint gid : SV_DispatchThreadID)
             else if (lod_levels >= 2u)
             {
                 // 3-tier GPU distance-adaptive tessellation (LOD0 close -> LOD1 mid -> LOD2 orbit)
-                if (projected > 0.26)
+                if (projected > 0.16)
                 {
                     chosen_mesh = lod0_idx;
                 }
-                else if (projected > 0.13)
+                else if (projected > 0.085)
                 {
                     chosen_mesh = lod0_idx + 1u;
                 }

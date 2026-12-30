@@ -66,21 +66,59 @@ pub(super) fn build_scene_acceleration_structures(
     queue: vk::Queue,
     queue_family_index: u32,
     geometry: &SceneGeometry,
+    seeds: &[crate::mesh::OrbitSeed],
 ) -> Result<RayTracingState, String> {
     let as_loader = khr::acceleration_structure::Device::new(instance, device);
 
-    // Reconstruct flat triangle index buffer from meshlets (takes <3ms for Sponza's 262K tris).
+    // Reconstruct flat triangle index buffer from ONLY stationary LOD0 assets (never stack LOD1/LOD2
+    // or moving orbital meshes on top of each other in the BLAS, which causes self-shadowing artifacts!).
     let mut flat_indices: Vec<u32> = Vec::with_capacity(geometry.total_triangles * 3);
-    for m in &geometry.meshlets {
-        let v_off = m.vertex_offset as usize;
-        let t_off = m.triangle_offset as usize;
-        for t in 0..m.triangle_count as usize {
-            let i0 = geometry.meshlet_triangles[t_off + t * 3] as usize;
-            let i1 = geometry.meshlet_triangles[t_off + t * 3 + 1] as usize;
-            let i2 = geometry.meshlet_triangles[t_off + t * 3 + 2] as usize;
-            flat_indices.push(geometry.meshlet_vertices[v_off + i0]);
-            flat_indices.push(geometry.meshlet_vertices[v_off + i1]);
-            flat_indices.push(geometry.meshlet_vertices[v_off + i2]);
+    let mut included_assets = vec![false; geometry.assets.len()];
+    for seed in seeds {
+        if seed.orbit_params[0] != 0.0 {
+            continue; // skip orbiting objects (e.g. moon/clouds) so they don't cast frozen shadows at origin
+        }
+        let lod0_idx = (seed.material_mesh[1] + 0.5) as usize;
+        if lod0_idx < included_assets.len() {
+            included_assets[lod0_idx] = true;
+        }
+    }
+    for (asset_idx, &include) in included_assets.iter().enumerate() {
+        if !include {
+            continue;
+        }
+        let asset = geometry.assets[asset_idx];
+        let m_start = asset.meshlet_offset as usize;
+        let m_end = m_start + asset.meshlet_count as usize;
+        for m in &geometry.meshlets[m_start..m_end] {
+            let v_off = m.vertex_offset as usize;
+            let t_off = m.triangle_offset as usize;
+            for t in 0..m.triangle_count as usize {
+                let i0 = geometry.meshlet_triangles[t_off + t * 3] as usize;
+                let i1 = geometry.meshlet_triangles[t_off + t * 3 + 1] as usize;
+                let i2 = geometry.meshlet_triangles[t_off + t * 3 + 2] as usize;
+                flat_indices.push(geometry.meshlet_vertices[v_off + i0]);
+                flat_indices.push(geometry.meshlet_vertices[v_off + i1]);
+                flat_indices.push(geometry.meshlet_vertices[v_off + i2]);
+            }
+        }
+    }
+    // Fallback if all seeds were orbiting (e.g. procedural galaxy): include asset 0
+    if flat_indices.is_empty() && !geometry.assets.is_empty() {
+        let asset = geometry.assets[0];
+        let m_start = asset.meshlet_offset as usize;
+        let m_end = m_start + asset.meshlet_count as usize;
+        for m in &geometry.meshlets[m_start..m_end] {
+            let v_off = m.vertex_offset as usize;
+            let t_off = m.triangle_offset as usize;
+            for t in 0..m.triangle_count as usize {
+                let i0 = geometry.meshlet_triangles[t_off + t * 3] as usize;
+                let i1 = geometry.meshlet_triangles[t_off + t * 3 + 1] as usize;
+                let i2 = geometry.meshlet_triangles[t_off + t * 3 + 2] as usize;
+                flat_indices.push(geometry.meshlet_vertices[v_off + i0]);
+                flat_indices.push(geometry.meshlet_vertices[v_off + i1]);
+                flat_indices.push(geometry.meshlet_vertices[v_off + i2]);
+            }
         }
     }
     let tri_count = (flat_indices.len() / 3) as u32;
