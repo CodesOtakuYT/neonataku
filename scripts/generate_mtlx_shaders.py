@@ -1,14 +1,15 @@
-"""Generate MaterialX 1.39 OpenPBR Vulkan GLSL baseline shaders and adapt them
-to Neonataku's Vulkan 1.4 architecture (VK_EXT_descriptor_heap + VK_EXT_shader_object
-+ programmable vertex pulling + vkCmdPushDataEXT + Naga GLSL 460 -> SPIR-V 1.6).
+"""Generate MaterialX 1.39 OpenPBR Slang baseline shaders via PyMaterialXGenSlang
+and adapt them to Neonataku's Vulkan 1.4 architecture (VK_EXT_descriptor_heap +
+SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers + VK_EXT_shader_object +
+vkCmdPushDataEXT + native Slang DescriptorHandle<T> compiled by slangc).
 """
 
 import re
 from pathlib import Path
 
 import MaterialX as mx
-import MaterialX.PyMaterialXGenGlsl as mx_glsl
 import MaterialX.PyMaterialXGenShader as mx_gen
+import MaterialX.PyMaterialXGenSlang as mx_slang
 
 ROOT = Path(__file__).resolve().parent.parent
 MTLX_PATH = ROOT / "materials" / "neon_cube.mtlx"
@@ -26,36 +27,31 @@ def read_mtlx_float(node: mx.Node, name: str, default: float) -> float:
 
 
 def adapt_vertex_shader() -> str:
-    """Adapt MaterialX vertex interface to our Descriptor Heap storage buffer + push data."""
-    return """#version 460
-
-// Adapted from MaterialX 1.39.6 OpenPBR vertex shader (materials/generated/open_pbr_cube.vert.glsl)
+    """Adapt MaterialX Slang vertex interface to native Slang DescriptorHandle<T> + Push Data."""
+    return """// Adapted from MaterialX 1.39.6 OpenPBR Slang vertex shader (materials/generated/open_pbr_cube.vert.slang)
 // for Neonataku's Vulkan 1.4 architecture:
-//   - Programmable vertex pulling directly from ResourceHeapEXT via SPV_EXT_descriptor_heap
-//     + SPV_KHR_untyped_pointers (OpBufferPointerEXT + OpUntypedAccessChainKHR; zero descriptor mapping!)
-//   - Transforms & heap indices pushed inline via vkCmdPushDataEXT (no UBO, no VkPipelineLayout)
+//   - Programmable vertex pulling directly from ResourceHeapEXT via native Slang DescriptorHandle<T>
+//     (compiled with -capability spvDescriptorHeapEXT -> SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers)
+//   - Transforms & heap indices pushed inline via vkCmdPushDataEXT (no UBO, no VkPipelineLayout, no descriptor mapping)
 //   - Full world-space TBN frame (normal, tangent, bitangent) for MaterialX OpenPBR normalmap & GGX
 
-struct Vertex {
-    vec3 position;
+struct Vertex
+{
+    float3 position;
     float _pad0;
-    vec3 normal;
+    float3 normal;
     float _pad1;
-    vec3 tangent;
+    float3 tangent;
     float _pad2;
-    vec2 uv;
-    vec2 _pad3;
-    vec4 color;
+    float2 uv;
+    float2 _pad3;
+    float4 color;
 };
 
-// Lowered in build.rs to SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers (ResourceHeapEXT[pc.vertex_desc_idx])
-layout(set = 0, binding = 0) readonly buffer VertexBuffer {
-    Vertex vertices[];
-};
-
-layout(push_constant) uniform FrameConstants {
-    mat4 mvp;
-    mat4 model;
+struct FrameConstants
+{
+    column_major float4x4 mvp;
+    column_major float4x4 model;
     float time;
     uint vertex_desc_idx;
     uint albedo_desc_idx;
@@ -64,47 +60,61 @@ layout(push_constant) uniform FrameConstants {
     uint sampler_desc_idx;
     uint _pad0;
     uint _pad1;
-} pc;
+};
 
-layout(location = 0) out vec3 v_normal_world;
-layout(location = 1) out vec3 v_tangent_world;
-layout(location = 2) out vec3 v_bitangent_world;
-layout(location = 3) out vec3 v_position_world;
-layout(location = 4) out vec2 v_uv;
-layout(location = 5) out vec3 v_color;
+[[vk::push_constant]]
+FrameConstants pc;
 
-void main() {
-    Vertex v = vertices[gl_VertexIndex];
-    vec4 h_pos_world = pc.model * vec4(v.position, 1.0);
-    gl_Position = pc.mvp * vec4(v.position, 1.0);
+struct VertexData
+{
+    float4 SV_Position : SV_Position;
+    [[vk::location(0)]] float3 normalWorld : NORMAL0;
+    [[vk::location(1)]] float3 tangentWorld : TANGENT0;
+    [[vk::location(2)]] float3 bitangentWorld : BINORMAL0;
+    [[vk::location(3)]] float3 positionWorld : POSITION1;
+    [[vk::location(4)]] float2 texcoord_0 : TEXCOORD0;
+    [[vk::location(5)]] float3 color : COLOR0;
+};
 
-    mat3 normal_mat = mat3(pc.model);
-    v_normal_world = normalize(normal_mat * v.normal);
-    v_tangent_world = normalize(normal_mat * v.tangent);
-    v_bitangent_world = cross(v_normal_world, v_tangent_world);
-    v_position_world = h_pos_world.xyz;
-    v_uv = v.uv;
-    v_color = v.color.rgb;
+[shader("vertex")]
+VertexData main(uint vertexIndex : SV_VertexID)
+{
+    DescriptorHandle<StructuredBuffer<Vertex>> vertexBuf =
+        DescriptorHandle<StructuredBuffer<Vertex>>(uint2(pc.vertex_desc_idx, 0));
+    Vertex v = (*vertexBuf)[vertexIndex];
+
+    float4 h_pos_world = mul(pc.model, float4(v.position, 1.0));
+    float3x3 normal_mat = (float3x3)pc.model;
+
+    VertexData out_vd;
+    out_vd.SV_Position = mul(pc.mvp, float4(v.position, 1.0));
+    out_vd.normalWorld = normalize(mul(normal_mat, v.normal));
+    out_vd.tangentWorld = normalize(mul(normal_mat, v.tangent));
+    out_vd.bitangentWorld = cross(out_vd.normalWorld, out_vd.tangentWorld);
+    out_vd.positionWorld = h_pos_world.xyz;
+    out_vd.texcoord_0 = v.uv;
+    out_vd.color = v.color.rgb;
+    return out_vd;
 }
 """
 
 
 def adapt_fragment_shader(raw_frag: str, surface_node: mx.Node) -> str:
-    """Adapt MaterialX 1.39.6 OpenPBR fragment shader to our Descriptor Heap + Push Data engine
-    while preserving 100% of MaterialX's generated OpenPBR v1.1.2 BSDF library & graph evaluation.
+    """Adapt MaterialX 1.39.6 SlangShaderGenerator OpenPBR fragment shader to native Slang
+    DescriptorHandle<T> + Push Data while preserving 100% of MaterialX's generated OpenPBR v1.1.2
+    BSDF library & graph evaluation.
     """
-    # Normalize line endings
     src = raw_frag.replace("\r\n", "\n")
 
-    # Extract the MaterialX generated library + NG_open_pbr_surface_surfaceshader body:
-    # starts at "#define M_FLOAT_EPS" and ends right before "void main()"
+    # Extract MaterialX generated Slang library + NG_open_pbr_surface_surfaceshader:
+    # starts at "#define M_FLOAT_EPS" and ends right before '[shader("fragment")]'
     lib_start = src.index("#define M_FLOAT_EPS")
-    main_start = src.index("\nvoid main()\n")
+    main_start = src.index('\n[shader("fragment")]\n')
     mtlx_body = src[lib_start:main_start]
 
-    # 1. Remove unused combined-sampler helpers (our engine uses Descriptor Heap texture2D + sampler)
+    # 1. Remove unused SamplerTexture2D helpers (we sample directly via DescriptorHandle<Sampler2D>)
     mtlx_body = re.sub(
-        r"vec3 mx_latlong_map_lookup\([\s\S]*?\n\}\n",
+        r"float3 mx_latlong_map_lookup\([\s\S]*?\n\}\n",
         "",
         mtlx_body,
     )
@@ -119,79 +129,62 @@ def adapt_fragment_shader(raw_frag: str, surface_node: mx.Node) -> str:
         mtlx_body,
     )
 
-    # 2. Replace legacy LightData_pixel UBO with a 2-light physical studio rig
+    # 2. Replace u_lightData[] lookup with a 2-light physical studio rig
     #    (warm key light + cool cyan/indigo rim fill light)
-    mtlx_body = re.sub(
-        r"layout \(std140, binding=\d+\) uniform LightData_pixel\s*\{[\s\S]*?\};",
-        """LightData mx_get_light(int idx)
-{
-    if (idx == 0) {
-        return LightData(normalize(vec3(-0.55, -0.72, -0.82)), vec3(1.0, 0.96, 0.90), 1, 5.2, 0.0, 0.0);
-    }
-    return LightData(normalize(vec3(0.78, -0.25, -0.45)), vec3(0.50, 0.78, 1.0), 1, 2.4, 0.0, 0.0);
-}""",
-        mtlx_body,
+    mtlx_body = mtlx_body.replace(
+        "u_lightData[activeLightIndex]",
+        "mx_get_light(activeLightIndex)",
     )
-    mtlx_body = mtlx_body.replace("u_lightData[activeLightIndex]", "mx_get_light(activeLightIndex)")
 
     # 3. Fill in MaterialX's analytical environment hooks so metallic surfaces & clearcoat
     #    reflect a crisp procedural studio environment instead of returning black.
     mtlx_body = mtlx_body.replace(
-        """vec3 mx_environment_radiance(vec3 N, vec3 V, vec3 X, vec2 roughness, int distribution, FresnelData fd)
+        """float3 mx_environment_radiance(float3 N, float3 V, float3 X, float2 roughness, int distribution, FresnelData fd)
 {
-    return vec3(0.0);
+    return float3(0.0);
 }""",
-        """vec3 mx_studio_sky(vec3 dir, float rough)
+        """float3 mx_studio_sky(float3 dir, float rough)
 {
     float up = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 ground = vec3(0.05, 0.06, 0.10);
-    vec3 horizon = vec3(0.24, 0.30, 0.44);
-    vec3 zenith = vec3(0.38, 0.52, 0.82);
-    vec3 sky = mix(ground, horizon, smoothstep(0.0, 0.52, up));
-    sky = mix(sky, zenith, smoothstep(0.48, 1.0, up));
+    float3 ground = float3(0.05, 0.06, 0.10);
+    float3 horizon = float3(0.24, 0.30, 0.44);
+    float3 zenith = float3(0.38, 0.52, 0.82);
+    float3 sky = lerp(ground, horizon, smoothstep(0.0, 0.52, up));
+    sky = lerp(sky, zenith, smoothstep(0.48, 1.0, up));
     // Soft overhead studio softbox + subtle warm accent strip blurred by roughness
-    float softbox = pow(max(dot(dir, normalize(vec3(0.35, 0.85, 0.45))), 0.0), mix(42.0, 3.0, rough));
-    float strip = pow(max(dot(dir, normalize(vec3(-0.75, 0.25, 0.60))), 0.0), mix(24.0, 2.0, rough));
-    return sky * 0.85 + vec3(1.15, 1.08, 0.98) * softbox * mix(1.4, 0.25, rough)
-         + vec3(0.40, 0.75, 1.20) * strip * mix(0.9, 0.15, rough);
+    float softbox = pow(max(dot(dir, normalize(float3(0.35, 0.85, 0.45))), 0.0), lerp(42.0, 3.0, rough));
+    float strip = pow(max(dot(dir, normalize(float3(-0.75, 0.25, 0.60))), 0.0), lerp(24.0, 2.0, rough));
+    return sky * 0.85 + float3(1.15, 1.08, 0.98) * softbox * lerp(1.4, 0.25, rough)
+         + float3(0.40, 0.75, 1.20) * strip * lerp(0.9, 0.15, rough);
 }
 
-vec3 mx_environment_radiance(vec3 N, vec3 V, vec3 X, vec2 roughness, int distribution, FresnelData fd)
+float3 mx_environment_radiance(float3 N, float3 V, float3 X, float2 roughness, int distribution, FresnelData fd)
 {
     N = mx_forward_facing_normal(N, V);
     float NdotV = clamp(dot(N, V), M_FLOAT_EPS, 1.0);
     float avgAlpha = mx_average_alpha(roughness);
-    vec3 R = reflect(-V, N);
-    vec3 F = mx_compute_fresnel(NdotV, fd);
-    vec3 comp = mx_ggx_energy_compensation(NdotV, avgAlpha, fd);
+    float3 R = reflect(-V, N);
+    float3 F = mx_compute_fresnel(NdotV, fd);
+    float3 comp = mx_ggx_energy_compensation(NdotV, avgAlpha, fd);
     return mx_studio_sky(R, clamp(avgAlpha, 0.0, 1.0)) * F * comp;
 }""",
     )
 
     mtlx_body = mtlx_body.replace(
-        """vec3 mx_environment_irradiance(vec3 N)
+        """float3 mx_environment_irradiance(float3 N)
 {
-    return vec3(0.0);
+    return float3(0.0);
 }""",
-        """vec3 mx_environment_irradiance(vec3 N)
+        """float3 mx_environment_irradiance(float3 N)
 {
     float up = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 ground = vec3(0.14, 0.16, 0.24);
-    vec3 sky = vec3(0.58, 0.68, 0.88);
-    return mix(ground, sky, up);
+    float3 ground = float3(0.14, 0.16, 0.24);
+    float3 sky = float3(0.58, 0.68, 0.88);
+    return lerp(ground, sky, up);
 }""",
     )
 
-    # 4. Rewire MaterialX's `vd.*` interface block references to our individual stage varyings
-    mtlx_body = (
-        mtlx_body.replace("vd.positionWorld", "v_position_world")
-        .replace("vd.normalWorld", "v_normal_world")
-        .replace("vd.tangentWorld", "v_tangent_world")
-        .replace("vd.bitangentWorld", "v_bitangent_world")
-        .replace("vd.texcoord_0", "v_uv")
-    )
-
-    # 5. Read authored OpenPBR parameters straight from materials/neon_cube.mtlx
+    # 4. Read authored OpenPBR parameters straight from materials/neon_cube.mtlx
     base_weight = read_mtlx_float(surface_node, "base_weight", 1.0)
     specular_weight = read_mtlx_float(surface_node, "specular_weight", 1.0)
     specular_ior = read_mtlx_float(surface_node, "specular_ior", 1.5)
@@ -199,33 +192,53 @@ vec3 mx_environment_radiance(vec3 N, vec3 V, vec3 X, vec2 roughness, int distrib
     coat_roughness = read_mtlx_float(surface_node, "coat_roughness", 0.08)
     coat_ior = read_mtlx_float(surface_node, "coat_ior", 1.5)
 
-    header = """#version 460
-
-// Adapted from MaterialX 1.39.6 OpenPBR Surface v1.1.2 (materials/generated/open_pbr_cube.frag.glsl)
+    header = """// Adapted from MaterialX 1.39.6 OpenPBR Surface v1.1.2 Slang backend (materials/generated/open_pbr_cube.frag.slang)
 // for Neonataku's Vulkan 1.4 architecture:
-//   - Direct ResourceHeapEXT / SamplerHeapEXT indexing via SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers
-//     (zero VkShaderDescriptorSetAndBindingMappingInfoEXT, zero UBOs, zero VkPipelineLayout)
-//   - Frame data & heap indices pushed via vkCmdPushDataEXT
-//   - Preserves MaterialX's full generated OpenPBR BSDF evaluation verbatim
+//   - Native Slang DescriptorHandle<Texture2D> / DescriptorHandle<SamplerState> compiled with -capability spvDescriptorHeapEXT
+//     (zero VkShaderDescriptorSetAndBindingMappingInfoEXT, zero UBOs, zero VkPipelineLayout, zero SPIR-V rewriting!)
+//   - Frame data & heap indices pushed inline via vkCmdPushDataEXT
+//   - Preserves MaterialX's full generated OpenPBR Slang BSDF evaluation verbatim
 
-struct BSDF { vec3 response; vec3 throughput; };
-#define EDF vec3
-struct VDF { vec3 response; vec3 throughput; };
-struct surfaceshader { vec3 color; vec3 transparency; };
-struct volumeshader { vec3 color; vec3 transparency; };
-struct displacementshader { vec3 offset; float scale; };
-struct lightshader { vec3 intensity; vec3 direction; };
+struct BSDF { float3 response; float3 throughput; };
+#define EDF float3
+struct VDF { float3 response; float3 throughput; };
+struct surfaceshader { float3 color; float3 transparency; };
+struct volumeshader { float3 color; float3 transparency; };
+struct displacementshader { float3 offset; float scale; };
+struct lightshader { float3 intensity; float3 direction; };
 #define material surfaceshader
 
-// Lowered in build.rs to SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers (ResourceHeapEXT / SamplerHeapEXT)
-layout(set = 0, binding = 1) uniform texture2D u_albedo;
-layout(set = 0, binding = 2) uniform texture2D u_arm;
-layout(set = 0, binding = 3) uniform texture2D u_normal;
-layout(set = 0, binding = 4) uniform sampler u_sampler;
+#define MAX_LIGHT_SOURCES 2
 
-layout(push_constant) uniform FrameConstants {
-    mat4 mvp;
-    mat4 model;
+struct LightData
+{
+    int type;
+    float3 direction;
+    float3 color;
+    float intensity;
+};
+
+LightData mx_get_light(int idx)
+{
+    LightData l;
+    l.type = 1;
+    if (idx == 0)
+    {
+        l.direction = normalize(float3(-0.55, -0.72, -0.82));
+        l.color = float3(1.0, 0.96, 0.90);
+        l.intensity = 5.2;
+        return l;
+    }
+    l.direction = normalize(float3(0.78, -0.25, -0.45));
+    l.color = float3(0.50, 0.78, 1.0);
+    l.intensity = 2.4;
+    return l;
+}
+
+struct FrameConstants
+{
+    column_major float4x4 mvp;
+    column_major float4x4 model;
     float time;
     uint vertex_desc_idx;
     uint albedo_desc_idx;
@@ -234,25 +247,32 @@ layout(push_constant) uniform FrameConstants {
     uint sampler_desc_idx;
     uint _pad0;
     uint _pad1;
-} pc;
+};
 
-layout(location = 0) in vec3 v_normal_world;
-layout(location = 1) in vec3 v_tangent_world;
-layout(location = 2) in vec3 v_bitangent_world;
-layout(location = 3) in vec3 v_position_world;
-layout(location = 4) in vec2 v_uv;
-layout(location = 5) in vec3 v_color;
+[[vk::push_constant]]
+FrameConstants pc;
 
-layout(location = 0) out vec4 f_color;
+struct VertexData
+{
+    float4 SV_Position : SV_Position;
+    [[vk::location(0)]] float3 normalWorld : NORMAL0;
+    [[vk::location(1)]] float3 tangentWorld : TANGENT0;
+    [[vk::location(2)]] float3 bitangentWorld : BINORMAL0;
+    [[vk::location(3)]] float3 positionWorld : POSITION1;
+    [[vk::location(4)]] float2 texcoord_0 : TEXCOORD0;
+    [[vk::location(5)]] float3 color : COLOR0;
+};
 
-const vec3 u_viewPosition = vec3(0.0, 0.0, 2.8);
-const int u_numActiveLightSources = 2;
-const bool u_refractionTwoSided = false;
+static VertexData vd;
+
+static const float3 u_viewPosition = float3(0.0, 0.0, 2.8);
+static const int u_numActiveLightSources = 2;
+static const bool u_refractionTwoSided = false;
 
 """
 
     main_footer = f"""
-vec3 aces_filmic(vec3 x)
+float3 aces_filmic(float3 x)
 {{
     const float a = 2.51;
     const float b = 0.03;
@@ -262,52 +282,60 @@ vec3 aces_filmic(vec3 x)
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }}
 
-void main()
+[shader("fragment")]
+float4 main(VertexData _vd) : SV_Target0
 {{
-    vec3 N_geom = normalize(v_normal_world);
-    vec3 T_geom = normalize(v_tangent_world);
-    vec3 B_geom = normalize(v_bitangent_world);
+    vd = _vd;
 
-    vec3 albedo_tex = texture(sampler2D(u_albedo, u_sampler), v_uv).rgb;
-    vec3 arm_tex = texture(sampler2D(u_arm, u_sampler), v_uv).rgb;
-    vec3 normal_tex = texture(sampler2D(u_normal, u_sampler), v_uv).rgb;
+    float3 N_geom = normalize(vd.normalWorld);
+    float3 T_geom = normalize(vd.tangentWorld);
+    float3 B_geom = normalize(vd.bitangentWorld);
+
+    DescriptorHandle<Texture2D> albedoTex = DescriptorHandle<Texture2D>(uint2(pc.albedo_desc_idx, 0));
+    DescriptorHandle<Texture2D> armTex = DescriptorHandle<Texture2D>(uint2(pc.arm_desc_idx, 0));
+    DescriptorHandle<Texture2D> normalTex = DescriptorHandle<Texture2D>(uint2(pc.normal_desc_idx, 0));
+    DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(pc.sampler_desc_idx, 0));
+
+    float3 albedo_tex = (*albedoTex).Sample(*linearSamp, vd.texcoord_0).rgb;
+    float3 arm_tex = (*armTex).Sample(*linearSamp, vd.texcoord_0).rgb;
+    float3 normal_tex = (*normalTex).Sample(*linearSamp, vd.texcoord_0).rgb;
 
     float ao = arm_tex.r;
     float roughness = clamp(arm_tex.g, 0.04, 1.0);
     float metalness = clamp(arm_tex.b, 0.0, 1.0);
-    vec3 base_color = albedo_tex * mix(vec3(0.88), v_color * 1.12, 0.38);
+    float3 base_color = albedo_tex * lerp(float3(0.88), vd.color * 1.12, 0.38);
 
-    vec3 mapped_normal = vec3(0.0);
+    float3 mapped_normal = float3(0.0);
     mx_normalmap_float(normal_tex, 1.0, N_geom, T_geom, B_geom, mapped_normal);
 
-    surfaceshader openpbr_out = surfaceshader(vec3(0.0), vec3(0.0));
+    surfaceshader openpbr_out = {{ float3(0.0), float3(0.0) }};
     NG_open_pbr_surface_surfaceshader(
         {base_weight:.6f},          // base_weight
         base_color,                 // base_color
         0.0,                        // base_diffuse_roughness
         metalness,                  // base_metalness
         {specular_weight:.6f},      // specular_weight
-        vec3(1.0),                  // specular_color
+        float3(1.0),                // specular_color
         roughness,                  // specular_roughness
         {specular_ior:.6f},         // specular_ior
         0.0,                        // specular_roughness_anisotropy
         0.0,                        // transmission_weight
-        vec3(1.0),                  // transmission_color
+        float3(1.0),                // transmission_color
         0.0,                        // transmission_depth
-        vec3(0.0),                  // transmission_scatter
+        float3(0.0),                // transmission_scatter
         0.0,                        // transmission_scatter_anisotropy
         0.0,                        // transmission_dispersion_scale
         20.0,                       // transmission_dispersion_abbe_number
         0.0,                        // subsurface_weight
-        vec3(0.8),                  // subsurface_color
+        float3(0.8),                // subsurface_color
         1.0,                        // subsurface_radius
-        vec3(1.0, 0.5, 0.25),       // subsurface_radius_scale
+        float3(1.0, 0.5, 0.25),     // subsurface_radius_scale
         0.0,                        // subsurface_scatter_anisotropy
         0.0,                        // fuzz_weight
-        vec3(1.0),                  // fuzz_color
+        float3(1.0),                // fuzz_color
         0.5,                        // fuzz_roughness
         {coat_weight:.6f},          // coat_weight
-        vec3(1.0),                  // coat_color
+        float3(1.0),                // coat_color
         {coat_roughness:.6f},       // coat_roughness
         0.0,                        // coat_roughness_anisotropy
         {coat_ior:.6f},             // coat_ior
@@ -316,7 +344,7 @@ void main()
         0.5,                        // thin_film_thickness
         1.4,                        // thin_film_ior
         0.0,                        // emission_luminance
-        vec3(1.0),                  // emission_color
+        float3(1.0),                // emission_color
         1.0,                        // geometry_opacity
         false,                      // geometry_thin_walled
         mapped_normal,              // geometry_normal
@@ -327,15 +355,15 @@ void main()
     );
 
     // Apply micro-cavity AO from ARM.r and ACES filmic tone mapping (output linear into B8G8R8A8_SRGB)
-    vec3 hdr = openpbr_out.color * mix(0.35, 1.0, ao);
-    f_color = vec4(aces_filmic(hdr), 1.0);
+    float3 hdr = openpbr_out.color * lerp(0.35, 1.0, ao);
+    return float4(aces_filmic(hdr), 1.0);
 }}
 """
     return header + mtlx_body + main_footer
 
 
 def main() -> None:
-    print(f"MaterialX version: {mx.__version__}")
+    print(f"MaterialX version: {mx.__version__} (SlangShaderGenerator)")
 
     stdlib = mx.createDocument()
     search_path = mx.getDefaultDataSearchPath()
@@ -350,7 +378,7 @@ def main() -> None:
     if not valid:
         raise RuntimeError(f"MaterialX validation failed:\n{msg}")
 
-    generator = mx_glsl.VkShaderGenerator.create()
+    generator = mx_slang.SlangShaderGenerator.create()
     context = mx_gen.GenContext(generator)
     context.registerSourceCodeSearchPath(search_path)
 
@@ -375,20 +403,21 @@ def main() -> None:
     raw_frag = shader.getSourceCode("pixel")
 
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    (RAW_DIR / "open_pbr_cube.vert.glsl").write_text(raw_vert, encoding="utf-8")
-    (RAW_DIR / "open_pbr_cube.frag.glsl").write_text(raw_frag, encoding="utf-8")
+    (RAW_DIR / "open_pbr_cube.vert.slang").write_text(raw_vert, encoding="utf-8")
+    (RAW_DIR / "open_pbr_cube.frag.slang").write_text(raw_frag, encoding="utf-8")
 
     surface_node = doc.getNode("SR_neon_cube")
     adapted_vert = adapt_vertex_shader()
     adapted_frag = adapt_fragment_shader(raw_frag, surface_node)
 
     SHADERS_DIR.mkdir(parents=True, exist_ok=True)
-    (SHADERS_DIR / "cube.vert").write_text(adapted_vert, encoding="utf-8")
-    (SHADERS_DIR / "cube.frag").write_text(adapted_frag, encoding="utf-8")
+    (SHADERS_DIR / "cube.vert.slang").write_text(adapted_vert, encoding="utf-8")
+    (SHADERS_DIR / "cube.frag.slang").write_text(adapted_frag, encoding="utf-8")
 
     print(
-        f"Generated raw MaterialX OpenPBR baseline ({len(raw_frag)} B) "
-        f"and adapted shaders/cube.vert ({len(adapted_vert)} B) + shaders/cube.frag ({len(adapted_frag)} B)"
+        f"Generated raw MaterialX OpenPBR Slang baseline ({len(raw_frag)} B) "
+        f"and adapted shaders/cube.vert.slang ({len(adapted_vert)} B) + "
+        f"shaders/cube.frag.slang ({len(adapted_frag)} B)"
     )
 
 
