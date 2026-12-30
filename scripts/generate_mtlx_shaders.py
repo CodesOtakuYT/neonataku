@@ -137,37 +137,30 @@ def adapt_fragment_shader(raw_frag: str, surface_node: mx.Node) -> str:
         "mx_get_light(activeLightIndex)",
     )
 
-    # 3. Fill in MaterialX's analytical environment hooks so metallic surfaces & clearcoat
-    #    reflect a crisp procedural studio environment instead of returning black.
+    # 3. Wire MaterialX's environment hooks to our real HDR prefiltered TextureCube + Split-Sum BRDF LUT
+    #    sampled directly from bindless VK_EXT_descriptor_heap (ResourceHeapEXT)!
     mtlx_body = mtlx_body.replace(
         """float3 mx_environment_radiance(float3 N, float3 V, float3 X, float2 roughness, int distribution, FresnelData fd)
 {
     return float3(0.0);
 }""",
-        """float3 mx_studio_sky(float3 dir, float rough)
+        """float3 mx_environment_radiance(float3 N, float3 V, float3 X, float2 roughness, int distribution, FresnelData fd)
 {
-    float up = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-    float3 ground = float3(0.05, 0.06, 0.10);
-    float3 horizon = float3(0.24, 0.30, 0.44);
-    float3 zenith = float3(0.38, 0.52, 0.82);
-    float3 sky = lerp(ground, horizon, smoothstep(0.0, 0.52, up));
-    sky = lerp(sky, zenith, smoothstep(0.48, 1.0, up));
-    // Soft overhead studio softbox + subtle warm accent strip blurred by roughness
-    float softbox = pow(max(dot(dir, normalize(float3(0.35, 0.85, 0.45))), 0.0), lerp(42.0, 3.0, rough));
-    float strip = pow(max(dot(dir, normalize(float3(-0.75, 0.25, 0.60))), 0.0), lerp(24.0, 2.0, rough));
-    return sky * 0.85 + float3(1.15, 1.08, 0.98) * softbox * lerp(1.4, 0.25, rough)
-         + float3(0.40, 0.75, 1.20) * strip * lerp(0.9, 0.15, rough);
-}
-
-float3 mx_environment_radiance(float3 N, float3 V, float3 X, float2 roughness, int distribution, FresnelData fd)
-{
+    SceneGlobals g = *pc.globals;
     N = mx_forward_facing_normal(N, V);
     float NdotV = clamp(dot(N, V), M_FLOAT_EPS, 1.0);
-    float avgAlpha = mx_average_alpha(roughness);
+    float rough = clamp(mx_average_alpha(roughness), 0.0, 1.0);
     float3 R = reflect(-V, N);
+
+    DescriptorHandle<TextureCube> envCube = DescriptorHandle<TextureCube>(uint2(g.env_cubemap_idx, 0));
+    DescriptorHandle<Texture2D> brdfLut = DescriptorHandle<Texture2D>(uint2(g.brdf_lut_idx, 0));
+    DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
+
+    float3 prefiltered = (*envCube).SampleLevel(*linearSamp, R, rough * 5.0).rgb;
+    float2 brdf = (*brdfLut).SampleLevel(*linearSamp, clamp(float2(NdotV, rough), 0.01, 0.99), 0.0).rg;
     float3 F = mx_compute_fresnel(NdotV, fd);
-    float3 comp = mx_ggx_energy_compensation(NdotV, avgAlpha, fd);
-    return mx_studio_sky(R, clamp(avgAlpha, 0.0, 1.0)) * F * comp;
+    float3 comp = mx_ggx_energy_compensation(NdotV, rough, fd);
+    return prefiltered * (F * brdf.x + brdf.y) * comp;
 }""",
     )
 
@@ -178,10 +171,10 @@ float3 mx_environment_radiance(float3 N, float3 V, float3 X, float2 roughness, i
 }""",
         """float3 mx_environment_irradiance(float3 N)
 {
-    float up = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-    float3 ground = float3(0.14, 0.16, 0.24);
-    float3 sky = float3(0.58, 0.68, 0.88);
-    return lerp(ground, sky, up);
+    SceneGlobals g = *pc.globals;
+    DescriptorHandle<TextureCube> envCube = DescriptorHandle<TextureCube>(uint2(g.env_cubemap_idx, 0));
+    DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
+    return (*envCube).SampleLevel(*linearSamp, N, 5.0).rgb * 0.85;
 }""",
     )
 
@@ -278,6 +271,10 @@ struct SceneGlobals
     uint forced_shader_idx;
     uint debug_mode;
     uint sampler_desc_idx;
+    uint env_cubemap_idx;
+    uint brdf_lut_idx;
+    uint _pad0;
+    uint _pad1;
 };
 
 struct DrawRefPushData

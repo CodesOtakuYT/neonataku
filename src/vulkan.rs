@@ -13,6 +13,7 @@ use winit::window::Window;
 
 use crate::camera::OrbitCamera;
 use crate::gltf_loader::{LoadedScene, load_gltf_scene};
+use crate::ibl::{IblAssets, generate_studio_ibl};
 use crate::math::{Mat4, extract_frustum_planes_reverse_z};
 use crate::mesh::{MaterialGpu, MeshAsset, Meshlet, OrbitSeed, SceneGeometry, Vertex};
 use crate::observability::{
@@ -96,6 +97,10 @@ struct SceneGlobals {
     forced_shader_idx: u32,
     debug_mode: u32,
     sampler_desc_idx: u32,
+    env_cubemap_idx: u32,
+    brdf_lut_idx: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -115,7 +120,7 @@ const _: () = assert!(mem::size_of::<DrawData>() == 176);
 const _: () = assert!(mem::size_of::<DgcMeshDrawCommand>() == 48);
 const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, draw_data_bda) == 16);
 const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, dispatch) == 32);
-const _: () = assert!(mem::size_of::<SceneGlobals>() == 272);
+const _: () = assert!(mem::size_of::<SceneGlobals>() == 288);
 
 #[inline]
 fn align_up(value: u64, alignment: u64) -> u64 {
@@ -486,11 +491,15 @@ struct TextureEntry {
     image: vk::Image,
     format: vk::Format,
     mip_levels: u32,
+    view_type: vk::ImageViewType,
+    layer_count: u32,
 }
 
 struct DeviceTextureArena {
     memory: vk::DeviceMemory,
     entries: Vec<TextureEntry>,
+    env_cubemap_idx: u32,
+    brdf_lut_idx: u32,
 }
 
 struct DepthTarget {
@@ -509,6 +518,8 @@ struct DescriptorHeaps {
     sampler_reserved_size: vk::DeviceSize,
 
     sampler_desc_idx: u32,
+    env_cubemap_idx: u32,
+    brdf_lut_idx: u32,
 }
 
 struct FrameSlot {
@@ -704,12 +715,14 @@ impl VulkanRenderer {
         obs.set_object_name(depth.view, c"Reverse-Z Depth View");
 
         let scene = load_scene(gltf_path)?;
+        let ibl = generate_studio_ibl();
         let texture_arena = create_texture_arena(
             &instance,
             gpu.physical_device,
             &device,
             &v14_fn,
             &scene.textures,
+            &ibl,
             gpu.memory_priority,
         )?;
 
@@ -914,10 +927,12 @@ impl VulkanRenderer {
         } else {
             vk::PresentModeKHR::FIFO
         };
-        let target = if self.desired_present_mode == vk::PresentModeKHR::MAILBOX {
-            paced_mode
-        } else {
+        let target = if self.desired_present_mode == paced_mode {
             vk::PresentModeKHR::MAILBOX
+        } else if self.desired_present_mode == vk::PresentModeKHR::MAILBOX {
+            vk::PresentModeKHR::IMMEDIATE
+        } else {
+            paced_mode
         };
 
         self.desired_present_mode = target;
@@ -1134,6 +1149,10 @@ impl VulkanRenderer {
             forced_shader_idx,
             debug_mode: self.render_mode,
             sampler_desc_idx: self.heaps.sampler_desc_idx,
+            env_cubemap_idx: self.heaps.env_cubemap_idx,
+            brdf_lut_idx: self.heaps.brdf_lut_idx,
+            _pad0: 0,
+            _pad1: 0,
         };
 
         unsafe {
@@ -1553,12 +1572,14 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         gpu.memory_priority,
     )?;
     let scene = load_scene(gltf_path)?;
+    let ibl = generate_studio_ibl();
     let texture_arena = create_texture_arena(
         &instance,
         gpu.physical_device,
         &device,
         &v14_fn,
         &scene.textures,
+        &ibl,
         gpu.memory_priority,
     )?;
 
@@ -1733,6 +1754,10 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
             forced_shader_idx,
             debug_mode: render_mode,
             sampler_desc_idx: heaps.sampler_desc_idx,
+            env_cubemap_idx: heaps.env_cubemap_idx,
+            brdf_lut_idx: heaps.brdf_lut_idx,
+            _pad0: 0,
+            _pad1: 0,
         };
         unsafe {
             ptr::write(host_arena.scene_globals_mapped.add(slot), globals);
@@ -3089,6 +3114,7 @@ fn create_swapchain(
             *m,
             vk::PresentModeKHR::FIFO_LATEST_READY
                 | vk::PresentModeKHR::MAILBOX
+                | vk::PresentModeKHR::IMMEDIATE
                 | vk::PresentModeKHR::FIFO
         )
     });
@@ -3323,19 +3349,25 @@ fn poll_past_present_timings(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_texture_arena(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     device: &Device,
     v14_fn: &Vulkan14DeviceFn,
     sources: &[TextureSource],
+    ibl: &IblAssets,
     memory_priority_enabled: bool,
 ) -> Result<DeviceTextureArena, String> {
-    let _span = tracing::debug_span!("texture_arena_upload", count = sources.len()).entered();
+    let _span = tracing::debug_span!("texture_arena_upload", count = sources.len() + 2).entered();
 
-    let mut images = Vec::with_capacity(sources.len());
-    let mut formats = Vec::with_capacity(sources.len());
-    let mut offsets = Vec::with_capacity(sources.len());
+    let total_imgs = sources.len() + 2;
+    let mut images = Vec::with_capacity(total_imgs);
+    let mut formats = Vec::with_capacity(total_imgs);
+    let mut mips_list = Vec::with_capacity(total_imgs);
+    let mut view_types = Vec::with_capacity(total_imgs);
+    let mut layer_counts = Vec::with_capacity(total_imgs);
+    let mut offsets = Vec::with_capacity(total_imgs);
     let mut total_size = 0u64;
     let mut common_type_bits = u32::MAX;
 
@@ -3368,6 +3400,72 @@ fn create_texture_arena(
         common_type_bits &= reqs.memory_type_bits;
         images.push(img);
         formats.push(format);
+        mips_list.push(src.tex.mips.len() as u32);
+        view_types.push(vk::ImageViewType::TYPE_2D);
+        layer_counts.push(1);
+    }
+
+    // Append HDR Prefiltered Specular Environment Cubemap (R16G16B16A16_SFLOAT, 6 faces, 6 mips)
+    let env_cubemap_idx = images.len() as u32;
+    {
+        let info = vk::ImageCreateInfo::default()
+            .flags(vk::ImageCreateFlags::CUBE_COMPATIBLE)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R16G16B16A16_SFLOAT)
+            .extent(vk::Extent3D {
+                width: ibl.env_size,
+                height: ibl.env_size,
+                depth: 1,
+            })
+            .mip_levels(ibl.env_mips.len() as u32)
+            .array_layers(6)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let img = unsafe { device.create_image(&info, None) }
+            .map_err(|e| format!("create_image(env_cubemap) failed: {e:?}"))?;
+        let reqs = unsafe { device.get_image_memory_requirements(img) };
+        let offset = align_up(total_size, reqs.alignment.max(1));
+        offsets.push(offset);
+        total_size = offset + reqs.size;
+        common_type_bits &= reqs.memory_type_bits;
+        images.push(img);
+        formats.push(vk::Format::R16G16B16A16_SFLOAT);
+        mips_list.push(ibl.env_mips.len() as u32);
+        view_types.push(vk::ImageViewType::CUBE);
+        layer_counts.push(6);
+    }
+
+    // Append Split-Sum GGX BRDF Integration LUT (R16G16_SFLOAT, 64x64)
+    let brdf_lut_idx = images.len() as u32;
+    {
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R16G16_SFLOAT)
+            .extent(vk::Extent3D {
+                width: ibl.brdf_size,
+                height: ibl.brdf_size,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let img = unsafe { device.create_image(&info, None) }
+            .map_err(|e| format!("create_image(brdf_lut) failed: {e:?}"))?;
+        let reqs = unsafe { device.get_image_memory_requirements(img) };
+        let offset = align_up(total_size, reqs.alignment.max(1));
+        offsets.push(offset);
+        total_size = offset + reqs.size;
+        common_type_bits &= reqs.memory_type_bits;
+        images.push(img);
+        formats.push(vk::Format::R16G16_SFLOAT);
+        mips_list.push(1);
+        view_types.push(vk::ImageViewType::TYPE_2D);
+        layer_counts.push(1);
     }
 
     let mem_type = find_memory_type(
@@ -3403,14 +3501,15 @@ fn create_texture_arena(
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
-                    level_count: sources[i].tex.mips.len() as u32,
+                    level_count: mips_list[i],
                     base_array_layer: 0,
-                    layer_count: 1,
+                    layer_count: layer_counts[i],
                 })
         })
         .collect();
     unsafe { v14_fn.transition_image_layout(device, &transitions)? };
 
+    // Upload 2D material textures via hostImageCopy
     for (i, src) in sources.iter().enumerate() {
         let regions: Vec<vk::MemoryToImageCopy<'_>> = src
             .tex
@@ -3440,17 +3539,75 @@ fn create_texture_arena(
         unsafe { v14_fn.copy_memory_to_image(device, &copy_info)? };
     }
 
+    // Upload HDR Environment Cubemap (6 faces x 6 mips) via hostImageCopy
+    {
+        let regions: Vec<vk::MemoryToImageCopy<'_>> = ibl
+            .env_mips
+            .iter()
+            .enumerate()
+            .map(|(level, mip)| {
+                vk::MemoryToImageCopy::default()
+                    .host_pointer(mip.faces_rgba16f.as_ptr().cast())
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: level as u32,
+                        base_array_layer: 0,
+                        layer_count: 6,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: mip.size,
+                        height: mip.size,
+                        depth: 1,
+                    })
+            })
+            .collect();
+        let copy_info = vk::CopyMemoryToImageInfo::default()
+            .dst_image(images[env_cubemap_idx as usize])
+            .dst_image_layout(vk::ImageLayout::GENERAL)
+            .regions(&regions);
+        unsafe { v14_fn.copy_memory_to_image(device, &copy_info)? };
+    }
+
+    // Upload Split-Sum BRDF LUT via hostImageCopy
+    {
+        let regions = [vk::MemoryToImageCopy::default()
+            .host_pointer(ibl.brdf_rg16f.as_ptr().cast())
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: ibl.brdf_size,
+                height: ibl.brdf_size,
+                depth: 1,
+            })];
+        let copy_info = vk::CopyMemoryToImageInfo::default()
+            .dst_image(images[brdf_lut_idx as usize])
+            .dst_image_layout(vk::ImageLayout::GENERAL)
+            .regions(&regions);
+        unsafe { v14_fn.copy_memory_to_image(device, &copy_info)? };
+    }
+
     let entries = images
         .into_iter()
         .enumerate()
         .map(|(i, image)| TextureEntry {
             image,
             format: formats[i],
-            mip_levels: sources[i].tex.mips.len() as u32,
+            mip_levels: mips_list[i],
+            view_type: view_types[i],
+            layer_count: layer_counts[i],
         })
         .collect();
 
-    Ok(DeviceTextureArena { memory, entries })
+    Ok(DeviceTextureArena {
+        memory,
+        entries,
+        env_cubemap_idx,
+        brdf_lut_idx,
+    })
 }
 
 unsafe fn destroy_texture_arena(device: &Device, arena: &DeviceTextureArena) {
@@ -3669,14 +3826,14 @@ fn create_host_bda_arena_and_heaps(
             .map(|tex| {
                 vk::ImageViewCreateInfo::default()
                     .image(tex.image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .view_type(tex.view_type)
                     .format(tex.format)
                     .subresource_range(vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         base_mip_level: 0,
                         level_count: tex.mip_levels,
                         base_array_layer: 0,
-                        layer_count: 1,
+                        layer_count: tex.layer_count,
                     })
             })
             .collect();
@@ -3806,6 +3963,8 @@ fn create_host_bda_arena_and_heaps(
         sampler_reserved_offset,
         sampler_reserved_size,
         sampler_desc_idx,
+        env_cubemap_idx: texture_arena.env_cubemap_idx,
+        brdf_lut_idx: texture_arena.brdf_lut_idx,
     };
     Ok((arena, heaps))
 }

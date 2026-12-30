@@ -1,5 +1,6 @@
 mod camera;
 mod gltf_loader;
+mod ibl;
 mod math;
 mod mesh;
 mod observability;
