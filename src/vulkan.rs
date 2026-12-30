@@ -46,7 +46,12 @@ struct FramePushConstants {
     mvp: Mat4,
     model: Mat4,
     time: f32,
-    _pad: [f32; 3],
+    vertex_desc_idx: u32,
+    albedo_desc_idx: u32,
+    arm_desc_idx: u32,
+    normal_desc_idx: u32,
+    sampler_desc_idx: u32,
+    _pad: [u32; 2],
 }
 
 const fn make_face(
@@ -208,7 +213,13 @@ fn fnv1a_hash(chunks: &[&[u8]]) -> u64 {
     hash
 }
 
-fn build_cube_push_constants(time: f32, aspect: f32, yaw: f32, pitch: f32) -> FramePushConstants {
+fn build_cube_push_constants(
+    time: f32,
+    aspect: f32,
+    yaw: f32,
+    pitch: f32,
+    heaps: &DescriptorHeaps,
+) -> FramePushConstants {
     let model = mat4_mul(mat4_rotation_y(yaw), mat4_rotation_x(pitch));
     let view = mat4_translation(0.0, 0.0, -CAMERA_Z);
     let proj = mat4_perspective_infinite_reverse_z(50.0f32.to_radians(), aspect, 0.1);
@@ -217,7 +228,12 @@ fn build_cube_push_constants(time: f32, aspect: f32, yaw: f32, pitch: f32) -> Fr
         mvp,
         model,
         time,
-        _pad: [0.0; 3],
+        vertex_desc_idx: heaps.vertex_desc_idx,
+        albedo_desc_idx: heaps.albedo_desc_idx,
+        arm_desc_idx: heaps.arm_desc_idx,
+        normal_desc_idx: heaps.normal_desc_idx,
+        sampler_desc_idx: heaps.sampler_desc_idx,
+        _pad: [0; 2],
     }
 }
 
@@ -404,11 +420,11 @@ struct DescriptorHeaps {
     sampler_reserved_offset: vk::DeviceSize,
     sampler_reserved_size: vk::DeviceSize,
 
-    vertex_desc_offset: u32,
-    albedo_desc_offset: u32,
-    arm_desc_offset: u32,
-    normal_desc_offset: u32,
-    sampler_desc_offset: u32,
+    vertex_desc_idx: u32,
+    albedo_desc_idx: u32,
+    arm_desc_idx: u32,
+    normal_desc_idx: u32,
+    sampler_desc_idx: u32,
 }
 
 struct FrameSlot {
@@ -646,7 +662,6 @@ impl VulkanRenderer {
             &instance,
             gpu.physical_device,
             &shader_object,
-            &heaps,
         )?;
         obs.set_object_name(vert_shader, c"Cube Vertex Shader Object");
         obs.set_object_name(frag_shader, c"Cube Fragment Shader Object");
@@ -918,6 +933,7 @@ impl VulkanRenderer {
             aspect,
             elapsed * 0.85,
             0.45 + (elapsed * 0.55).sin() * 0.35,
+            &self.heaps,
         );
 
         unsafe {
@@ -1340,7 +1356,6 @@ pub fn run_headless_verify() -> Result<(), String> {
         &instance,
         gpu.physical_device,
         &shader_object,
-        &heaps,
     )?;
     let timeline_semaphore = create_timeline_semaphore(&device)?;
     let timestamp_pool = create_timestamp_query_pool(&device)?;
@@ -1422,7 +1437,7 @@ pub fn run_headless_verify() -> Result<(), String> {
     }
     .map_err(|e| format!("allocate_command_buffers failed: {e:?}"))?[0];
 
-    let push_constants = build_cube_push_constants(0.0, 1.0, 0.65, 0.50);
+    let push_constants = build_cube_push_constants(0.0, 1.0, 0.65, 0.50, &heaps);
 
     let submit_qpc = unsafe {
         device.reset_query_pool(timestamp_pool, 0, 2);
@@ -2060,6 +2075,7 @@ fn pick_physical_device(
 
     let mut required_exts: Vec<&CStr> = vec![
         khr::unified_image_layouts::NAME,
+        khr::shader_untyped_pointers::NAME,
         ext::shader_object::NAME,
         ext::descriptor_heap::NAME,
     ];
@@ -2163,6 +2179,7 @@ fn create_logical_device(
 
     let mut device_extensions: Vec<*const i8> = vec![
         khr::unified_image_layouts::NAME.as_ptr(),
+        khr::shader_untyped_pointers::NAME.as_ptr(),
         ext::shader_object::NAME.as_ptr(),
         ext::descriptor_heap::NAME.as_ptr(),
     ];
@@ -2215,6 +2232,9 @@ fn create_logical_device(
     let mut unified_layouts =
         vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default().unified_image_layouts(true);
 
+    let mut untyped_pointers_features =
+        vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR::default().shader_untyped_pointers(true);
+
     let mut shader_object_features =
         vk::PhysicalDeviceShaderObjectFeaturesEXT::default().shader_object(true);
 
@@ -2247,6 +2267,7 @@ fn create_logical_device(
         .push_next(&mut features13)
         .push_next(&mut features14)
         .push_next(&mut unified_layouts)
+        .push_next(&mut untyped_pointers_features)
         .push_next(&mut shader_object_features)
         .push_next(&mut descriptor_heap_features);
 
@@ -2594,12 +2615,14 @@ fn create_descriptor_heaps(
     let res_heap_align = heap_props.resource_heap_alignment.max(1);
     let samp_heap_align = heap_props.sampler_heap_alignment.max(1);
 
-    // Resource Heap layout: [vertex storage buffer | albedo | arm | normal | driver reserved]
+    // Resource Heap layout aligned to descriptor sizes so OpConstantSizeOfEXT + ArrayStrideIdEXT
+    // index directly into ResourceHeapEXT without any VkShaderDescriptorSetAndBindingMappingInfoEXT!
+    let img_stride = img_desc_size.max(img_align);
     let vertex_desc_offset = 0u64;
-    let albedo_desc_offset = align_up(vertex_desc_offset + buf_desc_size, img_align);
-    let arm_desc_offset = align_up(albedo_desc_offset + img_desc_size, img_align);
-    let normal_desc_offset = align_up(arm_desc_offset + img_desc_size, img_align);
-    let resource_reserved_offset = align_up(normal_desc_offset + img_desc_size, res_heap_align);
+    let albedo_desc_offset = align_up(vertex_desc_offset + buf_desc_size, img_stride);
+    let arm_desc_offset = albedo_desc_offset + img_stride;
+    let normal_desc_offset = arm_desc_offset + img_stride;
+    let resource_reserved_offset = align_up(normal_desc_offset + img_stride, res_heap_align);
     let resource_reserved_size = heap_props.min_resource_heap_reserved_range;
     let resource_heap_size = align_up(
         resource_reserved_offset + resource_reserved_size,
@@ -2613,6 +2636,12 @@ fn create_descriptor_heaps(
         sampler_reserved_offset + sampler_reserved_size,
         samp_heap_align,
     );
+
+    let vertex_desc_idx = (vertex_desc_offset / buf_desc_size.max(1)) as u32;
+    let albedo_desc_idx = (albedo_desc_offset / img_desc_size.max(1)) as u32;
+    let arm_desc_idx = (arm_desc_offset / img_desc_size.max(1)) as u32;
+    let normal_desc_idx = (normal_desc_offset / img_desc_size.max(1)) as u32;
+    let sampler_desc_idx = (sampler_desc_offset / samp_desc_size.max(1)) as u32;
 
     tracing::debug!(
         buf_desc_size,
@@ -2804,22 +2833,25 @@ fn create_descriptor_heaps(
         sampler_bind_range,
         sampler_reserved_offset,
         sampler_reserved_size,
-        vertex_desc_offset: vertex_desc_offset as u32,
-        albedo_desc_offset: albedo_desc_offset as u32,
-        arm_desc_offset: arm_desc_offset as u32,
-        normal_desc_offset: normal_desc_offset as u32,
-        sampler_desc_offset: sampler_desc_offset as u32,
+        vertex_desc_idx,
+        albedo_desc_idx,
+        arm_desc_idx,
+        normal_desc_idx,
+        sampler_desc_idx,
     })
 }
 
 /// Loads pre-compiled native GPU shader binaries from `.shader_cache/` (`VK_SHADER_CODE_TYPE_BINARY_EXT`)
 /// when available and valid for this GPU/driver/UUID/SPIR-V hash, or compiles from SPIR-V and
 /// persists the driver binaries via `vkGetShaderBinaryDataEXT`.
+///
+/// Uses native `SPV_EXT_descriptor_heap` + `SPV_KHR_untyped_pointers` (`ResourceHeapEXT` / `SamplerHeapEXT`),
+/// so ZERO `VkShaderDescriptorSetAndBindingMappingInfoEXT` is passed and compiled binaries are completely
+/// independent of descriptor heap offsets!
 fn create_or_load_heap_shader_objects(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     shader_object: &ext::shader_object::Device,
-    heaps: &DescriptorHeaps,
 ) -> Result<(vk::ShaderEXT, vk::ShaderEXT), String> {
     let start = Instant::now();
 
@@ -2830,21 +2862,12 @@ fn create_or_load_heap_shader_objects(
         props2.properties
     };
 
-    let offsets_key = [
-        heaps.vertex_desc_offset.to_le_bytes(),
-        heaps.albedo_desc_offset.to_le_bytes(),
-        heaps.arm_desc_offset.to_le_bytes(),
-        heaps.normal_desc_offset.to_le_bytes(),
-        heaps.sampler_desc_offset.to_le_bytes(),
-    ]
-    .concat();
     let cache_hash = fnv1a_hash(&[
         &core_props.vendor_id.to_le_bytes(),
         &core_props.device_id.to_le_bytes(),
         &core_props.driver_version.to_le_bytes(),
         &so_props.shader_binary_uuid,
         &so_props.shader_binary_version.to_le_bytes(),
-        &offsets_key,
         VERT_SPV,
         FRAG_SPV,
     ]);
@@ -2879,7 +2902,7 @@ fn create_or_load_heap_shader_objects(
                     shader_load_ms = format_args!("{:.3}", start.elapsed().as_secs_f64() * 1_000.0),
                     vert_binary_bytes = vert_bin.len(),
                     frag_binary_bytes = frag_bin.len(),
-                    "Loaded native shader objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
+                    "Loaded native untyped-pointer heap shader objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
                 );
                 return Ok((shaders[0], shaders[1]));
             }
@@ -2897,67 +2920,8 @@ fn create_or_load_heap_shader_objects(
         }
     }
 
-    // Cold path: compile & link from SPIR-V, then save native binaries for future runs.
-    let vert_mappings = [vk::DescriptorSetAndBindingMappingEXT::default()
-        .descriptor_set(0)
-        .first_binding(0)
-        .binding_count(1)
-        .resource_mask(vk::SpirvResourceTypeFlagsEXT::READ_ONLY_STORAGE_BUFFER)
-        .source(vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET)
-        .source_data(vk::DescriptorMappingSourceDataEXT {
-            constant_offset: vk::DescriptorMappingSourceConstantOffsetEXT::default()
-                .heap_offset(heaps.vertex_desc_offset),
-        })];
-
-    let frag_mappings = [
-        vk::DescriptorSetAndBindingMappingEXT::default()
-            .descriptor_set(0)
-            .first_binding(1)
-            .binding_count(1)
-            .resource_mask(vk::SpirvResourceTypeFlagsEXT::SAMPLED_IMAGE)
-            .source(vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET)
-            .source_data(vk::DescriptorMappingSourceDataEXT {
-                constant_offset: vk::DescriptorMappingSourceConstantOffsetEXT::default()
-                    .heap_offset(heaps.albedo_desc_offset),
-            }),
-        vk::DescriptorSetAndBindingMappingEXT::default()
-            .descriptor_set(0)
-            .first_binding(2)
-            .binding_count(1)
-            .resource_mask(vk::SpirvResourceTypeFlagsEXT::SAMPLED_IMAGE)
-            .source(vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET)
-            .source_data(vk::DescriptorMappingSourceDataEXT {
-                constant_offset: vk::DescriptorMappingSourceConstantOffsetEXT::default()
-                    .heap_offset(heaps.arm_desc_offset),
-            }),
-        vk::DescriptorSetAndBindingMappingEXT::default()
-            .descriptor_set(0)
-            .first_binding(3)
-            .binding_count(1)
-            .resource_mask(vk::SpirvResourceTypeFlagsEXT::SAMPLED_IMAGE)
-            .source(vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET)
-            .source_data(vk::DescriptorMappingSourceDataEXT {
-                constant_offset: vk::DescriptorMappingSourceConstantOffsetEXT::default()
-                    .heap_offset(heaps.normal_desc_offset),
-            }),
-        vk::DescriptorSetAndBindingMappingEXT::default()
-            .descriptor_set(0)
-            .first_binding(4)
-            .binding_count(1)
-            .resource_mask(vk::SpirvResourceTypeFlagsEXT::SAMPLER)
-            .source(vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET)
-            .source_data(vk::DescriptorMappingSourceDataEXT {
-                constant_offset: vk::DescriptorMappingSourceConstantOffsetEXT::default()
-                    .heap_offset(heaps.sampler_desc_offset)
-                    .sampler_heap_offset(heaps.sampler_desc_offset),
-            }),
-    ];
-
-    let mut vert_mapping_info =
-        vk::ShaderDescriptorSetAndBindingMappingInfoEXT::default().mappings(&vert_mappings);
-    let mut frag_mapping_info =
-        vk::ShaderDescriptorSetAndBindingMappingInfoEXT::default().mappings(&frag_mappings);
-
+    // Cold path: compile & link native SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers SPIR-V
+    // directly with ZERO VkShaderDescriptorSetAndBindingMappingInfoEXT!
     let heap_flags = vk::ShaderCreateFlagsEXT::LINK_STAGE | vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
     let shader_infos = [
         vk::ShaderCreateInfoEXT::default()
@@ -2966,20 +2930,18 @@ fn create_or_load_heap_shader_objects(
             .next_stage(vk::ShaderStageFlags::FRAGMENT)
             .code_type(vk::ShaderCodeTypeEXT::SPIRV)
             .code(VERT_SPV)
-            .name(c"main")
-            .push_next(&mut vert_mapping_info),
+            .name(c"main"),
         vk::ShaderCreateInfoEXT::default()
             .flags(heap_flags)
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .next_stage(vk::ShaderStageFlags::empty())
             .code_type(vk::ShaderCodeTypeEXT::SPIRV)
             .code(FRAG_SPV)
-            .name(c"main")
-            .push_next(&mut frag_mapping_info),
+            .name(c"main"),
     ];
 
     let shaders = unsafe { shader_object.create_shaders(&shader_infos, None) }
-        .map_err(|(_, e)| format!("vkCreateShadersEXT (DESCRIPTOR_HEAP) failed: {e:?}"))?;
+        .map_err(|(_, e)| format!("vkCreateShadersEXT (DESCRIPTOR_HEAP + untyped pointers) failed: {e:?}"))?;
 
     let mut vert_bin_len = 0usize;
     let mut frag_bin_len = 0usize;

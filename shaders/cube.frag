@@ -2,8 +2,9 @@
 
 // Adapted from MaterialX 1.39.6 OpenPBR Surface v1.1.2 (materials/generated/open_pbr_cube.frag.glsl)
 // for Neonataku's Vulkan 1.4 architecture:
-//   - Separate texture2D + sampler bound via VK_EXT_descriptor_heap (zero UBOs, zero VkPipelineLayout)
-//   - Frame data pushed via vkCmdPushDataEXT
+//   - Direct ResourceHeapEXT / SamplerHeapEXT indexing via SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers
+//     (zero VkShaderDescriptorSetAndBindingMappingInfoEXT, zero UBOs, zero VkPipelineLayout)
+//   - Frame data & heap indices pushed via vkCmdPushDataEXT
 //   - Preserves MaterialX's full generated OpenPBR BSDF evaluation verbatim
 
 struct BSDF { vec3 response; vec3 throughput; };
@@ -15,6 +16,7 @@ struct displacementshader { vec3 offset; float scale; };
 struct lightshader { vec3 intensity; vec3 direction; };
 #define material surfaceshader
 
+// Lowered in build.rs to SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers (ResourceHeapEXT / SamplerHeapEXT)
 layout(set = 0, binding = 1) uniform texture2D u_albedo;
 layout(set = 0, binding = 2) uniform texture2D u_arm;
 layout(set = 0, binding = 3) uniform texture2D u_normal;
@@ -24,9 +26,13 @@ layout(push_constant) uniform FrameConstants {
     mat4 mvp;
     mat4 model;
     float time;
-    float _pad0;
-    float _pad1;
-    float _pad2;
+    uint vertex_desc_idx;
+    uint albedo_desc_idx;
+    uint arm_desc_idx;
+    uint normal_desc_idx;
+    uint sampler_desc_idx;
+    uint _pad0;
+    uint _pad1;
 } pc;
 
 layout(location = 0) in vec3 v_normal_world;

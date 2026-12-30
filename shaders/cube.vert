@@ -2,8 +2,9 @@
 
 // Adapted from MaterialX 1.39.6 OpenPBR vertex shader (materials/generated/open_pbr_cube.vert.glsl)
 // for Neonataku's Vulkan 1.4 architecture:
-//   - Programmable vertex pulling from VK_EXT_descriptor_heap Resource Heap (set=0, binding=0)
-//   - Transforms pushed inline via vkCmdPushDataEXT (no UBO, no VkPipelineLayout)
+//   - Programmable vertex pulling directly from ResourceHeapEXT via SPV_EXT_descriptor_heap
+//     + SPV_KHR_untyped_pointers (OpBufferPointerEXT + OpUntypedAccessChainKHR; zero descriptor mapping!)
+//   - Transforms & heap indices pushed inline via vkCmdPushDataEXT (no UBO, no VkPipelineLayout)
 //   - Full world-space TBN frame (normal, tangent, bitangent) for MaterialX OpenPBR normalmap & GGX
 
 struct Vertex {
@@ -18,6 +19,7 @@ struct Vertex {
     vec4 color;
 };
 
+// Lowered in build.rs to SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers (ResourceHeapEXT[pc.vertex_desc_idx])
 layout(set = 0, binding = 0) readonly buffer VertexBuffer {
     Vertex vertices[];
 };
@@ -26,9 +28,13 @@ layout(push_constant) uniform FrameConstants {
     mat4 mvp;
     mat4 model;
     float time;
-    float _pad0;
-    float _pad1;
-    float _pad2;
+    uint vertex_desc_idx;
+    uint albedo_desc_idx;
+    uint arm_desc_idx;
+    uint normal_desc_idx;
+    uint sampler_desc_idx;
+    uint _pad0;
+    uint _pad1;
 } pc;
 
 layout(location = 0) out vec3 v_normal_world;
