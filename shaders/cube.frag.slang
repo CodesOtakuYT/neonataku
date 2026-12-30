@@ -2429,8 +2429,20 @@ float4 main(VertexData _vd) : SV_Target0
     float NdotV = max(dot(N, V), 1e-4);
 
     // 1. Hardware RT Sun Shadow + Sky-Visibility AO via VK_KHR_ray_query (2 RT rays/px on RTX 3050!)
-    // Distance-scaled ray origin bias prevents LOD1/LOD2 meshes from self-shadowing against LOD0 BLAS.
-    float rt_bias = max(0.008, cam_dist * 0.018);
+    // Wächter & Binder (Ray Tracing Gems, Ch. 6) scale-adaptive integer-mantissa normal offset
+    // + RAY_FLAG_CULL_BACK_FACING_TRIANGLES so LOD1/LOD2 rays exiting LOD0 BLAS never self-shadow!
+    int3 of_i = int3(256.0 * N_geom);
+    float3 p_i = float3(
+        asfloat(asint(vd.positionWorld.x) + ((vd.positionWorld.x < 0.0) ? -of_i.x : of_i.x)),
+        asfloat(asint(vd.positionWorld.y) + ((vd.positionWorld.y < 0.0) ? -of_i.y : of_i.y)),
+        asfloat(asint(vd.positionWorld.z) + ((vd.positionWorld.z < 0.0) ? -of_i.z : of_i.z))
+    );
+    float3 rt_origin = float3(
+        (abs(vd.positionWorld.x) < (1.0 / 32.0)) ? (vd.positionWorld.x + (1.0 / 65536.0) * N_geom.x) : p_i.x,
+        (abs(vd.positionWorld.y) < (1.0 / 32.0)) ? (vd.positionWorld.y + (1.0 / 65536.0) * N_geom.y) : p_i.y,
+        (abs(vd.positionWorld.z) < (1.0 / 32.0)) ? (vd.positionWorld.z + (1.0 / 65536.0) * N_geom.z) : p_i.z
+    ) + N_geom * (cam_dist * 0.012);
+
     DescriptorHandle<RaytracingAccelerationStructure> tlas =
         DescriptorHandle<RaytracingAccelerationStructure>(uint2(g._pad0, 0));
     float3 sun_dir = normalize(float3(0.42, 0.82, 0.38));
@@ -2439,11 +2451,11 @@ float4 main(VertexData _vd) : SV_Target0
     if (NdotL > 0.0)
     {
         RayDesc sun_ray;
-        sun_ray.Origin = vd.positionWorld + N_geom * rt_bias;
+        sun_ray.Origin = rt_origin;
         sun_ray.Direction = sun_dir;
-        sun_ray.TMin = rt_bias * 0.5;
+        sun_ray.TMin = 0.001;
         sun_ray.TMax = max(50.0, cam_dist * 2.5);
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q_sun;
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q_sun;
         q_sun.TraceRayInline(*tlas, 0, 0xFF, sun_ray);
         q_sun.Proceed();
         sun_vis = (q_sun.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.0 : 1.0;
@@ -2454,11 +2466,11 @@ float4 main(VertexData _vd) : SV_Target0
     {
         float3 sky_dir = normalize(N + float3(0.0, 0.75, 0.0));
         RayDesc sky_ray;
-        sky_ray.Origin = vd.positionWorld + N_geom * (rt_bias * 1.2);
+        sky_ray.Origin = rt_origin;
         sky_ray.Direction = sky_dir;
-        sky_ray.TMin = rt_bias * 0.6;
-        sky_ray.TMax = max(8.0, rt_bias * 6.0);
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q_sky;
+        sky_ray.TMin = 0.002;
+        sky_ray.TMax = 8.0;
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q_sky;
         q_sky.TraceRayInline(*tlas, 0, 0xFF, sky_ray);
         q_sky.Proceed();
         if (q_sky.CommittedStatus() == COMMITTED_TRIANGLE_HIT)

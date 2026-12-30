@@ -338,11 +338,11 @@ fn extract_chunk_lod(
 ) -> (Vec<Vertex>, Vec<u32>) {
     let chunk_cells = CHUNK / stride;
     let x0 = (chx * chunk_cells).max(1);
-    let x1 = ((chx + 1) * chunk_cells).min(dim);
+    let x1 = ((chx + 1) * chunk_cells + 1).min(dim);
     let y0 = (chy * chunk_cells).max(1);
-    let y1 = ((chy + 1) * chunk_cells).min(dim);
+    let y1 = ((chy + 1) * chunk_cells + 1).min(dim);
     let z0 = (chz * chunk_cells).max(1);
-    let z1 = ((chz + 1) * chunk_cells).min(dim);
+    let z1 = ((chz + 1) * chunk_cells + 1).min(dim);
 
     let cell_idx = |x: usize, y: usize, z: usize| (z * dim + y) * dim + x;
     let mut verts = Vec::new();
