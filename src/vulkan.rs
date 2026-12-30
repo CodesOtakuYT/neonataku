@@ -526,9 +526,6 @@ struct FrameSlot {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     acquire_semaphore: vk::Semaphore,
-    present_semaphore: vk::Semaphore,
-    present_fence: vk::Fence,
-    present_fence_in_use: bool,
     timeline_value: u64,
     timestamp_pool: vk::QueryPool,
     has_timestamps: bool,
@@ -551,6 +548,9 @@ struct SwapchainState {
     last_scanout_ts: Option<u64>,
     images: Vec<vk::Image>,
     views: Vec<Option<vk::ImageView>>,
+    present_semaphores: Vec<vk::Semaphore>,
+    present_fences: Vec<vk::Fence>,
+    present_fences_in_use: Vec<bool>,
 }
 
 impl SwapchainState {
@@ -684,6 +684,7 @@ impl VulkanRenderer {
 
         let size = window.inner_size();
         let swapchain = create_swapchain(
+            &device,
             &surface_loader,
             &surface_caps2_loader,
             &swapchain_loader,
@@ -1049,28 +1050,6 @@ impl VulkanRenderer {
                         ptr::read(self.host_arena.draw_count_readback_mapped.add(slot_idx * 4));
                 }
             }
-            if slot.present_fence_in_use {
-                match self
-                    .device
-                    .wait_for_fences(&[slot.present_fence], true, 2_000_000_000)
-                {
-                    Ok(()) => {
-                        self.device
-                            .reset_fences(&[slot.present_fence])
-                            .map_err(|e| format!("reset_fences failed: {e:?}"))?;
-                        slot.present_fence_in_use = false;
-                    }
-                    Err(vk::Result::TIMEOUT) => {
-                        tracing::warn!(slot = slot_idx, "present_fence wait timed out; recreating swapchain");
-                        self.recreate_swapchain(inner.width, inner.height, "present_fence_timeout")?;
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        self.obs.report_fault_if_device_lost(e);
-                        return Err(format!("wait_for_fences failed: {e:?}"));
-                    }
-                }
-            }
         }
 
         // 2. Acquire next swapchain image and lazily create its view.
@@ -1099,10 +1078,31 @@ impl VulkanRenderer {
             }
         };
 
-        let swapchain_image = self.swapchain.images[image_index as usize];
+        let img_idx = image_index as usize;
+        if self.swapchain.present_fences_in_use[img_idx] {
+            let fence = self.swapchain.present_fences[img_idx];
+            match unsafe { self.device.wait_for_fences(&[fence], true, 2_000_000_000) } {
+                Ok(()) => {
+                    unsafe { self.device.reset_fences(&[fence]) }
+                        .map_err(|e| format!("reset_fences failed: {e:?}"))?;
+                    self.swapchain.present_fences_in_use[img_idx] = false;
+                }
+                Err(vk::Result::TIMEOUT) => {
+                    tracing::warn!(image = img_idx, "present_fence wait timed out; recreating swapchain");
+                    self.recreate_swapchain(inner.width, inner.height, "present_fence_timeout")?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.obs.report_fault_if_device_lost(e);
+                    return Err(format!("wait_for_fences failed: {e:?}"));
+                }
+            }
+        }
+
+        let swapchain_image = self.swapchain.images[img_idx];
         let swapchain_view = self
             .swapchain
-            .ensure_view(&self.device, image_index as usize)?;
+            .ensure_view(&self.device, img_idx)?;
         let extent = self.swapchain.extent;
 
         // 3. Advance scene time & upload ONLY 272 B SceneGlobals (O(1) CPU work for 256..16,384 objects!).
@@ -1209,7 +1209,7 @@ impl VulkanRenderer {
         // 5. Submit with Synchronization2 + Timeline Semaphore + QPC submit anchor.
         self.timeline_counter += 1;
         let signal_value = self.timeline_counter;
-        let present_semaphore = self.frames[slot_idx].present_semaphore;
+        let present_semaphore = self.swapchain.present_semaphores[img_idx];
 
         let wait_infos = [vk::SemaphoreSubmitInfo::default()
             .semaphore(acquire_semaphore)
@@ -1247,7 +1247,7 @@ impl VulkanRenderer {
         self.frames[slot_idx].has_timestamps = true;
 
         // 6. Present with swapchain_maintenance1 fence + dynamic mode + present_id2 + present_timing.
-        let present_fences = [self.frames[slot_idx].present_fence];
+        let present_fences = [self.swapchain.present_fences[img_idx]];
         let mut present_fence_info =
             vk::SwapchainPresentFenceInfoKHR::default().fences(&present_fences);
 
@@ -1290,7 +1290,7 @@ impl VulkanRenderer {
             unsafe { self.swapchain_loader.queue_present(self.queue, &present_info) };
         match present_result {
             Ok(suboptimal) => {
-                self.frames[slot_idx].present_fence_in_use = true;
+                self.swapchain.present_fences_in_use[img_idx] = true;
                 if let Some(new_mode) = self.pending_dynamic_present_mode.take() {
                     self.swapchain.present_mode = new_mode;
                 }
@@ -1418,11 +1418,19 @@ impl VulkanRenderer {
             for view in self.swapchain.views.drain(..).flatten() {
                 self.device.destroy_image_view(view, None);
             }
+            for fence in self.swapchain.present_fences.drain(..) {
+                self.device.destroy_fence(fence, None);
+            }
+            for sem in self.swapchain.present_semaphores.drain(..) {
+                self.device.destroy_semaphore(sem, None);
+            }
+            self.swapchain.present_fences_in_use.clear();
             self.swapchain_loader
                 .destroy_swapchain(self.swapchain.handle, None);
         }
 
         let new_swapchain = create_swapchain(
+            &self.device,
             &self.surface_loader,
             &self.surface_caps2_loader,
             &self.swapchain_loader,
@@ -1454,19 +1462,6 @@ impl VulkanRenderer {
             destroy_depth_target(&self.device, &self.depth);
 
             for slot in &mut self.frames {
-                if slot.present_fence_in_use {
-                    self.device.destroy_fence(slot.present_fence, None);
-                    self.device.destroy_semaphore(slot.present_semaphore, None);
-                    slot.present_fence = self
-                        .device
-                        .create_fence(&vk::FenceCreateInfo::default(), None)
-                        .map_err(|e| format!("create_fence(present) failed: {e:?}"))?;
-                    slot.present_semaphore = self
-                        .device
-                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                        .map_err(|e| format!("create_semaphore(present) failed: {e:?}"))?;
-                    slot.present_fence_in_use = false;
-                }
                 slot.has_timestamps = false;
             }
         }
@@ -1492,8 +1487,6 @@ impl Drop for VulkanRenderer {
 
             for slot in &self.frames {
                 self.device.destroy_query_pool(slot.timestamp_pool, None);
-                self.device.destroy_fence(slot.present_fence, None);
-                self.device.destroy_semaphore(slot.present_semaphore, None);
                 self.device.destroy_semaphore(slot.acquire_semaphore, None);
                 self.device.destroy_command_pool(slot.command_pool, None);
             }
@@ -1508,6 +1501,12 @@ impl Drop for VulkanRenderer {
 
             for view in self.swapchain.views.iter().flatten() {
                 self.device.destroy_image_view(*view, None);
+            }
+            for &fence in &self.swapchain.present_fences {
+                self.device.destroy_fence(fence, None);
+            }
+            for &sem in &self.swapchain.present_semaphores {
+                self.device.destroy_semaphore(sem, None);
             }
             self.swapchain_loader
                 .destroy_swapchain(self.swapchain.handle, None);
@@ -3010,6 +3009,7 @@ fn create_logical_device(
 
 #[allow(clippy::too_many_arguments)]
 fn create_swapchain(
+    device: &Device,
     surface_loader: &khr::surface::Instance,
     surface_caps2_loader: &khr::get_surface_capabilities2::Instance,
     swapchain_loader: &khr::swapchain::Device,
@@ -3179,6 +3179,17 @@ fn create_swapchain(
     let images = unsafe { swapchain_loader.get_swapchain_images(handle) }
         .map_err(|e| format!("get_swapchain_images failed: {e:?}"))?;
     let views = vec![None; images.len()];
+    let mut present_semaphores = Vec::with_capacity(images.len());
+    let mut present_fences = Vec::with_capacity(images.len());
+    for _ in 0..images.len() {
+        let sem = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+            .map_err(|e| format!("create_semaphore(present) failed: {e:?}"))?;
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|e| format!("create_fence(present) failed: {e:?}"))?;
+        present_semaphores.push(sem);
+        present_fences.push(fence);
+    }
+    let present_fences_in_use = vec![false; images.len()];
 
     let mut present_timing_domain = vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER;
     let mut present_timing_domain_id = 0u64;
@@ -3274,6 +3285,9 @@ fn create_swapchain(
         last_scanout_ts: None,
         images,
         views,
+        present_semaphores,
+        present_fences,
+        present_fences_in_use,
     })
 }
 
@@ -4665,14 +4679,6 @@ fn create_frame_slots(
         }
         .map_err(|e| format!("create_semaphore(acquire) failed: {e:?}"))?;
 
-        let present_semaphore = unsafe {
-            device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-        }
-        .map_err(|e| format!("create_semaphore(present) failed: {e:?}"))?;
-
-        let present_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-            .map_err(|e| format!("create_fence(present) failed: {e:?}"))?;
-
         let timestamp_pool = create_timestamp_query_pool(device)?;
         if let Ok(name) = CString::new(format!("FrameSlot[{i}] Timestamp QueryPool")) {
             obs.set_object_name(timestamp_pool, &name);
@@ -4682,9 +4688,6 @@ fn create_frame_slots(
             command_pool: pool,
             command_buffer,
             acquire_semaphore,
-            present_semaphore,
-            present_fence,
-            present_fence_in_use: false,
             timeline_value: 0,
             timestamp_pool,
             has_timestamps: false,
