@@ -136,8 +136,10 @@ pub fn load_gltf_scene(path: &Path, max_instances: usize, openpbr_slot: u32) -> 
         solid_texture_1x1([0, 0, 0, 255], false),
     ];
 
-    // Deduplicate decoded textures by (image_index, mip_mode_tag).
+    // Deduplicate texture jobs by (image_index, mip_mode_tag); decode + mipgen in parallel below!
     let mut tex_cache: HashMap<(usize, u8), u32> = HashMap::new();
+    let mut pending_tex_jobs: Vec<(usize, MipMode)> = Vec::new();
+    let base_tex_count = textures.len() as u32;
     let mut get_tex = |img_idx: usize, mode: MipMode| -> u32 {
         let tag = match mode {
             MipMode::Srgb => 0,
@@ -147,8 +149,8 @@ pub fn load_gltf_scene(path: &Path, max_instances: usize, openpbr_slot: u32) -> 
         if let Some(&slot) = tex_cache.get(&(img_idx, tag)) {
             return slot;
         }
-        let slot = textures.len() as u32;
-        textures.push(decode_gltf_image(&images[img_idx], mode));
+        let slot = base_tex_count + pending_tex_jobs.len() as u32;
+        pending_tex_jobs.push((img_idx, mode));
         tex_cache.insert((img_idx, tag), slot);
         slot
     };
@@ -320,19 +322,37 @@ pub fn load_gltf_scene(path: &Path, max_instances: usize, openpbr_slot: u32) -> 
     let max_dim = extent[0].max(extent[1]).max(extent[2]).max(1e-4);
     let norm_scale = 2.4 / max_dim;
 
-    let mut geometry = SceneGeometry::new_empty();
-    let mut prim_assets: Vec<(u32, u32)> = Vec::with_capacity(raw_prims.len());
-    for (mut verts, indices, mat_idx) in raw_prims {
-        for v in &mut verts {
-            v.position = [
-                (v.position[0] - center[0]) * norm_scale,
-                (v.position[1] - center[1]) * norm_scale,
-                (v.position[2] - center[2]) * norm_scale,
-            ];
+    // Run all texture mipmap chains + meshletization in parallel across CPU cores!
+    let (decoded_textures, geometry, prim_assets) = std::thread::scope(|s| {
+        let tex_handles: Vec<_> = pending_tex_jobs
+            .iter()
+            .map(|&(img_idx, mode)| {
+                let img = &images[img_idx];
+                s.spawn(move || decode_gltf_image(img, mode))
+            })
+            .collect();
+
+        let mut geometry = SceneGeometry::new_empty();
+        let mut prim_assets: Vec<(u32, u32)> = Vec::with_capacity(raw_prims.len());
+        for (mut verts, indices, mat_idx) in raw_prims {
+            for v in &mut verts {
+                v.position = [
+                    (v.position[0] - center[0]) * norm_scale,
+                    (v.position[1] - center[1]) * norm_scale,
+                    (v.position[2] - center[2]) * norm_scale,
+                ];
+            }
+            let asset_idx = geometry.append_mesh(&verts, &indices);
+            prim_assets.push((asset_idx, mat_idx));
         }
-        let asset_idx = geometry.append_mesh(&verts, &indices);
-        prim_assets.push((asset_idx, mat_idx));
-    }
+
+        let decoded: Vec<TextureSource> = tex_handles
+            .into_iter()
+            .map(|h| h.join().expect("texture decode worker panicked"))
+            .collect();
+        (decoded, geometry, prim_assets)
+    });
+    textures.extend(decoded_textures);
 
     // Build GPU OrbitSeed[] table:
     //   - First `prim_assets.len()` seeds: Hero glTF model at origin (gentle turntable rotation)

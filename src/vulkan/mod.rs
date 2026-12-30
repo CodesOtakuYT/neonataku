@@ -223,8 +223,13 @@ impl VulkanRenderer {
         obs.set_object_name(depth.image, c"Reverse-Z Depth Image (D32_SFLOAT, Dedicated)");
         obs.set_object_name(depth.view, c"Reverse-Z Depth View");
 
-        let scene = load_scene(gltf_path)?;
-        let ibl = generate_studio_ibl();
+        let (scene_res, ibl) = std::thread::scope(|s| {
+            let ibl_handle = s.spawn(generate_studio_ibl);
+            let scene_res = load_scene(gltf_path);
+            let ibl = ibl_handle.join().expect("IBL generator panicked");
+            (scene_res, ibl)
+        });
+        let scene = scene_res?;
         let texture_arena = create_texture_arena(
             &instance,
             gpu.physical_device,
