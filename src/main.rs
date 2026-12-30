@@ -80,6 +80,26 @@ impl ApplicationHandler for App {
                         renderer.reset_camera();
                     }
                 }
+                KeyCode::Digit1 if !repeat => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_instance_count(256);
+                    }
+                }
+                KeyCode::Digit2 if !repeat => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_instance_count(1_024);
+                    }
+                }
+                KeyCode::Digit3 if !repeat => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_instance_count(4_096);
+                    }
+                }
+                KeyCode::Digit4 if !repeat => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_instance_count(16_384);
+                    }
+                }
                 _ => {}
             },
             WindowEvent::MouseInput {

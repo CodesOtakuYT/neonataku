@@ -1,10 +1,7 @@
-// Vulkan 1.4 GPU-Driven Compute Culling Shader — compiled natively by Slang to SPIR-V 1.6
-// - Reads SceneGlobals, InstanceData[], and MeshAsset[] via raw 64-bit PhysicalStorageBuffer BDA
-// - Frustum-culls every instance against 6 Reverse-Z frustum planes on the GPU
-// - Performs lock-free warp ballot compaction (WavePrefixCountBits / WaveActiveCountBits +
-//   one InterlockedAdd per 32-thread wave)
-// - Emits complete VK_EXT_device_generated_commands sequences (EXECUTION_SET + PUSH_DATA +
-//   DRAW_MESH_TASKS) directly into device-local memory AND writes sequence_count_address!
+// Vulkan 1.4 100% GPU-Driven Compute Kinematics + Frustum Culling + LOD Selection Shader
+// - ZERO per-frame CPU instance math or buffer uploads (O(1) CPU cost from 256 to 16,384+ objects!)
+// - Writes per-draw payload (`DrawData`) + ultra-lean 48-byte `DgcMeshDrawCommand` (16 B PUSH_DATA!)
+//   directly into DEVICE_LOCAL VRAM using lock-free warp ballot compaction
 
 struct MeshAsset
 {
@@ -15,36 +12,24 @@ struct MeshAsset
     float4 bound_center_radius;
 };
 
-struct InstanceData
+struct OrbitSeed
 {
-    column_major float4x4 model;
-    float4 tint_roughness;
-    float4 metal_params;
-    uint mesh_index;
-    uint shader_index;
-    uint instance_id;
-    uint _pad;
+    float4 orbit_params;     // x=radius, y=orbit_speed, z=initial_angle, w=vertical_amp
+    float4 transform_params; // x=base_y, y=scale, z=spin_y, w=spin_x
+    float4 tint_roughness;   // rgb=albedo tint, w=roughness scale
+    float4 material_mesh;    // x=metal_bias, y=coat_scale, z=mesh_family (0..3), w=shader_idx (2|3)
 };
 
-struct DrawPushConstants
+struct DrawData
 {
     column_major float4x4 mvp;
     column_major float4x4 model;
-    float4 camera_pos_time;
     float4 tint_roughness;
     float4 metal_params;
-    uint64_t vertices_bda;
-    uint64_t meshlets_bda;
-    uint64_t meshlet_verts_bda;
-    uint64_t meshlet_tris_bda;
     uint meshlet_offset;
     uint meshlet_count;
     uint instance_id;
-    uint debug_mode;
-    uint albedo_desc_idx;
-    uint arm_desc_idx;
-    uint normal_desc_idx;
-    uint sampler_desc_idx;
+    uint _pad0;
 };
 
 struct DgcMeshDrawCommand
@@ -53,7 +38,8 @@ struct DgcMeshDrawCommand
     uint task_shader_idx;
     uint mesh_shader_idx;
     uint _pad_exec;
-    DrawPushConstants push_data;
+    uint64_t draw_data_bda;
+    uint64_t globals_bda;
     uint dispatch_x;
     uint dispatch_y;
     uint dispatch_z;
@@ -65,10 +51,11 @@ struct SceneGlobals
     column_major float4x4 view_proj;
     float4 frustum_planes[6];
     float4 camera_pos_time;
-    InstanceData* instances;
+    OrbitSeed* seeds;
     MeshAsset* meshes;
     DgcMeshDrawCommand* out_cmds;
     uint* out_draw_count;
+    DrawData* out_draw_data;
     uint64_t vertices_bda;
     uint64_t meshlets_bda;
     uint64_t meshlet_verts_bda;
@@ -86,11 +73,28 @@ struct SceneGlobals
 struct CullPushConstants
 {
     SceneGlobals* globals;
-    uint64_t _pad;
+    uint64_t globals_bda;
 };
 
 [[vk::push_constant]]
 CullPushConstants pc;
+
+float4x4 build_trs(float3 pos, float rx, float ry, float s)
+{
+    float sy = sin(ry), cy = cos(ry);
+    float sx = sin(rx), cx = cos(rx);
+
+    float3 c0 = float3(cy, 0.0, -sy) * s;
+    float3 c1 = float3(sy * sx, cx, cy * sx) * s;
+    float3 c2 = float3(sy * cx, -sx, cy * cx) * s;
+
+    return float4x4(
+        c0.x, c1.x, c2.x, pos.x,
+        c0.y, c1.y, c2.y, pos.y,
+        c0.z, c1.z, c2.z, pos.z,
+        0.0,  0.0,  0.0,  1.0
+    );
+}
 
 [shader("compute")]
 [numthreads(32, 1, 1)]
@@ -99,21 +103,32 @@ void main(uint gid : SV_DispatchThreadID)
     SceneGlobals g = *pc.globals;
 
     bool visible = false;
-    InstanceData inst = (InstanceData)0;
+    OrbitSeed seed = (OrbitSeed)0;
     MeshAsset mesh = (MeshAsset)0;
+    float4x4 model = float4x4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);
+    uint shader_idx = 2u;
 
     if (gid < g.instance_count)
     {
-        inst = g.instances[gid];
-        mesh = g.meshes[inst.mesh_index];
+        seed = g.seeds[gid];
+        float t = g.camera_pos_time.w;
 
-        // Transform object-space bounding sphere to world space (accounts for arbitrary scale).
-        float3 world_center = mul(inst.model, float4(mesh.bound_center_radius.xyz, 1.0)).xyz;
-        float sx = length(float3(inst.model[0][0], inst.model[1][0], inst.model[2][0]));
-        float sy = length(float3(inst.model[0][1], inst.model[1][1], inst.model[2][1]));
-        float sz = length(float3(inst.model[0][2], inst.model[1][2], inst.model[2][2]));
-        float max_scale = max(sx, max(sy, sz));
-        float world_radius = mesh.bound_center_radius.w * max_scale;
+        float radius = seed.orbit_params.x;
+        float angle = seed.orbit_params.z + t * seed.orbit_params.y;
+        float y = seed.transform_params.x + sin(angle * 2.0 + t * 0.55) * seed.orbit_params.w;
+        float3 pos = float3(cos(angle) * radius, y, sin(angle) * radius);
+
+        float scale = seed.transform_params.y;
+        float ry = t * seed.transform_params.z + seed.orbit_params.z;
+        float rx = 0.35 + t * seed.transform_params.w + seed.orbit_params.z * 0.7;
+        model = build_trs(pos, rx, ry, scale);
+
+        uint family = uint(seed.material_mesh.z + 0.5);
+        uint lod0_idx = family * 2u;
+        MeshAsset lod0 = g.meshes[lod0_idx];
+
+        float3 world_center = mul(model, float4(lod0.bound_center_radius.xyz, 1.0)).xyz;
+        float world_radius = lod0.bound_center_radius.w * scale;
 
         visible = true;
         [unroll]
@@ -124,6 +139,15 @@ void main(uint gid : SV_DispatchThreadID)
             {
                 visible = false;
             }
+        }
+
+        if (visible)
+        {
+            float cam_dist = length(world_center - g.camera_pos_time.xyz);
+            float projected = world_radius / max(cam_dist, 0.25);
+            uint chosen_mesh = (gid == 0u || projected > 0.055) ? lod0_idx : (lod0_idx + 1u);
+            mesh = g.meshes[chosen_mesh];
+            shader_idx = uint(seed.material_mesh.w + 0.5);
         }
     }
 
@@ -140,40 +164,32 @@ void main(uint gid : SV_DispatchThreadID)
     if (visible)
     {
         uint out_idx = wave_base + lane_offset;
+        if (out_idx < g.instance_count)
+        {
+            DrawData dd;
+            dd.mvp = mul(g.view_proj, model);
+            dd.model = model;
+            dd.tint_roughness = seed.tint_roughness;
+            dd.metal_params = float4(seed.material_mesh.x, seed.material_mesh.y, 0.0, 0.0);
+            dd.meshlet_offset = mesh.meshlet_offset;
+            dd.meshlet_count = mesh.meshlet_count;
+            dd.instance_id = gid;
+            dd._pad0 = 0u;
+            g.out_draw_data[out_idx] = dd;
 
-        DgcMeshDrawCommand cmd;
-        // Canonical Vulkan shader stage bit order for FRAGMENT(0x10) | TASK_EXT(0x40) | MESH_EXT(0x80):
-        //   [0] = FRAGMENT slot (2 = OpenPBR, 3 = Holo, 4 = Debug)
-        //   [1] = TASK_EXT slot (0)
-        //   [2] = MESH_EXT slot (1)
-        cmd.frag_shader_idx = (g.forced_shader_idx != 0) ? g.forced_shader_idx : inst.shader_index;
-        cmd.task_shader_idx = 0;
-        cmd.mesh_shader_idx = 1;
-        cmd._pad_exec = 0;
+            DgcMeshDrawCommand cmd;
+            cmd.frag_shader_idx = (g.forced_shader_idx != 0u) ? g.forced_shader_idx : shader_idx;
+            cmd.task_shader_idx = 0u;
+            cmd.mesh_shader_idx = 1u;
+            cmd._pad_exec = 0u;
+            cmd.draw_data_bda = uint64_t(&g.out_draw_data[out_idx]);
+            cmd.globals_bda = pc.globals_bda;
+            cmd.dispatch_x = (mesh.meshlet_count + 31u) / 32u;
+            cmd.dispatch_y = 1u;
+            cmd.dispatch_z = 1u;
+            cmd._pad_end = 0u;
 
-        cmd.push_data.mvp = mul(g.view_proj, inst.model);
-        cmd.push_data.model = inst.model;
-        cmd.push_data.camera_pos_time = g.camera_pos_time;
-        cmd.push_data.tint_roughness = inst.tint_roughness;
-        cmd.push_data.metal_params = inst.metal_params;
-        cmd.push_data.vertices_bda = g.vertices_bda;
-        cmd.push_data.meshlets_bda = g.meshlets_bda;
-        cmd.push_data.meshlet_verts_bda = g.meshlet_verts_bda;
-        cmd.push_data.meshlet_tris_bda = g.meshlet_tris_bda;
-        cmd.push_data.meshlet_offset = mesh.meshlet_offset;
-        cmd.push_data.meshlet_count = mesh.meshlet_count;
-        cmd.push_data.instance_id = inst.instance_id;
-        cmd.push_data.debug_mode = g.debug_mode;
-        cmd.push_data.albedo_desc_idx = g.albedo_desc_idx;
-        cmd.push_data.arm_desc_idx = g.arm_desc_idx;
-        cmd.push_data.normal_desc_idx = g.normal_desc_idx;
-        cmd.push_data.sampler_desc_idx = g.sampler_desc_idx;
-
-        cmd.dispatch_x = (mesh.meshlet_count + 31u) / 32u;
-        cmd.dispatch_y = 1u;
-        cmd.dispatch_z = 1u;
-        cmd._pad_end = 0u;
-
-        g.out_cmds[out_idx] = cmd;
+            g.out_cmds[out_idx] = cmd;
+        }
     }
 }

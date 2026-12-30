@@ -56,7 +56,7 @@ impl OrbitCamera {
 
     pub fn on_scroll(&mut self, delta_lines: f32) {
         let factor = (1.0 - delta_lines * 0.10).clamp(0.75, 1.35);
-        self.distance = (self.distance * factor).clamp(1.6, 20.0);
+        self.distance = (self.distance * factor).clamp(1.6, 65.0);
     }
 
     pub fn eye_position(&self) -> Vec3 {

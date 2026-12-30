@@ -41,29 +41,50 @@ LightData mx_get_light(int idx)
     return l;
 }
 
-struct DrawPushConstants
+struct DrawData
 {
     column_major float4x4 mvp;
     column_major float4x4 model;
-    float4 camera_pos_time;
     float4 tint_roughness;
     float4 metal_params;
+    uint meshlet_offset;
+    uint meshlet_count;
+    uint instance_id;
+    uint _pad0;
+};
+
+struct SceneGlobals
+{
+    column_major float4x4 view_proj;
+    float4 frustum_planes[6];
+    float4 camera_pos_time;
+    uint64_t seeds_bda;
+    uint64_t meshes_bda;
+    uint64_t out_cmds_bda;
+    uint64_t out_draw_count_bda;
+    uint64_t out_draw_data_bda;
     uint64_t vertices_bda;
     uint64_t meshlets_bda;
     uint64_t meshlet_verts_bda;
     uint64_t meshlet_tris_bda;
-    uint meshlet_offset;
-    uint meshlet_count;
-    uint instance_id;
+    uint instance_count;
+    uint forced_shader_idx;
     uint debug_mode;
     uint albedo_desc_idx;
     uint arm_desc_idx;
     uint normal_desc_idx;
     uint sampler_desc_idx;
+    uint _pad0;
+};
+
+struct DrawRefPushData
+{
+    DrawData* draw;
+    SceneGlobals* globals;
 };
 
 [[vk::push_constant]]
-DrawPushConstants pc;
+DrawRefPushData pc;
 
 struct VertexData
 {
@@ -80,7 +101,7 @@ struct VertexData
 
 static VertexData vd;
 
-#define u_viewPosition (pc.camera_pos_time.xyz)
+#define u_viewPosition ((*pc.globals).camera_pos_time.xyz)
 static const int u_numActiveLightSources = 2;
 static const bool u_refractionTwoSided = false;
 
@@ -2299,25 +2320,27 @@ float3 aces_filmic(float3 x)
 float4 main(VertexData _vd) : SV_Target0
 {
     vd = _vd;
+    DrawData d = *pc.draw;
+    SceneGlobals g = *pc.globals;
 
     float3 N_geom = normalize(vd.normalWorld);
     float3 T_geom = normalize(vd.tangentWorld);
     float3 B_geom = normalize(vd.bitangentWorld);
 
-    DescriptorHandle<Texture2D> albedoTex = DescriptorHandle<Texture2D>(uint2(pc.albedo_desc_idx, 0));
-    DescriptorHandle<Texture2D> armTex = DescriptorHandle<Texture2D>(uint2(pc.arm_desc_idx, 0));
-    DescriptorHandle<Texture2D> normalTex = DescriptorHandle<Texture2D>(uint2(pc.normal_desc_idx, 0));
-    DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(pc.sampler_desc_idx, 0));
+    DescriptorHandle<Texture2D> albedoTex = DescriptorHandle<Texture2D>(uint2(g.albedo_desc_idx, 0));
+    DescriptorHandle<Texture2D> armTex = DescriptorHandle<Texture2D>(uint2(g.arm_desc_idx, 0));
+    DescriptorHandle<Texture2D> normalTex = DescriptorHandle<Texture2D>(uint2(g.normal_desc_idx, 0));
+    DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
 
     float3 albedo_tex = (*albedoTex).Sample(*linearSamp, vd.texcoord_0).rgb;
     float3 arm_tex = (*armTex).Sample(*linearSamp, vd.texcoord_0).rgb;
     float3 normal_tex = (*normalTex).Sample(*linearSamp, vd.texcoord_0).rgb;
 
     float ao = arm_tex.r;
-    float roughness = clamp(arm_tex.g * pc.tint_roughness.w, 0.04, 1.0);
-    float metalness = clamp(arm_tex.b + pc.metal_params.x, 0.0, 1.0);
-    float coat_w = clamp(0.650000 * pc.metal_params.y, 0.0, 1.0);
-    float3 base_color = albedo_tex * lerp(float3(0.88), vd.color * 1.12, 0.38) * pc.tint_roughness.rgb;
+    float roughness = clamp(arm_tex.g * d.tint_roughness.w, 0.04, 1.0);
+    float metalness = clamp(arm_tex.b + d.metal_params.x, 0.0, 1.0);
+    float coat_w = clamp(0.650000 * d.metal_params.y, 0.0, 1.0);
+    float3 base_color = albedo_tex * lerp(float3(0.88), vd.color * 1.12, 0.38) * d.tint_roughness.rgb;
 
     float3 mapped_normal = float3(0.0);
     mx_normalmap_float(normal_tex, 1.0, N_geom, T_geom, B_geom, mapped_normal);

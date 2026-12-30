@@ -12,11 +12,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::camera::OrbitCamera;
-use crate::math::{
-    Mat4, extract_frustum_planes_reverse_z, mat4_mul, mat4_rotation_x, mat4_rotation_y,
-    mat4_rotation_z, mat4_scale, mat4_translation,
-};
-use crate::mesh::{InstanceData, MeshAsset, Meshlet, SceneGeometry, Vertex};
+use crate::math::{Mat4, extract_frustum_planes_reverse_z};
+use crate::mesh::{MeshAsset, Meshlet, OrbitSeed, SceneGeometry, Vertex};
 use crate::observability::{
     FrameTelemetry, GpuObservability, PresentScanoutSample, qpc_frequency, qpc_now,
 };
@@ -30,7 +27,8 @@ const FRAG_HOLO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/holo.frag
 const FRAG_DEBUG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/debug.frag.spv"));
 
 const FRAMES_IN_FLIGHT: usize = 2;
-const MAX_INSTANCES: usize = 64;
+const MAX_INSTANCES: usize = 16_384;
+const DEFAULT_INSTANCES: u32 = 4_096;
 const CLEAR_COLOR: [f32; 4] = [0.02, 0.024, 0.045, 1.0];
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 const SHADER_CACHE_DIR: &str = ".shader_cache";
@@ -48,32 +46,22 @@ const EXEC_SET_MAX_SHADERS: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct DrawPushConstants {
+struct DrawData {
     mvp: Mat4,
     model: Mat4,
-    camera_pos_time: [f32; 4],
     tint_roughness: [f32; 4],
     metal_params: [f32; 4],
-    vertices_bda: u64,
-    meshlets_bda: u64,
-    meshlet_verts_bda: u64,
-    meshlet_tris_bda: u64,
     meshlet_offset: u32,
     meshlet_count: u32,
     instance_id: u32,
-    debug_mode: u32,
-    albedo_desc_idx: u32,
-    arm_desc_idx: u32,
-    normal_desc_idx: u32,
-    sampler_desc_idx: u32,
+    _pad0: u32,
 }
 
-/// GPU-generated indirect command sequence written by `cull.comp.slang` into `DEVICE_LOCAL` VRAM
-/// and executed in a single `vkCmdExecuteGeneratedCommandsEXT` call:
+/// Ultra-lean 48-byte GPU-generated indirect command sequence written by `cull.comp.slang` into
+/// `DEVICE_LOCAL` VRAM (15x less push-data than 240 B inline constants!):
 ///   Token 0 (`EXECUTION_SET`, offset 0):     binds `[FRAGMENT, TASK_EXT, MESH_EXT]` shader objects
-///                                            from `VkIndirectExecutionSetEXT` in ascending stage bit order
-///   Token 1 (`PUSH_DATA`, offset 16):        updates 240 B `DrawPushConstants` inline from VRAM
-///   Token 2 (`DRAW_MESH_TASKS`, offset 256): dispatches `Task -> Mesh -> Fragment` workgroups
+///   Token 1 (`PUSH_DATA`, offset 16):        updates 16 B (`DrawData*`, `SceneGlobals*`) BDA pair
+///   Token 2 (`DRAW_MESH_TASKS`, offset 32):  dispatches `Task -> Mesh -> Fragment` workgroups
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct DgcMeshDrawCommand {
@@ -81,7 +69,8 @@ struct DgcMeshDrawCommand {
     task_shader_idx: u32,
     mesh_shader_idx: u32,
     _pad_exec: u32,
-    push_data: DrawPushConstants,
+    draw_data_bda: u64,
+    globals_bda: u64,
     dispatch: [u32; 3],
     _pad_end: u32,
 }
@@ -96,6 +85,7 @@ struct SceneGlobals {
     meshes_bda: u64,
     out_cmds_bda: u64,
     out_draw_count_bda: u64,
+    out_draw_data_bda: u64,
     vertices_bda: u64,
     meshlets_bda: u64,
     meshlet_verts_bda: u64,
@@ -114,19 +104,19 @@ struct SceneGlobals {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct CullPushConstants {
     globals_bda: u64,
-    _pad: u64,
+    globals_bda_copy: u64,
 }
 
 // Compile-time layout guarantees matching Slang `-fvk-use-scalar-layout` byte-for-byte.
 const _: () = assert!(mem::size_of::<Vertex>() == 80);
 const _: () = assert!(mem::size_of::<Meshlet>() == 64);
 const _: () = assert!(mem::size_of::<MeshAsset>() == 32);
-const _: () = assert!(mem::size_of::<InstanceData>() == 112);
-const _: () = assert!(mem::size_of::<DrawPushConstants>() == 240);
-const _: () = assert!(mem::size_of::<DgcMeshDrawCommand>() == 272);
-const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, push_data) == 16);
-const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, dispatch) == 256);
-const _: () = assert!(mem::size_of::<SceneGlobals>() == 272);
+const _: () = assert!(mem::size_of::<OrbitSeed>() == 64);
+const _: () = assert!(mem::size_of::<DrawData>() == 176);
+const _: () = assert!(mem::size_of::<DgcMeshDrawCommand>() == 48);
+const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, draw_data_bda) == 16);
+const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, dispatch) == 32);
+const _: () = assert!(mem::size_of::<SceneGlobals>() == 280);
 
 #[inline]
 fn align_up(value: u64, alignment: u64) -> u64 {
@@ -156,117 +146,124 @@ fn render_mode_name(mode: u32) -> &'static str {
     }
 }
 
-/// Builds 37 animated 3D instances across 4 meshletized assets and 2 GPU-switched material shaders:
-/// - Instance 0:       Hero Torus Knot (MaterialX OpenPBR, warm titanium-gold)
-/// - Instances 1..13:  12 Beveled Cubes orbiting in an inner ring (MaterialX OpenPBR, varied finishes)
-/// - Instances 13..21: 8 Holographic Tech Rings (Holo Fragment Shader via `VkIndirectExecutionSetEXT`!)
-/// - Instances 21..37: 16 Geodesic Orbs in an outer constellation (MaterialX OpenPBR, exercises frustum culling)
-fn build_scene_instances(time: f32, out: &mut Vec<InstanceData>) {
-    out.clear();
+/// Deterministic hash in `[0.0, 1.0)` for procedural 16,384-object spiral galaxy layout.
+#[inline]
+fn hash_f32(mut x: u32) -> f32 {
+    x = x.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    x = ((x >> ((x >> 28).wrapping_add(4))) ^ x).wrapping_mul(277_803_737);
+    x = (x >> 22) ^ x;
+    (x as f32) / (u32::MAX as f32)
+}
 
-    // 0: Central Hero Torus Knot
-    let hero_rot = mat4_mul(
-        mat4_rotation_y(time * 0.45),
-        mat4_rotation_x(0.38 + (time * 0.35).sin() * 0.22),
-    );
-    out.push(InstanceData {
-        model: mat4_mul(hero_rot, mat4_scale(1.12)),
-        tint_roughness: [1.05, 0.94, 0.80, 0.72],
-        metal_params: [0.35, 1.15, 0.0, 0.0],
-        mesh_index: 0,
-        shader_index: SHADER_SLOT_OPENPBR,
-        instance_id: 0,
-        _pad: 0,
+/// Generates `count` static `OrbitSeed`s uploaded ONCE to GPU memory; all live orbital kinematics,
+/// frustum culling, and automatic LOD0/LOD1 selection run 100% on the GPU in `cull.comp.slang`!
+fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
+    let mut seeds = Vec::with_capacity(count);
+
+    // 0: Central Hero Torus Knot (LOD0 always, warm titanium-gold MaterialX OpenPBR)
+    seeds.push(OrbitSeed {
+        orbit_params: [0.0, 0.0, 0.0, 0.0],
+        transform_params: [0.0, 1.15, 0.45, 0.28],
+        tint_roughness: [1.05, 0.94, 0.80, 0.70],
+        material_mesh: [0.38, 1.15, 0.0, SHADER_SLOT_OPENPBR as f32],
     });
 
     // 1..=12: Inner orbital ring of 12 Beveled Cubes
     let cube_palette: [[f32; 3]; 6] = [
-        [1.00, 0.50, 0.58], // coral rose
-        [0.32, 0.96, 0.78], // mint emerald
-        [0.42, 0.68, 1.00], // cobalt azure
-        [1.00, 0.82, 0.36], // brushed gold
-        [0.82, 0.56, 1.00], // ultraviolet
-        [0.32, 0.90, 1.00], // cyan chrome
+        [1.00, 0.50, 0.58],
+        [0.32, 0.96, 0.78],
+        [0.42, 0.68, 1.00],
+        [1.00, 0.82, 0.36],
+        [0.82, 0.56, 1.00],
+        [0.32, 0.90, 1.00],
     ];
-    for i in 0..12u32 {
-        let f = i as f32;
-        let angle = (f / 12.0) * TAU + time * 0.28;
-        let radius = 2.25;
-        let y = (angle * 2.0 + time * 0.6).sin() * 0.52;
-        let pos = mat4_translation(angle.cos() * radius, y, angle.sin() * radius);
-        let rot = mat4_mul(
-            mat4_rotation_y(time * 0.75 + f * 0.6),
-            mat4_rotation_x(time * 0.55 + f * 0.9),
-        );
-        let model = mat4_mul(pos, mat4_mul(rot, mat4_scale(0.46)));
-        let c = cube_palette[(i as usize) % cube_palette.len()];
-        out.push(InstanceData {
-            model,
+    for i in 0..12usize {
+        if seeds.len() >= count {
+            break;
+        }
+        let c = cube_palette[i % cube_palette.len()];
+        seeds.push(OrbitSeed {
+            orbit_params: [2.25, 0.28, (i as f32 / 12.0) * TAU, 0.48],
+            transform_params: [0.0, 0.46, 0.75, 0.55],
             tint_roughness: [c[0], c[1], c[2], 0.65 + 0.45 * ((i % 3) as f32 / 2.0)],
-            metal_params: [if i % 2 == 0 { 0.35 } else { -0.25 }, 1.0, 0.0, 0.0],
-            mesh_index: 1,
-            shader_index: SHADER_SLOT_OPENPBR,
-            instance_id: out.len() as u32,
-            _pad: 0,
-        });
-    }
-
-    // 13..=20: 8 Holographic Tech Rings (rendered by `holo.frag.slang` via IndirectExecutionSetEXT slot 3!)
-    let holo_palette: [[f32; 3]; 4] = [
-        [0.20, 0.92, 1.00], // electric cyan
-        [1.00, 0.32, 0.78], // neon magenta
-        [0.38, 1.00, 0.62], // laser mint
-        [1.00, 0.68, 0.22], // plasma amber
-    ];
-    for i in 0..8u32 {
-        let f = i as f32;
-        let angle = (f / 8.0) * TAU - time * 0.36;
-        let radius = 3.05;
-        let y = (angle * 3.0 - time * 0.45).cos() * 0.95;
-        let pos = mat4_translation(angle.cos() * radius, y, angle.sin() * radius);
-        let rot = mat4_mul(
-            mat4_rotation_z(time * 0.9 + f * 0.8),
-            mat4_rotation_x(0.85 + time * 0.6 + f * 0.5),
-        );
-        let model = mat4_mul(pos, mat4_mul(rot, mat4_scale(0.68)));
-        let c = holo_palette[(i as usize) % holo_palette.len()];
-        out.push(InstanceData {
-            model,
-            tint_roughness: [c[0], c[1], c[2], 0.3],
-            metal_params: [0.0, 0.0, 1.0, 0.0],
-            mesh_index: 3,
-            shader_index: SHADER_SLOT_HOLO,
-            instance_id: out.len() as u32,
-            _pad: 0,
-        });
-    }
-
-    // 21..=36: Outer constellation of 16 Geodesic Orbs (exercises GPU compute frustum culling!)
-    for i in 0..16u32 {
-        let f = i as f32;
-        let angle = (f / 16.0) * TAU + time * 0.14;
-        let radius = 4.35 + (f * 1.7).sin() * 0.55;
-        let y = (f * 2.3 + time * 0.3).sin() * 1.65;
-        let pos = mat4_translation(angle.cos() * radius, y, angle.sin() * radius);
-        let rot = mat4_rotation_y(time * 0.4 + f);
-        let scale = 0.52 + 0.18 * (f * 1.3).cos();
-        let model = mat4_mul(pos, mat4_mul(rot, mat4_scale(scale)));
-        let hue = (f / 16.0) * TAU;
-        out.push(InstanceData {
-            model,
-            tint_roughness: [
-                0.72 + 0.28 * hue.cos(),
-                0.72 + 0.28 * (hue + 2.094).cos(),
-                0.78 + 0.22 * (hue + 4.188).cos(),
-                0.45 + 0.55 * ((i % 4) as f32 / 3.0),
+            material_mesh: [
+                if i % 2 == 0 { 0.35 } else { -0.25 },
+                1.0,
+                1.0,
+                SHADER_SLOT_OPENPBR as f32,
             ],
-            metal_params: [if i % 3 == 0 { 0.55 } else { 0.05 }, 0.9, 0.0, 0.0],
-            mesh_index: 2,
-            shader_index: SHADER_SLOT_OPENPBR,
-            instance_id: out.len() as u32,
-            _pad: 0,
         });
     }
+
+    // 13..=20: 8 Holographic Tech Rings in mid orbit
+    let holo_palette: [[f32; 3]; 4] = [
+        [0.20, 0.92, 1.00],
+        [1.00, 0.32, 0.78],
+        [0.38, 1.00, 0.62],
+        [1.00, 0.68, 0.22],
+    ];
+    for i in 0..8usize {
+        if seeds.len() >= count {
+            break;
+        }
+        let c = holo_palette[i % holo_palette.len()];
+        seeds.push(OrbitSeed {
+            orbit_params: [3.05, -0.34, (i as f32 / 8.0) * TAU, 0.85],
+            transform_params: [0.0, 0.66, 0.85, 0.65],
+            tint_roughness: [c[0], c[1], c[2], 0.30],
+            material_mesh: [0.0, 0.0, 3.0, SHADER_SLOT_HOLO as f32],
+        });
+    }
+
+    // 21..count: 4-arm 3D spiral galaxy + halo spanning radius 3.8..42.0!
+    while seeds.len() < count {
+        let idx = seeds.len() as u32;
+        let r0 = hash_f32(idx * 4 + 1);
+        let r1 = hash_f32(idx * 4 + 2);
+        let r2 = hash_f32(idx * 4 + 3);
+        let r3 = hash_f32(idx * 4 + 4);
+
+        let arm = (idx % 4) as f32;
+        // Bias density toward inner-mid rings while reaching out to r=42
+        let radial_t = r0.powf(0.72);
+        let radius = 3.8 + radial_t * 38.0;
+        let spiral_twist = radial_t * 4.8;
+        let scatter = (r1 - 0.5) * (0.55 + radial_t * 0.9);
+        let angle = (arm / 4.0) * TAU + spiral_twist + scatter;
+
+        let orbit_speed = (0.36 / (1.0 + radial_t * 3.5)) * if idx % 7 == 0 { -1.0 } else { 1.0 };
+        let base_y = (r2 - 0.5) * (3.2 + radial_t * 14.0);
+        let vert_amp = 0.25 + r3 * 0.75;
+        let scale = 0.24 + r3 * 0.42;
+
+        // Mix all 4 mesh families; ~20% are glowing Holographic Tech Rings swapped via IndirectExecutionSetEXT!
+        let (family, shader_slot, tint) = if idx % 5 == 0 {
+            let c = holo_palette[(idx as usize) % holo_palette.len()];
+            (3.0, SHADER_SLOT_HOLO as f32, c)
+        } else {
+            let fam = match idx % 3 {
+                0 => 2.0, // Geodesic Orb
+                1 => 1.0, // Beveled Cube
+                _ => 0.0, // Torus Knot
+            };
+            let hue = angle + radial_t * 2.5;
+            let c = [
+                0.68 + 0.32 * hue.cos(),
+                0.68 + 0.32 * (hue + 2.094).cos(),
+                0.76 + 0.24 * (hue + 4.188).cos(),
+            ];
+            (fam, SHADER_SLOT_OPENPBR as f32, c)
+        };
+
+        seeds.push(OrbitSeed {
+            orbit_params: [radius, orbit_speed, angle, vert_amp],
+            transform_params: [base_y, scale, 0.35 + r1 * 0.9, 0.25 + r2 * 0.7],
+            tint_roughness: [tint[0], tint[1], tint[2], 0.42 + r2 * 0.65],
+            material_mesh: [if idx % 3 == 0 { 0.55 } else { 0.05 }, 0.9, family, shader_slot],
+        });
+    }
+
+    seeds
 }
 
 /// Core Vulkan 1.4 device functions loaded directly from the Vulkan 1.4 device table.
@@ -419,9 +416,10 @@ struct HostBdaArena {
     resource_heap: SubBuffer,
     sampler_heap: SubBuffer,
     scene_globals: SubBuffer,
-    instances: SubBuffer,
+    seeds: SubBuffer,
+    draw_count_readback: SubBuffer,
     scene_globals_mapped: *mut SceneGlobals,
-    instances_mapped: *mut InstanceData,
+    draw_count_readback_mapped: *const u32,
 }
 
 /// Single suballocated `DEVICE_LOCAL` BDA arena for GPU-generated indirect execution:
@@ -434,8 +432,11 @@ struct DgcState {
     memory: vk::DeviceMemory,
     out_cmds: SubBuffer,
     draw_count: SubBuffer,
-    preprocess: Option<SubBuffer>,
+    out_draw_data: SubBuffer,
+    preprocess: Vec<(SubBuffer, vk::DeviceMemory)>,
     preprocess_size: vk::DeviceSize,
+    state_pool: vk::CommandPool,
+    state_cmd: vk::CommandBuffer,
 }
 
 struct SceneShaders {
@@ -576,10 +577,11 @@ pub struct VulkanRenderer {
 
     camera: OrbitCamera,
     render_mode: u32,
+    active_instances: u32,
+    last_gpu_visible_draws: u32,
     paused: bool,
     anim_time: f32,
     last_frame_instant: Instant,
-    instances_scratch: Vec<InstanceData>,
 
     timeline_semaphore: vk::Semaphore,
     timeline_counter: u64,
@@ -620,7 +622,16 @@ impl VulkanRenderer {
             gpu.present_wait2.then(|| khr::present_wait2::Device::new(&instance, &device));
         let present_timing_loader =
             gpu.present_timing.then(|| ext::present_timing::Device::new(&instance, &device));
-        let queue = unsafe { device.get_device_queue(gpu.queue_family_index, 0) };
+        let queue_flags = if gpu.internally_synchronized_queues {
+            vk::DeviceQueueCreateFlags::INTERNALLY_SYNCHRONIZED_KHR
+        } else {
+            vk::DeviceQueueCreateFlags::empty()
+        };
+        let queue_info2 = vk::DeviceQueueInfo2::default()
+            .flags(queue_flags)
+            .queue_family_index(gpu.queue_family_index)
+            .queue_index(0);
+        let queue = unsafe { device.get_device_queue2(&queue_info2) };
         obs.set_object_name(queue, c"Main Graphics+Compute Queue");
 
         let preferred_initial_mode = if gpu.fifo_latest_ready {
@@ -698,7 +709,8 @@ impl VulkanRenderer {
         obs.set_object_name(host_arena.resource_heap.buffer, c"Image-Only ResourceHeapEXT");
         obs.set_object_name(host_arena.sampler_heap.buffer, c"SamplerHeapEXT");
         obs.set_object_name(host_arena.scene_globals.buffer, c"Per-Frame SceneGlobals (Raw BDA)");
-        obs.set_object_name(host_arena.instances.buffer, c"Per-Frame InstanceData[] (Raw BDA)");
+        obs.set_object_name(host_arena.seeds.buffer, c"Static 16K OrbitSeed[] (GPU Kinematics BDA)");
+        obs.set_object_name(host_arena.draw_count_readback.buffer, c"Async 1-Frame-Delayed Draw Count Readback");
 
         let shaders = create_or_load_scene_shaders(
             &instance,
@@ -716,28 +728,24 @@ impl VulkanRenderer {
             &instance,
             gpu.physical_device,
             &device,
+            &shader_object,
             &dgc,
+            gpu.queue_family_index,
             &shaders,
             gpu.memory_priority,
         )?;
         obs.set_object_name(dgc_state.out_cmds.buffer, c"GPU-Written DGC Indirect Command Stream");
         obs.set_object_name(dgc_state.draw_count.buffer, c"GPU-Written DGC Sequence Count");
-        if let Some(ref pp) = dgc_state.preprocess {
-            obs.set_object_name(pp.buffer, c"DGC Preprocess Scratch Buffer");
+        for (i, (pp, _)) in dgc_state.preprocess.iter().enumerate() {
+            if let Ok(name) = CString::new(format!("DGC Preprocess Buffer [{i}]")) {
+                obs.set_object_name(pp.buffer, &name);
+            }
         }
 
         let timeline_semaphore = create_timeline_semaphore(&device)?;
         obs.set_object_name(timeline_semaphore, c"Frame Pacing Timeline Semaphore");
 
         let frames = create_frame_slots(&device, gpu.queue_family_index, &obs)?;
-
-        let mut instances_scratch = Vec::with_capacity(MAX_INSTANCES);
-        build_scene_instances(0.0, &mut instances_scratch);
-        let scene_instance_count = instances_scratch.len();
-        let scene_instance_meshlets: u32 = instances_scratch
-            .iter()
-            .map(|inst| scene_geom.assets[inst.mesh_index as usize].meshlet_count)
-            .sum();
 
         let vram = obs.query_vram_budget(&instance, gpu.physical_device);
         tracing::info!(
@@ -751,17 +759,17 @@ impl VulkanRenderer {
                 .display_refresh_hz
                 .map(|hz| format!("{hz:.2}"))
                 .unwrap_or_else(|| "n/a".into()),
-            mesh_assets = scene_geom.assets.len(),
+            mesh_lods = scene_geom.assets.len(),
             unique_meshlets = scene_geom.meshlets.len(),
             unique_triangles = scene_geom.total_triangles,
-            scene_instances = scene_instance_count,
-            scene_meshlets = scene_instance_meshlets,
+            active_instances = DEFAULT_INSTANCES,
+            max_instances = MAX_INSTANCES,
             exec_set_shaders = EXEC_SET_MAX_SHADERS,
             dgc_preprocess_bytes = dgc_state.preprocess_size,
             device_allocs = 4u32,
             vram_used_mb = vram.map(|v| format!("{:.1}", v.used_mb)).unwrap_or_else(|| "n/a".into()),
             vram_budget_mb = vram.map(|v| format!("{:.0}", v.budget_mb)).unwrap_or_else(|| "n/a".into()),
-            "Neonataku Vulkan 1.4 GPU-Driven Engine initialized [Drag=Orbit | Scroll=Zoom | M=Mode | Space=Pause | R=Reset | V=Sync]"
+            "Neonataku Vulkan 1.4 100% GPU-Driven Engine initialized [1/2/3/4=256..16K Objects | Drag=Orbit | Scroll=Zoom | M=Mode | Space=Pause | V=Sync]"
         );
 
         Ok(Self {
@@ -801,10 +809,11 @@ impl VulkanRenderer {
             dgc_state,
             camera: OrbitCamera::new(),
             render_mode: 0,
+            active_instances: DEFAULT_INSTANCES,
+            last_gpu_visible_draws: 0,
             paused: false,
             anim_time: 0.0,
             last_frame_instant: Instant::now(),
-            instances_scratch,
             timeline_semaphore,
             timeline_counter: 0,
             frames,
@@ -842,6 +851,14 @@ impl VulkanRenderer {
     pub fn reset_camera(&mut self) {
         self.camera.reset();
         tracing::info!("Orbit camera reset");
+    }
+
+    pub fn set_instance_count(&mut self, count: u32) {
+        self.active_instances = count.clamp(1, MAX_INSTANCES as u32);
+        tracing::info!(
+            active_instances = self.active_instances,
+            "Switched GPU-driven instance count (O(1) CPU cost — zero CPU loops!)"
+        );
     }
 
     pub fn mark_resized(&mut self, width: u32, height: u32) {
@@ -950,9 +967,12 @@ impl VulkanRenderer {
                 let wait_info = vk::SemaphoreWaitInfo::default()
                     .semaphores(&wait_sems)
                     .values(&wait_values);
-                if let Err(e) = self.device.wait_semaphores(&wait_info, u64::MAX) {
+                if let Err(e) = self.device.wait_semaphores(&wait_info, 2_000_000_000) {
                     self.obs.report_fault_if_device_lost(e);
-                    return Err(format!("wait_semaphores failed: {e:?}"));
+                    return Err(format!(
+                        "wait_semaphores(slot={slot_idx}, val={}) failed: {e:?}",
+                        slot.timeline_value
+                    ));
                 }
 
                 if slot.has_timestamps {
@@ -975,6 +995,9 @@ impl VulkanRenderer {
                         ));
                     }
                     slot.has_timestamps = false;
+                    // Read back this completed slot's GPU-written visible draw count (1-frame-delayed, ZERO stall!).
+                    self.last_gpu_visible_draws =
+                        ptr::read(self.host_arena.draw_count_readback_mapped.add(slot_idx * 4));
                 }
             }
             if slot.present_fence_in_use {
@@ -1006,12 +1029,17 @@ impl VulkanRenderer {
         let (image_index, acquire_suboptimal) = match unsafe {
             self.swapchain_loader.acquire_next_image(
                 self.swapchain.handle,
-                u64::MAX,
+                2_000_000_000,
                 acquire_semaphore,
                 vk::Fence::null(),
             )
         } {
             Ok(pair) => pair,
+            Err(vk::Result::TIMEOUT) => {
+                tracing::warn!("acquire_next_image timed out; recreating swapchain");
+                self.recreate_swapchain(inner.width, inner.height, "acquire_timeout")?;
+                return Ok(());
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.recreate_swapchain(inner.width, inner.height, "acquire_out_of_date")?;
                 return Ok(());
@@ -1028,7 +1056,7 @@ impl VulkanRenderer {
             .ensure_view(&self.device, image_index as usize)?;
         let extent = self.swapchain.extent;
 
-        // 3. Advance scene time & upload InstanceData[] + SceneGlobals into persistently mapped HostBdaArena.
+        // 3. Advance scene time & upload ONLY 272 B SceneGlobals (O(1) CPU work for 256..16,384 objects!).
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_instant).as_secs_f32().min(0.1);
         self.last_frame_instant = now;
@@ -1039,13 +1067,8 @@ impl VulkanRenderer {
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
         let (view_proj, cam_pos) = self.camera.view_proj(aspect);
         let frustum_planes = extract_frustum_planes_reverse_z(view_proj);
+        let instance_count = self.active_instances;
 
-        build_scene_instances(self.anim_time, &mut self.instances_scratch);
-        let instance_count = self.instances_scratch.len() as u32;
-
-        let slot_instances_offset = slot_idx * MAX_INSTANCES;
-        let slot_instances_bda = self.host_arena.instances.device_address
-            + (slot_instances_offset * mem::size_of::<InstanceData>()) as u64;
         let slot_globals_bda = self.host_arena.scene_globals.device_address
             + (slot_idx * mem::size_of::<SceneGlobals>()) as u64;
         let slot_dgc_cmds_bda = self.dgc_state.out_cmds.device_address
@@ -1062,10 +1085,12 @@ impl VulkanRenderer {
             view_proj,
             frustum_planes,
             camera_pos_time: [cam_pos[0], cam_pos[1], cam_pos[2], self.anim_time],
-            instances_bda: slot_instances_bda,
+            instances_bda: self.host_arena.seeds.device_address,
             meshes_bda: self.host_arena.mesh_assets.device_address,
             out_cmds_bda: slot_dgc_cmds_bda,
             out_draw_count_bda: slot_draw_count_bda,
+            out_draw_data_bda: self.dgc_state.out_draw_data.device_address
+                + (slot_idx * MAX_INSTANCES * mem::size_of::<DrawData>()) as u64,
             vertices_bda: self.host_arena.vertices.device_address,
             meshlets_bda: self.host_arena.meshlets.device_address,
             meshlet_verts_bda: self.host_arena.meshlet_verts.device_address,
@@ -1081,11 +1106,6 @@ impl VulkanRenderer {
         };
 
         unsafe {
-            ptr::copy_nonoverlapping(
-                self.instances_scratch.as_ptr(),
-                self.host_arena.instances_mapped.add(slot_instances_offset),
-                self.instances_scratch.len(),
-            );
             ptr::write(self.host_arena.scene_globals_mapped.add(slot_idx), globals);
         }
 
@@ -1124,6 +1144,8 @@ impl VulkanRenderer {
                 slot_dgc_cmds_bda,
                 slot_draw_count_offset,
                 slot_draw_count_bda,
+                self.host_arena.draw_count_readback.buffer,
+                slot_idx,
                 instance_count,
                 timestamp_pool,
                 true,
@@ -1261,9 +1283,15 @@ impl VulkanRenderer {
                 .obs
                 .query_vram_budget(&self.instance, self.physical_device);
 
+            let culled_pct = if self.active_instances > 0 {
+                (1.0 - (self.last_gpu_visible_draws as f64 / self.active_instances as f64)) * 100.0
+            } else {
+                0.0
+            };
             tracing::info!(
                 mode = ?self.swapchain.present_mode,
                 shading = render_mode_name(self.render_mode),
+                gpu_draws = format_args!("{}/{} ({:.0}% culled)", self.last_gpu_visible_draws, self.active_instances, culled_pct),
                 fps = format_args!("{:.1}", summary.fps),
                 cpu_frame_ms = format_args!("{:.3}", summary.frame_ms),
                 gpu_cull_us = format_args!("{:.1}", summary.avg_gpu_cull_us),
@@ -1302,9 +1330,11 @@ impl VulkanRenderer {
                 .map(|v| format!(" | VRAM {:.0}/{:.0} MiB", v.used_mb, v.budget_mb))
                 .unwrap_or_default();
             window.set_title(&format!(
-                "Neonataku [{:?}] | {} | {:.0} FPS | Cull {:.1} us + Render {:.1} us{} | [M] Mode [Space] Pause [V] Sync",
+                "Neonataku [{:?}] | {}/{} Draws ({:.0}% GPU-Culled) | {:.0} FPS | Cull {:.1} us + Render {:.1} us{} | [1-4] 256..16K [M] Mode",
                 self.swapchain.present_mode,
-                render_mode_name(self.render_mode),
+                self.last_gpu_visible_draws,
+                self.active_instances,
+                culled_pct,
                 summary.fps,
                 summary.avg_gpu_cull_us,
                 summary.avg_gpu_render_us,
@@ -1472,7 +1502,16 @@ pub fn run_headless_verify() -> Result<(), String> {
         gpu.memory_budget,
         gpu.device_fault_khr,
     );
-    let queue = unsafe { device.get_device_queue(gpu.queue_family_index, 0) };
+    let queue_flags = if gpu.internally_synchronized_queues {
+        vk::DeviceQueueCreateFlags::INTERNALLY_SYNCHRONIZED_KHR
+    } else {
+        vk::DeviceQueueCreateFlags::empty()
+    };
+    let queue_info2 = vk::DeviceQueueInfo2::default()
+        .flags(queue_flags)
+        .queue_family_index(gpu.queue_family_index)
+        .queue_index(0);
+    let queue = unsafe { device.get_device_queue2(&queue_info2) };
     obs.set_object_name(queue, c"Headless Verify Queue");
 
     let depth = create_depth_target(
@@ -1513,7 +1552,9 @@ pub fn run_headless_verify() -> Result<(), String> {
         &instance,
         gpu.physical_device,
         &device,
+        &shader_object,
         &dgc,
+        gpu.queue_family_index,
         &shaders,
         gpu.memory_priority,
     )?;
@@ -1630,12 +1671,11 @@ pub fn run_headless_verify() -> Result<(), String> {
     let camera = OrbitCamera::new();
     let (view_proj, cam_pos) = camera.view_proj(1.0);
     let frustum_planes = extract_frustum_planes_reverse_z(view_proj);
-    let mut instances = Vec::with_capacity(MAX_INSTANCES);
-    build_scene_instances(0.6, &mut instances);
-    let instance_count = instances.len() as u32;
+    let instance_count = DEFAULT_INSTANCES;
 
     let run_pass = |slot: usize,
                     render_mode: u32,
+                    count: u32,
                     tl_val: u64|
      -> Result<(Vec<u8>, [u64; 3], u64, u32, DgcMeshDrawCommand), String> {
         let forced_shader_idx = if render_mode == 0 {
@@ -1643,22 +1683,22 @@ pub fn run_headless_verify() -> Result<(), String> {
         } else {
             SHADER_SLOT_DEBUG
         };
-        let slot_inst_off = slot * MAX_INSTANCES;
         let globals = SceneGlobals {
             view_proj,
             frustum_planes,
             camera_pos_time: [cam_pos[0], cam_pos[1], cam_pos[2], 0.6],
-            instances_bda: host_arena.instances.device_address
-                + (slot_inst_off * mem::size_of::<InstanceData>()) as u64,
+            instances_bda: host_arena.seeds.device_address,
             meshes_bda: host_arena.mesh_assets.device_address,
             out_cmds_bda: dgc_state.out_cmds.device_address
                 + (slot * MAX_INSTANCES * mem::size_of::<DgcMeshDrawCommand>()) as u64,
             out_draw_count_bda: dgc_state.draw_count.device_address + (slot * 16) as u64,
+            out_draw_data_bda: dgc_state.out_draw_data.device_address
+                + (slot * MAX_INSTANCES * mem::size_of::<DrawData>()) as u64,
             vertices_bda: host_arena.vertices.device_address,
             meshlets_bda: host_arena.meshlets.device_address,
             meshlet_verts_bda: host_arena.meshlet_verts.device_address,
             meshlet_tris_bda: host_arena.meshlet_tris.device_address,
-            instance_count,
+            instance_count: count,
             forced_shader_idx,
             debug_mode: render_mode,
             albedo_desc_idx: heaps.albedo_desc_idx,
@@ -1668,11 +1708,6 @@ pub fn run_headless_verify() -> Result<(), String> {
             _pad0: 0,
         };
         unsafe {
-            ptr::copy_nonoverlapping(
-                instances.as_ptr(),
-                host_arena.instances_mapped.add(slot_inst_off),
-                instances.len(),
-            );
             ptr::write(host_arena.scene_globals_mapped.add(slot), globals);
         }
 
@@ -1707,7 +1742,9 @@ pub fn run_headless_verify() -> Result<(), String> {
                 globals.out_cmds_bda,
                 (slot * 16) as vk::DeviceSize,
                 globals.out_draw_count_bda,
-                instance_count,
+                host_arena.draw_count_readback.buffer,
+                slot,
+                count,
                 timestamp_pool,
                 false,
             );
@@ -1773,7 +1810,10 @@ pub fn run_headless_verify() -> Result<(), String> {
                         .values(&wait_vals),
                     u64::MAX,
                 )
-                .map_err(|e| format!("wait_semaphores failed: {e:?}"))?;
+                .map_err(|e| {
+                    obs.report_fault_if_device_lost(e);
+                    format!("wait_semaphores failed: {e:?}")
+                })?;
             qpc
         };
 
@@ -1820,24 +1860,28 @@ pub fn run_headless_verify() -> Result<(), String> {
         Ok((pixels, raw_ts, submit_qpc, gpu_draw_count, first_cmd))
     };
 
-    // Pass 1: Multi-Material OpenPBR + Holo (GPU IndirectExecutionSetEXT switching slots 2 & 3!)
-    let (pbr_pixels, pbr_ts, pbr_qpc, gpu_draw_count, first_cmd) = run_pass(0, 0, 1)?;
+    // Pass 1: Multi-Material OpenPBR + Holo at 4,096 instances
+    let (pbr_pixels, pbr_ts, pbr_qpc, gpu_draw_count, first_cmd) =
+        run_pass(0, 0, instance_count, 1)?;
     let timing = obs.compute_split_timing(pbr_ts[0], pbr_ts[1], pbr_ts[2], pbr_qpc);
 
-    // Pass 2: Meshlet Cluster Inspector (GPU IndirectExecutionSetEXT switching all draws to slot 4!)
-    let (dbg_pixels, _dbg_ts, _dbg_qpc, dbg_draw_count, dbg_first_cmd) = run_pass(1, 1, 2)?;
+    // Pass 2: Meshlet Cluster Inspector at 4,096 instances (GPU IndirectExecutionSetEXT -> slot 4)
+    let (dbg_pixels, _dbg_ts, _dbg_qpc, dbg_draw_count, dbg_first_cmd) =
+        run_pass(1, 1, instance_count, 2)?;
+
+    // Pass 3: Full 16,384-instance stress test!
+    let (_stress_pixels, stress_ts, stress_qpc, stress_draws, _stress_cmd) =
+        run_pass(0, 0, MAX_INSTANCES as u32, 3)?;
+    let stress_timing =
+        obs.compute_split_timing(stress_ts[0], stress_ts[1], stress_ts[2], stress_qpc);
 
     let vram = obs.query_vram_budget(&instance, gpu.physical_device);
 
-    let sample = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
-        let idx = ((y * WIDTH + x) * 4) as usize;
-        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
-    };
-    let bg_corner = sample(&pbr_pixels, 4, 4);
-    let non_bg_pbr = pbr_pixels
+    let bg_pixels = pbr_pixels
         .chunks_exact(4)
-        .filter(|px| px[0] > 18 || px[1] > 18 || px[2] > 26)
+        .filter(|px| px[0] <= 18 && px[1] <= 18 && px[2] <= 26)
         .count();
+    let non_bg_pbr = pbr_pixels.len() / 4 - bg_pixels;
     let diff_pbr_vs_debug = pbr_pixels
         .chunks_exact(4)
         .zip(dbg_pixels.chunks_exact(4))
@@ -1872,6 +1916,9 @@ pub fn run_headless_verify() -> Result<(), String> {
         gpu = %gpu.name,
         instances = instance_count,
         gpu_visible_draws = gpu_draw_count,
+        stress_16k_draws = stress_draws,
+        stress_16k_cull_us = format_args!("{:.2}", stress_timing.gpu_cull_us),
+        stress_16k_render_us = format_args!("{:.2}", stress_timing.gpu_render_us),
         first_frag_slot = first_cmd.frag_shader_idx,
         dbg_frag_slot = dbg_first_cmd.frag_shader_idx,
         unique_meshlets = scene_geom.meshlets.len(),
@@ -1886,10 +1933,10 @@ pub fn run_headless_verify() -> Result<(), String> {
         vram_used_mb = vram
             .map(|v| format!("{:.1}", v.used_mb))
             .unwrap_or_else(|| "n/a".into()),
-        ?bg_corner,
+        bg_pixels,
         lit_pixels = non_bg_pbr,
         pbr_vs_meshlet_diff_pixels = diff_pbr_vs_debug,
-        "GPU Verify PASSED (Compute Cull + DGC sequence_count_address + IndirectExecutionSetEXT + Mesh Shaders + OpenPBR)"
+        "GPU Verify PASSED (Compute Cull + DGC Explicit Preprocess + sequence_count_address + IndirectExecutionSetEXT + Mesh Shaders + OpenPBR)"
     );
 
     if gpu_draw_count == 0 || gpu_draw_count > instance_count || dbg_draw_count != gpu_draw_count {
@@ -1898,8 +1945,8 @@ pub fn run_headless_verify() -> Result<(), String> {
         ));
     }
 
-    if bg_corner[0] > 18 || bg_corner[1] > 18 || bg_corner[2] > 26 {
-        return Err(format!("Unexpected corner background pixel: {bg_corner:?}"));
+    if bg_pixels < 1_000 {
+        return Err(format!("Expected clear background pixels, got only {bg_pixels}"));
     }
     if non_bg_pbr < 5_000 {
         return Err(format!(
@@ -1939,6 +1986,8 @@ unsafe fn record_gpu_driven_scene(
     dgc_cmds_bda: vk::DeviceAddress,
     draw_count_offset: vk::DeviceSize,
     draw_count_bda: vk::DeviceAddress,
+    draw_count_readback_buf: vk::Buffer,
+    slot_idx: usize,
     instance_count: u32,
     timestamp_pool: vk::QueryPool,
     transition_to_present: bool,
@@ -1970,9 +2019,7 @@ unsafe fn record_gpu_driven_scene(
             .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .dst_access_mask(
-                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            )];
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
         device.cmd_pipeline_barrier2(
             cmd,
             &vk::DependencyInfo::default().memory_barriers(&fill_barrier),
@@ -1981,7 +2028,7 @@ unsafe fn record_gpu_driven_scene(
         shader_object.cmd_bind_shaders(cmd, &[vk::ShaderStageFlags::COMPUTE], &[shaders.cull]);
         let cull_pc = CullPushConstants {
             globals_bda,
-            _pad: 0,
+            globals_bda_copy: globals_bda,
         };
         let push_data_info = vk::PushDataInfoEXT::default()
             .offset(0)
@@ -1999,17 +2046,62 @@ unsafe fn record_gpu_driven_scene(
     }
     obs.cmd_end_label(cmd);
 
-    // --- Pass 2: Single DGC Multi-Material Mesh-Shader Render Pass ---
-    obs.cmd_begin_label(cmd, c"DGC Mesh-Shader OpenPBR Pass", [0.22, 0.72, 1.0, 1.0]);
-    let dgc_mem_barriers = [vk::MemoryBarrier2::default()
+    // --- Pass 2: Explicit DGC Preprocessing (outside render pass) + Single-Call Mesh-Shader Pass ---
+    obs.cmd_begin_label(cmd, c"DGC Explicit Preprocess + Render", [0.22, 0.72, 1.0, 1.0]);
+    let preprocess_addr = dgc_state
+        .preprocess
+        .get(slot_idx)
+        .map(|(p, _)| p.device_address)
+        .unwrap_or(0);
+    let gen_info = vk::GeneratedCommandsInfoEXT::default()
+        .shader_stages(
+            vk::ShaderStageFlags::TASK_EXT
+                | vk::ShaderStageFlags::MESH_EXT
+                | vk::ShaderStageFlags::FRAGMENT,
+        )
+        .indirect_execution_set(dgc_state.execution_set)
+        .indirect_commands_layout(dgc_state.layout)
+        .indirect_address(dgc_cmds_bda)
+        .indirect_address_size(
+            (MAX_INSTANCES * mem::size_of::<DgcMeshDrawCommand>()) as vk::DeviceSize,
+        )
+        .preprocess_address(preprocess_addr)
+        .preprocess_size(dgc_state.preprocess_size)
+        .sequence_count_address(draw_count_bda)
+        .max_sequence_count(instance_count)
+        .max_draw_count(1);
+
+    let cull_to_preprocess = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
         .dst_stage_mask(
             vk::PipelineStageFlags2::COMMAND_PREPROCESS_EXT
-                | vk::PipelineStageFlags2::DRAW_INDIRECT,
+                | vk::PipelineStageFlags2::TASK_SHADER_EXT
+                | vk::PipelineStageFlags2::MESH_SHADER_EXT
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::TRANSFER,
         )
         .dst_access_mask(
-            vk::AccessFlags2::COMMAND_PREPROCESS_READ_EXT | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+            vk::AccessFlags2::COMMAND_PREPROCESS_READ_EXT
+                | vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::TRANSFER_READ,
+        )];
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&cull_to_preprocess),
+        );
+        (dgc.fp().cmd_preprocess_generated_commands_ext)(cmd, &gen_info, dgc_state.state_cmd);
+    }
+
+    let dgc_mem_barriers = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMMAND_PREPROCESS_EXT)
+        .src_access_mask(vk::AccessFlags2::COMMAND_PREPROCESS_WRITE_EXT)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMMAND_PREPROCESS_EXT,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::COMMAND_PREPROCESS_READ_EXT,
         )];
     let img_barriers = [
         vk::ImageMemoryBarrier2::default()
@@ -2139,31 +2231,8 @@ unsafe fn record_gpu_driven_scene(
         shader_object.cmd_set_color_blend_equation(cmd, 0, &[vk::ColorBlendEquationEXT::default()]);
         shader_object.cmd_set_color_write_mask(cmd, 0, &[vk::ColorComponentFlags::RGBA]);
 
-        // Execute ALL surviving GPU-culled instances in ONE call, switching Fragment Shader Objects
-        // mid-stream via `VkIndirectExecutionSetEXT` and reading GPU draw count from `sequence_count_address`!
-        let preprocess_addr = dgc_state
-            .preprocess
-            .as_ref()
-            .map(|p| p.device_address)
-            .unwrap_or(0);
-        let gen_info = vk::GeneratedCommandsInfoEXT::default()
-            .shader_stages(
-                vk::ShaderStageFlags::TASK_EXT
-                    | vk::ShaderStageFlags::MESH_EXT
-                    | vk::ShaderStageFlags::FRAGMENT,
-            )
-            .indirect_execution_set(dgc_state.execution_set)
-            .indirect_commands_layout(dgc_state.layout)
-            .indirect_address(dgc_cmds_bda)
-            .indirect_address_size(
-                (MAX_INSTANCES * mem::size_of::<DgcMeshDrawCommand>()) as vk::DeviceSize,
-            )
-            .preprocess_address(preprocess_addr)
-            .preprocess_size(dgc_state.preprocess_size)
-            .sequence_count_address(draw_count_bda)
-            .max_sequence_count(MAX_INSTANCES as u32)
-            .max_draw_count(MAX_INSTANCES as u32);
-        (dgc.fp().cmd_execute_generated_commands_ext)(cmd, vk::FALSE, &gen_info);
+        // Execute ALL surviving GPU-culled instances in ONE call (already preprocessed above!).
+        (dgc.fp().cmd_execute_generated_commands_ext)(cmd, vk::TRUE, &gen_info);
 
         device.cmd_end_rendering(cmd);
 
@@ -2172,6 +2241,18 @@ unsafe fn record_gpu_driven_scene(
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             timestamp_pool,
             2,
+        );
+
+        // Copy 4-byte GPU-written draw count to host-visible readback slot (read 1 frame later, ZERO stall!).
+        device.cmd_copy_buffer(
+            cmd,
+            dgc_state.draw_count.buffer,
+            draw_count_readback_buf,
+            &[vk::BufferCopy {
+                src_offset: draw_count_offset,
+                dst_offset: draw_count_offset,
+                size: 4,
+            }],
         );
     }
     obs.cmd_end_label(cmd);
@@ -2353,10 +2434,22 @@ fn create_instance(
         .engine_version(vk::make_api_version(0, 0, 6, 0))
         .api_version(vk::API_VERSION_1_4);
 
-    let create_info = vk::InstanceCreateInfo::default()
+    let mut create_info = vk::InstanceCreateInfo::default()
         .application_info(&app_info)
         .enabled_layer_names(&layers)
         .enabled_extension_names(&extensions);
+
+    let validation_enables = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+    let mut validation_features =
+        vk::ValidationFeaturesEXT::default().enabled_validation_features(&validation_enables);
+    if !layers.is_empty() && has_ext(ext::validation_features::NAME) {
+        extensions.push(ext::validation_features::NAME.as_ptr());
+        create_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_layer_names(&layers)
+            .enabled_extension_names(&extensions)
+            .push_next(&mut validation_features);
+    }
 
     let instance = unsafe { entry.create_instance(&create_info, None) }
         .map_err(|e| format!("create_instance failed: {e:?}"))?;
@@ -3400,10 +3493,11 @@ fn create_host_bda_arena_and_heaps(
     let meshlet_vert_bytes: &[u8] = bytemuck::cast_slice(&scene_geom.meshlet_vertices);
     let meshlet_tri_bytes: &[u8] = &scene_geom.meshlet_triangles;
     let mesh_asset_bytes: &[u8] = bytemuck::cast_slice(&scene_geom.assets);
+    let seeds = generate_galaxy_seeds(MAX_INSTANCES);
+    let seeds_bytes: &[u8] = bytemuck::cast_slice(&seeds);
 
     let scene_globals_bytes = (FRAMES_IN_FLIGHT * mem::size_of::<SceneGlobals>()) as vk::DeviceSize;
-    let instances_bytes =
-        (FRAMES_IN_FLIGHT * MAX_INSTANCES * mem::size_of::<InstanceData>()) as vk::DeviceSize;
+    let draw_count_rb_bytes = (FRAMES_IN_FLIGHT * 16) as vk::DeviceSize;
 
     let bda_storage =
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -3419,11 +3513,15 @@ fn create_host_bda_arena_and_heaps(
         (resource_heap_size + res_heap_align, bda_heap),            // 5: resource_heap
         (sampler_heap_size + samp_heap_align, bda_heap),            // 6: sampler_heap
         (scene_globals_bytes, bda_storage),                         // 7: scene_globals
-        (instances_bytes, bda_storage),                             // 8: instances
+        (seeds_bytes.len() as vk::DeviceSize, bda_storage),         // 8: static 16K OrbitSeed[]
+        (
+            draw_count_rb_bytes,
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        ), // 9: async 1-frame-delayed draw count readback
     ];
 
-    let mut buffers = [vk::Buffer::null(); 9];
-    let mut mem_offsets = [0u64; 9];
+    let mut buffers = [vk::Buffer::null(); 10];
+    let mut mem_offsets = [0u64; 10];
     let mut total_size = 0u64;
     let mut common_type_bits = u32::MAX;
 
@@ -3480,8 +3578,8 @@ fn create_host_bda_arena_and_heaps(
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }
         .map_err(|e| format!("allocate_memory(host_bda_arena) failed: {e:?}"))?;
 
-    let mut bdas = [0u64; 9];
-    for i in 0..9 {
+    let mut bdas = [0u64; 10];
+    for i in 0..10 {
         unsafe { device.bind_buffer_memory(buffers[i], memory, mem_offsets[i]) }
             .map_err(|e| format!("bind_buffer_memory(host_arena[{i}]) failed: {e:?}"))?;
         bdas[i] = unsafe {
@@ -3500,7 +3598,7 @@ fn create_host_bda_arena_and_heaps(
         size: sampler_heap_size,
     };
 
-    let (scene_globals_mapped, instances_mapped) = unsafe {
+    let (scene_globals_mapped, draw_count_readback_mapped) = unsafe {
         let arena_ptr = v14_fn.map_memory2(device, memory, 0, total_size)? as *mut u8;
 
         ptr::copy_nonoverlapping(
@@ -3527,6 +3625,11 @@ fn create_host_bda_arena_and_heaps(
             mesh_asset_bytes.as_ptr(),
             arena_ptr.add(mem_offsets[4] as usize),
             mesh_asset_bytes.len(),
+        );
+        ptr::copy_nonoverlapping(
+            seeds_bytes.as_ptr(),
+            arena_ptr.add(mem_offsets[8] as usize),
+            seeds_bytes.len(),
         );
 
         let res_ptr = arena_ptr.add((mem_offsets[5] + res_base_pad) as usize);
@@ -3635,7 +3738,7 @@ fn create_host_bda_arena_and_heaps(
 
         (
             arena_ptr.add(mem_offsets[7] as usize).cast::<SceneGlobals>(),
-            arena_ptr.add(mem_offsets[8] as usize).cast::<InstanceData>(),
+            arena_ptr.add(mem_offsets[9] as usize).cast::<u32>(),
         )
     };
 
@@ -3673,12 +3776,16 @@ fn create_host_bda_arena_and_heaps(
             buffer: buffers[7],
             device_address: bdas[7],
         },
-        instances: SubBuffer {
+        seeds: SubBuffer {
             buffer: buffers[8],
             device_address: bdas[8],
         },
+        draw_count_readback: SubBuffer {
+            buffer: buffers[9],
+            device_address: bdas[9],
+        },
         scene_globals_mapped,
-        instances_mapped,
+        draw_count_readback_mapped,
     };
     let heaps = DescriptorHeaps {
         resource_bind_range,
@@ -3702,7 +3809,8 @@ unsafe fn destroy_host_bda_arena(
 ) {
     unsafe {
         let _ = v14_fn.unmap_memory2(device, arena.memory);
-        device.destroy_buffer(arena.instances.buffer, None);
+        device.destroy_buffer(arena.draw_count_readback.buffer, None);
+        device.destroy_buffer(arena.seeds.buffer, None);
         device.destroy_buffer(arena.scene_globals.buffer, None);
         device.destroy_buffer(arena.sampler_heap.buffer, None);
         device.destroy_buffer(arena.resource_heap.buffer, None);
@@ -3719,11 +3827,14 @@ unsafe fn destroy_host_bda_arena(
 /// 1. `VkIndirectExecutionSetEXT` (`SHADER_OBJECTS`) with `[task, mesh, frag_openpbr, frag_holo, frag_debug]`
 /// 2. `VkIndirectCommandsLayoutEXT` with `[EXECUTION_SET(FRAGMENT), PUSH_DATA(240B), DRAW_MESH_TASKS]`
 /// 3. One suballocated `DEVICE_LOCAL` BDA arena holding `out_cmds`, `draw_count`, and `preprocess`
+#[allow(clippy::too_many_arguments)]
 fn create_dgc_state(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     device: &Device,
+    shader_object: &ext::shader_object::Device,
     dgc: &ext::device_generated_commands::Device,
+    queue_family_index: u32,
     shaders: &SceneShaders,
     memory_priority_enabled: bool,
 ) -> Result<DgcState, String> {
@@ -3776,11 +3887,14 @@ fn create_dgc_state(
     let exec_token = vk::IndirectCommandsExecutionSetTokenEXT::default()
         .ty(vk::IndirectExecutionSetInfoTypeEXT::SHADER_OBJECTS)
         .shader_stages(draw_stages);
+    // Per VUID-VkIndirectCommandsLayoutTokenEXT-type-11333:
+    // PUSH_DATA updateRange.stageFlags MUST be VK_SHADER_STAGE_ALL.
+    // Ultra-lean 16-byte BDA pair (DrawData*, SceneGlobals*) instead of 240 B inline constants!
     let push_data_token = vk::IndirectCommandsPushConstantTokenEXT::default().update_range(
         vk::PushConstantRange {
-            stage_flags: draw_stages,
+            stage_flags: vk::ShaderStageFlags::ALL,
             offset: 0,
-            size: mem::size_of::<DrawPushConstants>() as u32,
+            size: 16,
         },
     );
     let tokens = [
@@ -3792,7 +3906,7 @@ fn create_dgc_state(
             }),
         vk::IndirectCommandsLayoutTokenEXT::default()
             .ty(vk::IndirectCommandsTokenTypeEXT::PUSH_DATA)
-            .offset(mem::offset_of!(DgcMeshDrawCommand, push_data) as u32)
+            .offset(mem::offset_of!(DgcMeshDrawCommand, draw_data_bda) as u32)
             .data(vk::IndirectCommandsTokenDataEXT {
                 p_push_constant: &push_data_token,
             }),
@@ -3802,7 +3916,7 @@ fn create_dgc_state(
     ];
 
     let layout_info = vk::IndirectCommandsLayoutCreateInfoEXT::default()
-        .flags(vk::IndirectCommandsLayoutUsageFlagsEXT::empty())
+        .flags(vk::IndirectCommandsLayoutUsageFlagsEXT::EXPLICIT_PREPROCESS)
         .shader_stages(draw_stages)
         .indirect_stride(mem::size_of::<DgcMeshDrawCommand>() as u32)
         .pipeline_layout(vk::PipelineLayout::null())
@@ -3828,7 +3942,7 @@ fn create_dgc_state(
         .indirect_execution_set(execution_set)
         .indirect_commands_layout(layout)
         .max_sequence_count(MAX_INSTANCES as u32)
-        .max_draw_count(MAX_INSTANCES as u32);
+        .max_draw_count(1);
     let mut mem_reqs2 = vk::MemoryRequirements2::default();
     unsafe {
         (dgc.fp().get_generated_commands_memory_requirements_ext)(
@@ -3844,6 +3958,8 @@ fn create_dgc_state(
     let out_cmds_size =
         (FRAMES_IN_FLIGHT * MAX_INSTANCES * mem::size_of::<DgcMeshDrawCommand>()) as vk::DeviceSize;
     let draw_count_size = (FRAMES_IN_FLIGHT * 16) as vk::DeviceSize;
+    let out_draw_data_size =
+        (FRAMES_IN_FLIGHT * MAX_INSTANCES * mem::size_of::<DrawData>()) as vk::DeviceSize;
 
     let out_cmds_buf = unsafe {
         device.create_buffer(
@@ -3878,51 +3994,56 @@ fn create_dgc_state(
     }
     .map_err(|e| format!("create_buffer(dgc_draw_count) failed: {e:?}"))?;
 
-    let preprocess_buf = if preprocess_size > 0 {
-        Some(
-            unsafe {
+    let out_draw_data_buf = unsafe {
+        device.create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(out_draw_data_size)
+                .usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                )
+                .sharing_mode(vk::SharingMode::EXCLUSIVE),
+            None,
+        )
+    }
+    .map_err(|e| format!("create_buffer(dgc_out_draw_data) failed: {e:?}"))?;
+
+    let mut preprocess_bufs = Vec::with_capacity(FRAMES_IN_FLIGHT);
+    if preprocess_size > 0 {
+        for _ in 0..FRAMES_IN_FLIGHT {
+            // Per VUID-VkGeneratedCommandsInfoEXT-preprocessAddress-11069:
+            // each frame-in-flight slot gets its own dedicated PREPROCESS_BUFFER_EXT at offset 0.
+            let mut usage2 = vk::BufferUsageFlags2CreateInfo::default().usage(
+                vk::BufferUsageFlags2::PREPROCESS_BUFFER_EXT
+                    | vk::BufferUsageFlags2::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags2::STORAGE_BUFFER
+                    | vk::BufferUsageFlags2::SHADER_DEVICE_ADDRESS,
+            );
+            let pb = unsafe {
                 device.create_buffer(
                     &vk::BufferCreateInfo::default()
                         .size(preprocess_size)
-                        .usage(
-                            vk::BufferUsageFlags::INDIRECT_BUFFER
-                                | vk::BufferUsageFlags::STORAGE_BUFFER
-                                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                        )
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .push_next(&mut usage2),
                     None,
                 )
             }
-            .map_err(|e| format!("create_buffer(dgc_preprocess) failed: {e:?}"))?,
-        )
-    } else {
-        None
-    };
+            .map_err(|e| format!("create_buffer(dgc_preprocess) failed: {e:?}"))?;
+            preprocess_bufs.push(pb);
+        }
+    }
 
     let req0 = unsafe { device.get_buffer_memory_requirements(out_cmds_buf) };
     let req1 = unsafe { device.get_buffer_memory_requirements(draw_count_buf) };
+    let req_dd = unsafe { device.get_buffer_memory_requirements(out_draw_data_buf) };
     let mut total_size = 0u64;
     let off0 = align_up(total_size, req0.alignment.max(16));
     total_size = off0 + req0.size;
     let off1 = align_up(total_size, req1.alignment.max(16));
     total_size = off1 + req1.size;
-    let mut type_bits = req0.memory_type_bits & req1.memory_type_bits;
-
-    let off2 = if let Some(pb) = preprocess_buf {
-        let req2 = unsafe { device.get_buffer_memory_requirements(pb) };
-        let align = req2.alignment.max(preprocess_reqs.alignment).max(16);
-        let o = align_up(total_size, align);
-        total_size = o + req2.size.max(preprocess_size);
-        let combined = type_bits & req2.memory_type_bits & preprocess_reqs.memory_type_bits;
-        if combined != 0 {
-            type_bits = combined;
-        } else {
-            type_bits &= req2.memory_type_bits;
-        }
-        o
-    } else {
-        0
-    };
+    let off_dd = align_up(total_size, req_dd.alignment.max(16));
+    total_size = off_dd + req_dd.size;
+    let type_bits = req0.memory_type_bits & req1.memory_type_bits & req_dd.memory_type_bits;
 
     let mem_type = find_memory_type(
         instance,
@@ -3950,11 +4071,9 @@ fn create_dgc_state(
         device
             .bind_buffer_memory(draw_count_buf, memory, off1)
             .map_err(|e| format!("bind_buffer_memory(dgc_draw_count) failed: {e:?}"))?;
-        if let Some(pb) = preprocess_buf {
-            device
-                .bind_buffer_memory(pb, memory, off2)
-                .map_err(|e| format!("bind_buffer_memory(dgc_preprocess) failed: {e:?}"))?;
-        }
+        device
+            .bind_buffer_memory(out_draw_data_buf, memory, off_dd)
+            .map_err(|e| format!("bind_buffer_memory(dgc_out_draw_data) failed: {e:?}"))?;
     }
 
     let get_bda = |b: vk::Buffer| unsafe {
@@ -3969,17 +4088,94 @@ fn create_dgc_state(
         buffer: draw_count_buf,
         device_address: get_bda(draw_count_buf),
     };
-    let preprocess = preprocess_buf.map(|pb| SubBuffer {
-        buffer: pb,
-        device_address: get_bda(pb),
-    });
+    let out_draw_data = SubBuffer {
+        buffer: out_draw_data_buf,
+        device_address: get_bda(out_draw_data_buf),
+    };
+    let mut preprocess = Vec::with_capacity(preprocess_bufs.len());
+    for pb in preprocess_bufs {
+        let req2 = unsafe { device.get_buffer_memory_requirements(pb) };
+        let combined = req2.memory_type_bits & preprocess_reqs.memory_type_bits;
+        let pp_mem_type = find_memory_type(
+            instance,
+            physical_device,
+            if combined != 0 {
+                combined
+            } else {
+                req2.memory_type_bits
+            },
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let mut pp_flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut pp_dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(pb);
+        let mut pp_priority = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+        let mut pp_alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req2.size.max(preprocess_size))
+            .memory_type_index(pp_mem_type)
+            .push_next(&mut pp_flags)
+            .push_next(&mut pp_dedicated);
+        if memory_priority_enabled {
+            pp_alloc = pp_alloc.push_next(&mut pp_priority);
+        }
+        let pp_mem = unsafe { device.allocate_memory(&pp_alloc, None) }
+            .map_err(|e| format!("allocate_memory(dgc_preprocess) failed: {e:?}"))?;
+        unsafe { device.bind_buffer_memory(pb, pp_mem, 0) }
+            .map_err(|e| format!("bind_buffer_memory(dgc_preprocess) failed: {e:?}"))?;
+        preprocess.push((
+            SubBuffer {
+                buffer: pb,
+                device_address: get_bda(pb),
+            },
+            pp_mem,
+        ));
+    }
+
+    // Record a reusable executable state command buffer for `vkCmdPreprocessGeneratedCommandsEXT`.
+    let state_pool = unsafe {
+        device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(queue_family_index),
+            None,
+        )
+    }
+    .map_err(|e| format!("create_command_pool(dgc_state) failed: {e:?}"))?;
+    let state_cmd = unsafe {
+        device.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(state_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1),
+        )
+    }
+    .map_err(|e| format!("allocate_command_buffers(dgc_state) failed: {e:?}"))?[0];
+    unsafe {
+        device
+            .begin_command_buffer(state_cmd, &vk::CommandBufferBeginInfo::default())
+            .map_err(|e| format!("begin_command_buffer(dgc_state) failed: {e:?}"))?;
+        shader_object.cmd_bind_shaders(
+            state_cmd,
+            &[
+                vk::ShaderStageFlags::VERTEX,
+                vk::ShaderStageFlags::TASK_EXT,
+                vk::ShaderStageFlags::MESH_EXT,
+                vk::ShaderStageFlags::FRAGMENT,
+            ],
+            &[
+                vk::ShaderEXT::null(),
+                shaders.task,
+                shaders.mesh,
+                shaders.frag_openpbr,
+            ],
+        );
+        // Intentionally left in the recording state per VUID-vkCmdPreprocessGeneratedCommandsEXT-stateCommandBuffer-11138.
+    }
 
     tracing::debug!(
         device_dgc_arena_bytes = total_size,
         preprocess_size,
         stride = mem::size_of::<DgcMeshDrawCommand>(),
         max_sequences = MAX_INSTANCES,
-        "VK_EXT_device_generated_commands ExecutionSet + Layout + DeviceDgcArena initialized"
+        "VK_EXT_device_generated_commands ExecutionSet + ExplicitPreprocess + DeviceDgcArena initialized"
     );
 
     Ok(DgcState {
@@ -3988,8 +4184,11 @@ fn create_dgc_state(
         memory,
         out_cmds,
         draw_count,
+        out_draw_data,
         preprocess,
         preprocess_size,
+        state_pool,
+        state_cmd,
     })
 }
 
@@ -3999,9 +4198,12 @@ unsafe fn destroy_dgc_state(
     state: &DgcState,
 ) {
     unsafe {
-        if let Some(ref pp) = state.preprocess {
+        device.destroy_command_pool(state.state_pool, None);
+        for (pp, mem) in &state.preprocess {
             device.destroy_buffer(pp.buffer, None);
+            device.free_memory(*mem, None);
         }
+        device.destroy_buffer(state.out_draw_data.buffer, None);
         device.destroy_buffer(state.draw_count.buffer, None);
         device.destroy_buffer(state.out_cmds.buffer, None);
         device.free_memory(state.memory, None);

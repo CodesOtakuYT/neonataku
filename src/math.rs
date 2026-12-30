@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 /// Column-major 4x4 matrix matching Slang `column_major float4x4` memory layout.
 pub type Mat4 = [[f32; 4]; 4];
 pub type Vec3 = [f32; 3];

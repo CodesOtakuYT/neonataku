@@ -1,31 +1,49 @@
 // Vulkan 1.4 Meshlet & Normal Inspector Fragment Shader (IndirectExecutionSetEXT slot 4)
-// - Swapped dynamically by GPU Compute Culling + DGC EXECUTION_SET when user presses [M]
-// - debug_mode == 1: Distinct per-meshlet cluster colors (64v/124t hardware clusters)
-// - debug_mode == 2: World-space Normal & TBN inspection
 
-struct DrawPushConstants
+struct DrawData
 {
     column_major float4x4 mvp;
     column_major float4x4 model;
-    float4 camera_pos_time;
     float4 tint_roughness;
     float4 metal_params;
+    uint meshlet_offset;
+    uint meshlet_count;
+    uint instance_id;
+    uint _pad0;
+};
+
+struct SceneGlobals
+{
+    column_major float4x4 view_proj;
+    float4 frustum_planes[6];
+    float4 camera_pos_time;
+    uint64_t seeds_bda;
+    uint64_t meshes_bda;
+    uint64_t out_cmds_bda;
+    uint64_t out_draw_count_bda;
+    uint64_t out_draw_data_bda;
     uint64_t vertices_bda;
     uint64_t meshlets_bda;
     uint64_t meshlet_verts_bda;
     uint64_t meshlet_tris_bda;
-    uint meshlet_offset;
-    uint meshlet_count;
-    uint instance_id;
+    uint instance_count;
+    uint forced_shader_idx;
     uint debug_mode;
     uint albedo_desc_idx;
     uint arm_desc_idx;
     uint normal_desc_idx;
     uint sampler_desc_idx;
+    uint _pad0;
+};
+
+struct DrawRefPushData
+{
+    DrawData* draw;
+    SceneGlobals* globals;
 };
 
 [[vk::push_constant]]
-DrawPushConstants pc;
+DrawRefPushData pc;
 
 struct VertexData
 {
@@ -49,25 +67,24 @@ float3 hash_color(uint id)
         float((h) & 255u),
         float((h >> 8u) & 255u),
         float((h >> 16u) & 255u)) / 255.0;
-    // Boost saturation & avoid dark mud
     return lerp(float3(0.22, 0.24, 0.28), c, 0.82);
 }
 
 [shader("fragment")]
 float4 main(VertexData vd) : SV_Target0
 {
+    SceneGlobals g = *pc.globals;
+
     float3 N = normalize(vd.normalWorld);
-    float3 V = normalize(pc.camera_pos_time.xyz - vd.positionWorld);
+    float3 V = normalize(g.camera_pos_time.xyz - vd.positionWorld);
     float3 L = normalize(float3(0.55, 0.72, 0.82));
 
-    if (pc.debug_mode == 2u)
+    if (g.debug_mode == 2u)
     {
-        // World-space normal visualization (encoded to [0, 1] linear -> sRGB output)
         float3 n_col = N * 0.5 + 0.5;
         return float4(n_col * n_col, 1.0);
     }
 
-    // Meshlet cluster visualization: unique per-(instance, meshlet) hash with crisp half-Lambert shading
     uint key = vd.meshlet_id * 1664525u + vd.instance_id * 1013904223u + 17u;
     float3 cluster_col = hash_color(key);
     float ndotl = dot(N, L) * 0.5 + 0.5;

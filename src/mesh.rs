@@ -2,7 +2,7 @@ use std::f32::consts::TAU;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::math::{Mat4, Vec3, vec3_add, vec3_cross, vec3_dot, vec3_len, vec3_norm, vec3_scale, vec3_sub};
+use crate::math::{Vec3, vec3_add, vec3_cross, vec3_dot, vec3_len, vec3_norm, vec3_scale, vec3_sub};
 
 /// Hardware-optimal meshlet budgets for NVIDIA Ampere/Turing `VK_EXT_mesh_shader`.
 pub const MAX_MESHLET_VERTS: usize = 64;
@@ -50,17 +50,15 @@ pub struct MeshAsset {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct InstanceData {
-    pub model: Mat4,
-    /// `rgb` = albedo tint multiplier, `w` = roughness scale.
+pub struct OrbitSeed {
+    /// `x` = orbit_radius, `y` = orbit_speed, `z` = initial_angle, `w` = vertical_amp
+    pub orbit_params: [f32; 4],
+    /// `x` = base_y, `y` = scale, `z` = spin_speed_y, `w` = spin_speed_x
+    pub transform_params: [f32; 4],
+    /// `rgb` = albedo tint multiplier, `w` = roughness scale
     pub tint_roughness: [f32; 4],
-    /// `x` = metalness bias, `y` = coat weight scale, `z` = emissive/holo intensity, `w` = unused.
-    pub metal_params: [f32; 4],
-    pub mesh_index: u32,
-    /// Slot in `VkIndirectExecutionSetEXT` (`2` = MaterialX OpenPBR, `3` = Holo Accent, `4` = Meshlet Debug).
-    pub shader_index: u32,
-    pub instance_id: u32,
-    pub _pad: u32,
+    /// `x` = metalness bias, `y` = coat weight scale, `z` = mesh_family (0..3), `w` = shader_index (2 or 3)
+    pub material_mesh: [f32; 4],
 }
 
 /// Complete meshletized scene geometry library packed into global BDA buffers.
@@ -84,21 +82,30 @@ impl SceneGeometry {
             total_triangles: 0,
         };
 
-        // Asset 0: Hero Torus Knot (p=2, q=3) — high-poly smooth curved geometry
-        let (knot_v, knot_i) = generate_torus_knot(96, 20, 0.72, 0.24, 2, 3);
-        geom.append_mesh(&knot_v, &knot_i);
+        // 4 mesh families x 2 LODs each (LOD0 = high-detail close-up, LOD1 = fast mid/far):
+        //   Family 0 (indices 0, 1): Torus Knot (2,3)
+        //   Family 1 (indices 2, 3): Beveled Cube
+        //   Family 2 (indices 4, 5): Geodesic UV Orb
+        //   Family 3 (indices 6, 7): Holographic Tech Ring
+        let (knot0_v, knot0_i) = generate_torus_knot(96, 20, 0.72, 0.24, 2, 3);
+        geom.append_mesh(&knot0_v, &knot0_i);
+        let (knot1_v, knot1_i) = generate_torus_knot(36, 10, 0.72, 0.24, 2, 3);
+        geom.append_mesh(&knot1_v, &knot1_i);
 
-        // Asset 1: Subdivided Beveled Cube — chamfered edges catch crisp OpenPBR clearcoat highlights
-        let (cube_v, cube_i) = generate_beveled_cube(0.56, 0.11, 5);
-        geom.append_mesh(&cube_v, &cube_i);
+        let (cube0_v, cube0_i) = generate_beveled_cube(0.56, 0.11, 5);
+        geom.append_mesh(&cube0_v, &cube0_i);
+        let (cube1_v, cube1_i) = generate_beveled_cube(0.56, 0.11, 2);
+        geom.append_mesh(&cube1_v, &cube1_i);
 
-        // Asset 2: High-poly UV Orb — clean curvature showcase for normal map & GGX reflections
-        let (orb_v, orb_i) = generate_uv_sphere(0.46, 36, 22);
-        geom.append_mesh(&orb_v, &orb_i);
+        let (orb0_v, orb0_i) = generate_uv_sphere(0.46, 32, 20);
+        geom.append_mesh(&orb0_v, &orb0_i);
+        let (orb1_v, orb1_i) = generate_uv_sphere(0.46, 12, 8);
+        geom.append_mesh(&orb1_v, &orb1_i);
 
-        // Asset 3: Faceted Tech Octa-Ring (torus) — sleek holographic satellite ring
-        let (ring_v, ring_i) = generate_torus(0.44, 0.12, 32, 16);
-        geom.append_mesh(&ring_v, &ring_i);
+        let (ring0_v, ring0_i) = generate_torus(0.44, 0.12, 32, 16);
+        geom.append_mesh(&ring0_v, &ring0_i);
+        let (ring1_v, ring1_i) = generate_torus(0.44, 0.12, 14, 8);
+        geom.append_mesh(&ring1_v, &ring1_i);
 
         geom
     }
