@@ -19,7 +19,8 @@ use crate::observability::{
 };
 use crate::texture::{ProceduralTexture, generate_pbr_texture_set};
 
-const VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.vert.spv"));
+const TASK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.task.spv"));
+const MESH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.mesh.spv"));
 const FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.frag.spv"));
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -44,16 +45,40 @@ pub struct Vertex {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Meshlet {
+    pub vertex_offset: u32,
+    pub vertex_count: u32,
+    pub triangle_offset: u32,
+    pub triangle_count: u32,
+    pub bound_center_radius: [f32; 4],
+    pub cone_axis_cutoff: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct FramePushConstants {
     mvp: Mat4,
     model: Mat4,
+    vertices_bda: u64,
+    meshlets_bda: u64,
+    tri_indices_bda: u64,
+    meshlet_count: u32,
     time: f32,
-    vertex_desc_idx: u32,
     albedo_desc_idx: u32,
     arm_desc_idx: u32,
     normal_desc_idx: u32,
     sampler_desc_idx: u32,
-    _pad: [u32; 2],
+}
+
+/// GPU-driven indirect command sequence executed by `VK_EXT_device_generated_commands`:
+///   Token 0 (`PUSH_DATA`):       updates 176 B `FramePushConstants` directly from GPU memory
+///   Token 1 (`DRAW_MESH_TASKS`): dispatches `VkDrawMeshTasksIndirectCommandEXT` (Task -> Mesh -> Fragment)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct DgcMeshDrawCommand {
+    push_data: FramePushConstants,
+    dispatch: [u32; 3],
+    _pad: u32,
 }
 
 const fn make_face(
@@ -185,14 +210,71 @@ fn cube_vertices() -> [Vertex; 24] {
     out
 }
 
-/// 8-bit indices (Vulkan 1.4 Core `indexTypeUint8`) — 36 bytes total for all 12 cube triangles!
-const CUBE_INDICES_U8: [u8; 36] = [
+/// 6 cube face meshlets with object-space centers & outward normal cones for GPU Task-shader culling.
+const CUBE_MESHLETS: [Meshlet; 6] = {
+    const H: f32 = 0.58;
+    const R: f32 = 0.8203; // H * sqrt(2)
+    const CUTOFF: f32 = -0.001; // Exact planar backface cull threshold with grazing epsilon
+    [
+        Meshlet {
+            vertex_offset: 0,
+            vertex_count: 4,
+            triangle_offset: 0,
+            triangle_count: 2,
+            bound_center_radius: [0.0, 0.0, H, R],
+            cone_axis_cutoff: [0.0, 0.0, 1.0, CUTOFF],
+        },
+        Meshlet {
+            vertex_offset: 4,
+            vertex_count: 4,
+            triangle_offset: 6,
+            triangle_count: 2,
+            bound_center_radius: [0.0, 0.0, -H, R],
+            cone_axis_cutoff: [0.0, 0.0, -1.0, CUTOFF],
+        },
+        Meshlet {
+            vertex_offset: 8,
+            vertex_count: 4,
+            triangle_offset: 12,
+            triangle_count: 2,
+            bound_center_radius: [H, 0.0, 0.0, R],
+            cone_axis_cutoff: [1.0, 0.0, 0.0, CUTOFF],
+        },
+        Meshlet {
+            vertex_offset: 12,
+            vertex_count: 4,
+            triangle_offset: 18,
+            triangle_count: 2,
+            bound_center_radius: [-H, 0.0, 0.0, R],
+            cone_axis_cutoff: [-1.0, 0.0, 0.0, CUTOFF],
+        },
+        Meshlet {
+            vertex_offset: 16,
+            vertex_count: 4,
+            triangle_offset: 24,
+            triangle_count: 2,
+            bound_center_radius: [0.0, H, 0.0, R],
+            cone_axis_cutoff: [0.0, 1.0, 0.0, CUTOFF],
+        },
+        Meshlet {
+            vertex_offset: 20,
+            vertex_count: 4,
+            triangle_offset: 30,
+            triangle_count: 2,
+            bound_center_radius: [0.0, -H, 0.0, R],
+            cone_axis_cutoff: [0.0, -1.0, 0.0, CUTOFF],
+        },
+    ]
+};
+
+/// Packed 8-bit meshlet-local triangle indices (3 bytes per triangle, read directly via `uint8_t*` BDA).
+const CUBE_MESHLET_INDICES_U8: [u8; 36] = [
     0, 1, 2, 0, 2, 3, // Front
-    4, 5, 6, 4, 6, 7, // Back
-    8, 9, 10, 8, 10, 11, // Right
-    12, 13, 14, 12, 14, 15, // Left
-    16, 17, 18, 16, 18, 19, // Top
-    20, 21, 22, 20, 22, 23, // Bottom
+    0, 1, 2, 0, 2, 3, // Back
+    0, 1, 2, 0, 2, 3, // Right
+    0, 1, 2, 0, 2, 3, // Left
+    0, 1, 2, 0, 2, 3, // Top
+    0, 1, 2, 0, 2, 3, // Bottom
 ];
 
 #[inline]
@@ -220,6 +302,7 @@ fn build_cube_push_constants(
     aspect: f32,
     yaw: f32,
     pitch: f32,
+    arena: &HostBdaArena,
     heaps: &DescriptorHeaps,
 ) -> FramePushConstants {
     let model = mat4_mul(mat4_rotation_y(yaw), mat4_rotation_x(pitch));
@@ -229,13 +312,15 @@ fn build_cube_push_constants(
     FramePushConstants {
         mvp,
         model,
+        vertices_bda: arena.vertices.device_address,
+        meshlets_bda: arena.meshlets.device_address,
+        tri_indices_bda: arena.tri_indices.device_address,
+        meshlet_count: CUBE_MESHLETS.len() as u32,
         time,
-        vertex_desc_idx: heaps.vertex_desc_idx,
         albedo_desc_idx: heaps.albedo_desc_idx,
         arm_desc_idx: heaps.arm_desc_idx,
         normal_desc_idx: heaps.normal_desc_idx,
         sampler_desc_idx: heaps.sampler_desc_idx,
-        _pad: [0; 2],
     }
 }
 
@@ -375,17 +460,28 @@ impl Vulkan14DeviceFn {
 struct SubBuffer {
     buffer: vk::Buffer,
     device_address: vk::DeviceAddress,
-    size: vk::DeviceSize,
 }
 
-/// Single suballocated host-visible BDA memory arena holding the vertex buffer,
-/// index buffer, resource descriptor heap, and sampler descriptor heap.
+/// Single suballocated host-visible BDA memory arena holding raw BDA meshlet geometry
+/// (`vertices`, `meshlets`, `tri_indices`), `VK_EXT_descriptor_heap` image/sampler heaps,
+/// and persistently-mapped per-frame `VK_EXT_device_generated_commands` indirect command streams.
 struct HostBdaArena {
     memory: vk::DeviceMemory,
-    vertex: SubBuffer,
-    index: SubBuffer,
+    vertices: SubBuffer,
+    meshlets: SubBuffer,
+    tri_indices: SubBuffer,
     resource_heap: SubBuffer,
     sampler_heap: SubBuffer,
+    dgc_cmds: SubBuffer,
+    dgc_cmds_mapped: *mut DgcMeshDrawCommand,
+}
+
+struct DgcState {
+    layout: vk::IndirectCommandsLayoutEXT,
+    preprocess_buffer: vk::Buffer,
+    preprocess_memory: vk::DeviceMemory,
+    preprocess_address: vk::DeviceAddress,
+    preprocess_size: vk::DeviceSize,
 }
 
 struct TextureEntry {
@@ -417,7 +513,6 @@ struct DescriptorHeaps {
     sampler_reserved_offset: vk::DeviceSize,
     sampler_reserved_size: vk::DeviceSize,
 
-    vertex_desc_idx: u32,
     albedo_desc_idx: u32,
     arm_desc_idx: u32,
     normal_desc_idx: u32,
@@ -488,9 +583,10 @@ pub struct VulkanRenderer {
     surface: vk::SurfaceKHR,
     physical_device: vk::PhysicalDevice,
     device: Device,
+    v14_fn: Vulkan14DeviceFn,
     shader_object: ext::shader_object::Device,
     descriptor_heap: ext::descriptor_heap::Device,
-    device_address_commands: khr::device_address_commands::Device,
+    dgc: ext::device_generated_commands::Device,
     swapchain_loader: khr::swapchain::Device,
     present_wait2_loader: Option<khr::present_wait2::Device>,
     present_timing_loader: Option<ext::present_timing::Device>,
@@ -514,8 +610,10 @@ pub struct VulkanRenderer {
     texture_arena: DeviceTextureArena,
     host_arena: HostBdaArena,
     heaps: DescriptorHeaps,
-    vert_shader: vk::ShaderEXT,
+    task_shader: vk::ShaderEXT,
+    mesh_shader: vk::ShaderEXT,
     frag_shader: vk::ShaderEXT,
+    dgc_state: DgcState,
 
     timeline_semaphore: vk::Semaphore,
     timeline_counter: u64,
@@ -537,7 +635,7 @@ impl VulkanRenderer {
 
         let gpu = pick_physical_device(&instance, Some((&surface_loader, surface)))?;
 
-        let (device, v14_fn, shader_object, descriptor_heap, device_address_commands) =
+        let (device, v14_fn, shader_object, descriptor_heap, dgc) =
             create_logical_device(&instance, &gpu, true)?;
 
         let obs = GpuObservability::new(
@@ -627,24 +725,45 @@ impl VulkanRenderer {
             gpu.zero_init_memory,
             gpu.memory_priority,
         )?;
-        obs.set_object_name(host_arena.vertex.buffer, c"Cube Vertex Storage Buffer");
-        obs.set_object_name(host_arena.index.buffer, c"Cube Index Buffer (UINT8, BDA)");
+        obs.set_object_name(host_arena.vertices.buffer, c"Meshlet Vertices (Raw BDA)");
+        obs.set_object_name(host_arena.meshlets.buffer, c"Meshlet Descriptors (Raw BDA)");
+        obs.set_object_name(host_arena.tri_indices.buffer, c"Meshlet 8-bit Indices (Raw BDA)");
         obs.set_object_name(
             host_arena.resource_heap.buffer,
-            c"VK_EXT_descriptor_heap Resource Heap",
+            c"VK_EXT_descriptor_heap Image-Only Resource Heap",
         );
         obs.set_object_name(
             host_arena.sampler_heap.buffer,
             c"VK_EXT_descriptor_heap Sampler Heap",
         );
+        obs.set_object_name(
+            host_arena.dgc_cmds.buffer,
+            c"DGC Indirect Mesh Draw Stream (Persistently Mapped)",
+        );
 
-        let (vert_shader, frag_shader) = create_or_load_heap_shader_objects(
+        let (task_shader, mesh_shader, frag_shader) = create_or_load_mesh_shader_objects(
             &instance,
             gpu.physical_device,
             &shader_object,
         )?;
-        obs.set_object_name(vert_shader, c"Cube Vertex Shader Object");
-        obs.set_object_name(frag_shader, c"Cube Fragment Shader Object");
+        obs.set_object_name(task_shader, c"Cube Task Shader Object (Cone Culling)");
+        obs.set_object_name(mesh_shader, c"Cube Mesh Shader Object (BDA Meshlets)");
+        obs.set_object_name(frag_shader, c"Cube MaterialX OpenPBR Fragment Shader Object");
+
+        let dgc_state = create_dgc_state(
+            &instance,
+            gpu.physical_device,
+            &device,
+            &dgc,
+            [task_shader, mesh_shader, frag_shader],
+            gpu.memory_priority,
+        )?;
+        if dgc_state.preprocess_buffer != vk::Buffer::null() {
+            obs.set_object_name(
+                dgc_state.preprocess_buffer,
+                c"DGC Preprocess Scratch Buffer",
+            );
+        }
 
         let timeline_semaphore = create_timeline_semaphore(&device)?;
         obs.set_object_name(timeline_semaphore, c"Frame Pacing Timeline Semaphore");
@@ -652,6 +771,11 @@ impl VulkanRenderer {
         let frames = create_frame_slots(&device, gpu.queue_family_index, &obs)?;
 
         let vram = obs.query_vram_budget(&instance, gpu.physical_device);
+        let device_allocs = if dgc_state.preprocess_memory != vk::DeviceMemory::null() {
+            4
+        } else {
+            3
+        };
         tracing::info!(
             gpu = %gpu.name,
             extent = format_args!("{}x{}", swapchain.extent.width, swapchain.extent.height),
@@ -667,11 +791,13 @@ impl VulkanRenderer {
                 .map(|hz| format!("{hz:.2}"))
                 .unwrap_or_else(|| "n/a".into()),
             depth_format = ?DEPTH_FORMAT,
+            meshlets = CUBE_MESHLETS.len(),
+            dgc_preprocess_bytes = dgc_state.preprocess_size,
             mips = texture_arena.albedo.mip_levels,
-            device_allocs = 3,
+            device_allocs,
             vram_used_mb = vram.map(|v| format!("{:.1}", v.used_mb)).unwrap_or_else(|| "n/a".into()),
             vram_budget_mb = vram.map(|v| format!("{:.0}", v.budget_mb)).unwrap_or_else(|| "n/a".into()),
-            "Vulkan 1.4 3D Cube initialized (press V to toggle paced/uncapped present mode)"
+            "Vulkan 1.4 Mesh Shader + DGC + MaterialX OpenPBR initialized (press V to toggle mode)"
         );
 
         Ok(Self {
@@ -683,9 +809,10 @@ impl VulkanRenderer {
             surface,
             physical_device: gpu.physical_device,
             device,
+            v14_fn,
             shader_object,
             descriptor_heap,
-            device_address_commands,
+            dgc,
             swapchain_loader,
             present_wait2_loader,
             present_timing_loader,
@@ -706,8 +833,10 @@ impl VulkanRenderer {
             texture_arena,
             host_arena,
             heaps,
-            vert_shader,
+            task_shader,
+            mesh_shader,
             frag_shader,
+            dgc_state,
             timeline_semaphore,
             timeline_counter: 0,
             frames,
@@ -921,8 +1050,19 @@ impl VulkanRenderer {
             aspect,
             elapsed * 0.85,
             0.45 + (elapsed * 0.55).sin() * 0.35,
+            &self.host_arena,
             &self.heaps,
         );
+        let dgc_cmd = DgcMeshDrawCommand {
+            push_data: push_constants,
+            dispatch: [CUBE_MESHLETS.len().div_ceil(32) as u32, 1, 1],
+            _pad: 0,
+        };
+        unsafe {
+            ptr::write(self.host_arena.dgc_cmds_mapped.add(slot_idx), dgc_cmd);
+        }
+        let dgc_cmd_addr = self.host_arena.dgc_cmds.device_address
+            + (slot_idx * mem::size_of::<DgcMeshDrawCommand>()) as u64;
 
         unsafe {
             self.device.reset_query_pool(timestamp_pool, 0, 2);
@@ -941,19 +1081,18 @@ impl VulkanRenderer {
                 &self.device,
                 &self.shader_object,
                 &self.descriptor_heap,
-                &self.device_address_commands,
+                &self.dgc,
                 &self.obs,
                 &self.heaps,
+                &self.dgc_state,
                 cmd,
                 swapchain_image,
                 swapchain_view,
                 &self.depth,
                 extent,
-                self.vert_shader,
-                self.frag_shader,
-                &self.host_arena.index,
+                [self.task_shader, self.mesh_shader, self.frag_shader],
+                dgc_cmd_addr,
                 timestamp_pool,
-                push_constants,
                 true,
             );
 
@@ -1254,10 +1393,12 @@ impl Drop for VulkanRenderer {
             }
             self.device.destroy_semaphore(self.timeline_semaphore, None);
 
-            self.shader_object.destroy_shader(self.vert_shader, None);
+            destroy_dgc_state(&self.device, &self.dgc, &self.dgc_state);
+            self.shader_object.destroy_shader(self.task_shader, None);
+            self.shader_object.destroy_shader(self.mesh_shader, None);
             self.shader_object.destroy_shader(self.frag_shader, None);
 
-            destroy_host_bda_arena(&self.device, &self.host_arena);
+            destroy_host_bda_arena(&self.device, &self.v14_fn, &self.host_arena);
             destroy_pbr_texture_arena(&self.device, &self.texture_arena);
             destroy_depth_target(&self.device, &self.depth);
 
@@ -1292,7 +1433,7 @@ pub fn run_headless_verify() -> Result<(), String> {
     let entry = unsafe { Entry::load() }.map_err(|e| format!("Failed to load Vulkan: {e}"))?;
     let (instance, debug_utils_enabled, debug_utils_messenger) = create_instance(&entry, false)?;
     let gpu = pick_physical_device(&instance, None)?;
-    let (device, v14_fn, shader_object, descriptor_heap, device_address_commands) =
+    let (device, v14_fn, shader_object, descriptor_heap, dgc) =
         create_logical_device(&instance, &gpu, false)?;
     let obs = GpuObservability::new(
         &entry,
@@ -1339,10 +1480,18 @@ pub fn run_headless_verify() -> Result<(), String> {
         gpu.zero_init_memory,
         gpu.memory_priority,
     )?;
-    let (vert_shader, frag_shader) = create_or_load_heap_shader_objects(
+    let (task_shader, mesh_shader, frag_shader) = create_or_load_mesh_shader_objects(
         &instance,
         gpu.physical_device,
         &shader_object,
+    )?;
+    let dgc_state = create_dgc_state(
+        &instance,
+        gpu.physical_device,
+        &device,
+        &dgc,
+        [task_shader, mesh_shader, frag_shader],
+        gpu.memory_priority,
     )?;
     let timeline_semaphore = create_timeline_semaphore(&device)?;
     let timestamp_pool = create_timestamp_query_pool(&device)?;
@@ -1424,7 +1573,16 @@ pub fn run_headless_verify() -> Result<(), String> {
     }
     .map_err(|e| format!("allocate_command_buffers failed: {e:?}"))?[0];
 
-    let push_constants = build_cube_push_constants(0.0, 1.0, 0.65, 0.50, &heaps);
+    let push_constants =
+        build_cube_push_constants(0.0, 1.0, 0.65, 0.50, &host_arena, &heaps);
+    let dgc_cmd = DgcMeshDrawCommand {
+        push_data: push_constants,
+        dispatch: [CUBE_MESHLETS.len().div_ceil(32) as u32, 1, 1],
+        _pad: 0,
+    };
+    unsafe {
+        ptr::write(host_arena.dgc_cmds_mapped, dgc_cmd);
+    }
 
     let submit_qpc = unsafe {
         device.reset_query_pool(timestamp_pool, 0, 2);
@@ -1440,19 +1598,18 @@ pub fn run_headless_verify() -> Result<(), String> {
             &device,
             &shader_object,
             &descriptor_heap,
-            &device_address_commands,
+            &dgc,
             &obs,
             &heaps,
+            &dgc_state,
             cmd,
             image,
             image_view,
             &depth,
             extent,
-            vert_shader,
-            frag_shader,
-            &host_arena.index,
+            [task_shader, mesh_shader, frag_shader],
+            host_arena.dgc_cmds.device_address,
             timestamp_pool,
-            push_constants,
             false,
         );
 
@@ -1545,9 +1702,11 @@ pub fn run_headless_verify() -> Result<(), String> {
         device.destroy_image(image, None);
         device.free_memory(img_memory, None);
         device.destroy_semaphore(timeline_semaphore, None);
-        shader_object.destroy_shader(vert_shader, None);
+        destroy_dgc_state(&device, &dgc, &dgc_state);
+        shader_object.destroy_shader(task_shader, None);
+        shader_object.destroy_shader(mesh_shader, None);
         shader_object.destroy_shader(frag_shader, None);
-        destroy_host_bda_arena(&device, &host_arena);
+        destroy_host_bda_arena(&device, &v14_fn, &host_arena);
         destroy_pbr_texture_arena(&device, &texture_arena);
         destroy_depth_target(&device, &depth);
         device.destroy_device(None);
@@ -1605,19 +1764,18 @@ unsafe fn record_cube_draw(
     device: &Device,
     shader_object: &ext::shader_object::Device,
     descriptor_heap: &ext::descriptor_heap::Device,
-    device_address_commands: &khr::device_address_commands::Device,
+    dgc: &ext::device_generated_commands::Device,
     obs: &GpuObservability,
     heaps: &DescriptorHeaps,
+    dgc_state: &DgcState,
     cmd: vk::CommandBuffer,
     color_image: vk::Image,
     color_view: vk::ImageView,
     depth: &DepthTarget,
     extent: vk::Extent2D,
-    vert_shader: vk::ShaderEXT,
-    frag_shader: vk::ShaderEXT,
-    index_buffer: &SubBuffer,
+    shaders: [vk::ShaderEXT; 3],
+    dgc_cmd_address: vk::DeviceAddress,
     timestamp_pool: vk::QueryPool,
-    push_constants: FramePushConstants,
     transition_to_present: bool,
 ) {
     let color_range = vk::ImageSubresourceRange {
@@ -1717,10 +1875,16 @@ unsafe fn record_cube_draw(
         (descriptor_heap.fp().cmd_bind_resource_heap_ext)(cmd, &res_heap_bind);
         (descriptor_heap.fp().cmd_bind_sampler_heap_ext)(cmd, &samp_heap_bind);
 
+        // Bind Task + Mesh + Fragment Shader Objects (clear legacy Vertex stage to null!)
         shader_object.cmd_bind_shaders(
             cmd,
-            &[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT],
-            &[vert_shader, frag_shader],
+            &[
+                vk::ShaderStageFlags::VERTEX,
+                vk::ShaderStageFlags::TASK_EXT,
+                vk::ShaderStageFlags::MESH_EXT,
+                vk::ShaderStageFlags::FRAGMENT,
+            ],
+            &[vk::ShaderEXT::null(), shaders[0], shaders[1], shaders[2]],
         );
 
         let viewport = vk::Viewport {
@@ -1738,9 +1902,6 @@ unsafe fn record_cube_draw(
         shader_object.cmd_set_viewport_with_count(cmd, &[viewport]);
         shader_object.cmd_set_scissor_with_count(cmd, &[scissor]);
         shader_object.cmd_set_rasterizer_discard_enable(cmd, false);
-        shader_object.cmd_set_vertex_input(cmd, &[], &[]);
-        shader_object.cmd_set_primitive_topology(cmd, vk::PrimitiveTopology::TRIANGLE_LIST);
-        shader_object.cmd_set_primitive_restart_enable(cmd, false);
         shader_object.cmd_set_polygon_mode(cmd, vk::PolygonMode::FILL);
         shader_object.cmd_set_cull_mode(cmd, vk::CullModeFlags::BACK);
         shader_object.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
@@ -1758,23 +1919,24 @@ unsafe fn record_cube_draw(
         shader_object.cmd_set_color_blend_equation(cmd, 0, &[vk::ColorBlendEquationEXT::default()]);
         shader_object.cmd_set_color_write_mask(cmd, 0, &[vk::ColorComponentFlags::RGBA]);
 
-        // VK_KHR_device_address_commands: bind 8-bit index buffer directly by raw GPU address (zero VkBuffer handle!)
-        let bind_idx = vk::BindIndexBuffer3InfoKHR::default()
-            .address_range(vk::DeviceAddressRangeKHR {
-                address: index_buffer.device_address,
-                size: index_buffer.size,
-            })
-            .address_flags(vk::AddressCommandFlagsKHR::empty())
-            .index_type(vk::IndexType::UINT8);
-        (device_address_commands.fp().cmd_bind_index_buffer3_khr)(cmd, &bind_idx);
+        // VK_EXT_device_generated_commands: GPU reads PUSH_DATA + DRAW_MESH_TASKS directly from memory!
+        let mut shader_info = vk::GeneratedCommandsShaderInfoEXT::default().shaders(&shaders);
+        let gen_info = vk::GeneratedCommandsInfoEXT::default()
+            .shader_stages(
+                vk::ShaderStageFlags::TASK_EXT
+                    | vk::ShaderStageFlags::MESH_EXT
+                    | vk::ShaderStageFlags::FRAGMENT,
+            )
+            .indirect_commands_layout(dgc_state.layout)
+            .indirect_address(dgc_cmd_address)
+            .indirect_address_size(mem::size_of::<DgcMeshDrawCommand>() as vk::DeviceSize)
+            .preprocess_address(dgc_state.preprocess_address)
+            .preprocess_size(dgc_state.preprocess_size)
+            .max_sequence_count(1)
+            .max_draw_count(1)
+            .push_next(&mut shader_info);
+        (dgc.fp().cmd_execute_generated_commands_ext)(cmd, vk::FALSE, &gen_info);
 
-        let pc_bytes = bytemuck::bytes_of(&push_constants);
-        let push_data_info = vk::PushDataInfoEXT::default()
-            .offset(0)
-            .data(vk::HostAddressRangeConstEXT::default().address(pc_bytes));
-        (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_data_info);
-
-        device.cmd_draw_indexed(cmd, CUBE_INDICES_U8.len() as u32, 1, 0, 0, 0);
         device.cmd_end_rendering(cmd);
 
         device.cmd_write_timestamp2(
@@ -2079,6 +2241,8 @@ fn pick_physical_device(
         khr::device_address_commands::NAME,
         ext::shader_object::NAME,
         ext::descriptor_heap::NAME,
+        ext::mesh_shader::NAME,
+        ext::device_generated_commands::NAME,
     ];
     if surface_check.is_some() {
         required_exts.push(khr::swapchain::NAME);
@@ -2177,7 +2341,7 @@ fn pick_physical_device(
     }
 
     best.map(|(_, gpu)| gpu).ok_or_else(|| {
-        "No Vulkan 1.4 GPU supporting VK_EXT_descriptor_heap, VK_KHR_shader_untyped_pointers, VK_KHR_device_address_commands, VK_EXT_shader_object, and VK_KHR_unified_image_layouts was found".to_string()
+        "No Vulkan 1.4 GPU supporting VK_EXT_descriptor_heap, VK_KHR_shader_untyped_pointers, VK_EXT_mesh_shader, VK_EXT_device_generated_commands, and VK_EXT_shader_object was found".to_string()
     })
 }
 
@@ -2191,7 +2355,7 @@ fn create_logical_device(
         Vulkan14DeviceFn,
         ext::shader_object::Device,
         ext::descriptor_heap::Device,
-        khr::device_address_commands::Device,
+        ext::device_generated_commands::Device,
     ),
     String,
 > {
@@ -2212,6 +2376,8 @@ fn create_logical_device(
         khr::device_address_commands::NAME.as_ptr(),
         ext::shader_object::NAME.as_ptr(),
         ext::descriptor_heap::NAME.as_ptr(),
+        ext::mesh_shader::NAME.as_ptr(),
+        ext::device_generated_commands::NAME.as_ptr(),
     ];
     if gpu.zero_init_memory {
         device_extensions.push(ext::zero_initialize_device_memory::NAME.as_ptr());
@@ -2275,13 +2441,17 @@ fn create_logical_device(
         }
     }
 
-    let core_features = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(true);
+    let core_features = vk::PhysicalDeviceFeatures::default()
+        .sampler_anisotropy(true)
+        .shader_int64(true);
 
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
         .scalar_block_layout(true)
         .buffer_device_address(true)
         .host_query_reset(true)
+        .shader_int8(true)
+        .storage_buffer8_bit_access(true)
         .vulkan_memory_model(true)
         .vulkan_memory_model_device_scope(true);
 
@@ -2311,6 +2481,14 @@ fn create_logical_device(
 
     let mut descriptor_heap_features =
         vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default().descriptor_heap(true);
+
+    let mut mesh_shader_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+        .task_shader(true)
+        .mesh_shader(true);
+
+    let mut dgc_features = vk::PhysicalDeviceDeviceGeneratedCommandsFeaturesEXT::default()
+        .device_generated_commands(true)
+        .dynamic_generated_pipeline_layout(true);
 
     let mut zero_init_features =
         vk::PhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT::default()
@@ -2378,7 +2556,9 @@ fn create_logical_device(
         .push_next(&mut untyped_pointers_features)
         .push_next(&mut device_address_commands_features)
         .push_next(&mut shader_object_features)
-        .push_next(&mut descriptor_heap_features);
+        .push_next(&mut descriptor_heap_features)
+        .push_next(&mut mesh_shader_features)
+        .push_next(&mut dgc_features);
 
     if gpu.zero_init_memory {
         features2 = features2.push_next(&mut zero_init_features);
@@ -2446,15 +2626,9 @@ fn create_logical_device(
     let v14_fn = unsafe { Vulkan14DeviceFn::load(instance, &device)? };
     let shader_object = ext::shader_object::Device::new(instance, &device);
     let descriptor_heap = ext::descriptor_heap::Device::new(instance, &device);
-    let device_address_commands = khr::device_address_commands::Device::new(instance, &device);
+    let dgc = ext::device_generated_commands::Device::new(instance, &device);
 
-    Ok((
-        device,
-        v14_fn,
-        shader_object,
-        descriptor_heap,
-        device_address_commands,
-    ))
+    Ok((device, v14_fn, shader_object, descriptor_heap, dgc))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2961,8 +3135,13 @@ unsafe fn destroy_pbr_texture_arena(device: &Device, arena: &DeviceTextureArena)
 }
 
 /// Allocates ONE suballocated host-visible BDA memory arena (with `VK_EXT_memory_priority = 1.0`)
-/// holding the vertex buffer, 8-bit index buffer, resource descriptor heap, and sampler descriptor heap,
-/// then populates all buffers and descriptors in a single `vkMapMemory2` mapping.
+/// holding:
+///   0. `vertices`      (raw 64-bit `Vertex*` BDA)
+///   1. `meshlets`      (raw 64-bit `Meshlet*` BDA)
+///   2. `tri_indices`   (raw 64-bit packed `uint8_t*` BDA)
+///   3. `resource_heap` (pure image-only `VK_EXT_descriptor_heap`, zero buffer descriptors!)
+///   4. `sampler_heap`  (`VK_EXT_descriptor_heap` sampler heap)
+///   5. `dgc_cmds`      (persistently mapped per-frame `DgcMeshDrawCommand` stream for DGC)
 #[allow(clippy::too_many_arguments)]
 fn create_host_bda_arena_and_heaps(
     instance: &Instance,
@@ -2984,7 +3163,6 @@ fn create_host_bda_arena_and_heaps(
             (desc_heap_instance.fp().get_physical_device_descriptor_size_ext)(physical_device, ty)
         }
     };
-    let buf_desc_size = get_desc_size(vk::DescriptorType::STORAGE_BUFFER);
     let img_desc_size = get_desc_size(vk::DescriptorType::SAMPLED_IMAGE);
     let samp_desc_size = get_desc_size(vk::DescriptorType::SAMPLER);
 
@@ -2992,13 +3170,12 @@ fn create_host_bda_arena_and_heaps(
     let res_heap_align = heap_props.resource_heap_alignment.max(1);
     let samp_heap_align = heap_props.sampler_heap_alignment.max(1);
 
-    // Resource Heap layout aligned to descriptor sizes so OpConstantSizeOfEXT + ArrayStrideIdEXT
-    // index directly into ResourceHeapEXT without any VkShaderDescriptorSetAndBindingMappingInfoEXT!
+    // Pure image-only Resource Heap: [albedo (0) | arm (1) | normal (2) | driver reserved]
+    // All geometry buffers are accessed directly via raw 64-bit PhysicalStorageBuffer BDA pointers!
     let img_stride = img_desc_size.max(img_align);
-    let vertex_desc_offset = 0u64;
-    let albedo_desc_offset = align_up(vertex_desc_offset + buf_desc_size, img_stride);
-    let arm_desc_offset = albedo_desc_offset + img_stride;
-    let normal_desc_offset = arm_desc_offset + img_stride;
+    let albedo_desc_offset = 0u64;
+    let arm_desc_offset = img_stride;
+    let normal_desc_offset = img_stride * 2;
     let resource_reserved_offset = align_up(normal_desc_offset + img_stride, res_heap_align);
     let resource_reserved_size = heap_props.min_resource_heap_reserved_range;
     let resource_heap_size = align_up(
@@ -3014,7 +3191,6 @@ fn create_host_bda_arena_and_heaps(
         samp_heap_align,
     );
 
-    let vertex_desc_idx = (vertex_desc_offset / buf_desc_size.max(1)) as u32;
     let albedo_desc_idx = (albedo_desc_offset / img_desc_size.max(1)) as u32;
     let arm_desc_idx = (arm_desc_offset / img_desc_size.max(1)) as u32;
     let normal_desc_idx = (normal_desc_offset / img_desc_size.max(1)) as u32;
@@ -3022,14 +3198,21 @@ fn create_host_bda_arena_and_heaps(
 
     let vertices = cube_vertices();
     let vertex_bytes = bytemuck::cast_slice(&vertices);
+    let meshlet_bytes = bytemuck::cast_slice(&CUBE_MESHLETS);
+    let dgc_cmds_bytes = (FRAMES_IN_FLIGHT * mem::size_of::<DgcMeshDrawCommand>()) as vk::DeviceSize;
+
     let buf_specs = [
         (
             vertex_bytes.len() as vk::DeviceSize,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         ),
         (
-            CUBE_INDICES_U8.len() as vk::DeviceSize,
-            vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            meshlet_bytes.len() as vk::DeviceSize,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        ),
+        (
+            CUBE_MESHLET_INDICES_U8.len() as vk::DeviceSize,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         ),
         (
             resource_heap_size + res_heap_align,
@@ -3039,10 +3222,16 @@ fn create_host_bda_arena_and_heaps(
             sampler_heap_size + samp_heap_align,
             vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         ),
+        (
+            dgc_cmds_bytes,
+            vk::BufferUsageFlags::INDIRECT_BUFFER
+                | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        ),
     ];
 
-    let mut buffers = [vk::Buffer::null(); 4];
-    let mut mem_offsets = [0u64; 4];
+    let mut buffers = [vk::Buffer::null(); 6];
+    let mut mem_offsets = [0u64; 6];
     let mut total_size = 0u64;
     let mut common_type_bits = u32::MAX;
 
@@ -3058,7 +3247,7 @@ fn create_host_bda_arena_and_heaps(
         }
         .map_err(|e| format!("create_buffer(arena[{i}]) failed: {e:?}"))?;
         let reqs = unsafe { device.get_buffer_memory_requirements(buffers[i]) };
-        let align = reqs.alignment.max(1);
+        let align = reqs.alignment.max(16);
         let offset = align_up(total_size, align);
         mem_offsets[i] = offset;
         total_size = offset + reqs.size;
@@ -3099,8 +3288,8 @@ fn create_host_bda_arena_and_heaps(
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }
         .map_err(|e| format!("allocate_memory(host_bda_arena) failed: {e:?}"))?;
 
-    let mut bdas = [0u64; 4];
-    for i in 0..4 {
+    let mut bdas = [0u64; 6];
+    for i in 0..6 {
         unsafe { device.bind_buffer_memory(buffers[i], memory, mem_offsets[i]) }
             .map_err(|e| format!("bind_buffer_memory(arena[{i}]) failed: {e:?}"))?;
         bdas[i] = unsafe {
@@ -3108,19 +3297,19 @@ fn create_host_bda_arena_and_heaps(
         };
     }
 
-    let res_base_pad = align_up(bdas[2], res_heap_align) - bdas[2];
-    let samp_base_pad = align_up(bdas[3], samp_heap_align) - bdas[3];
+    let res_base_pad = align_up(bdas[3], res_heap_align) - bdas[3];
+    let samp_base_pad = align_up(bdas[4], samp_heap_align) - bdas[4];
     let resource_bind_range = vk::DeviceAddressRangeEXT {
-        address: bdas[2] + res_base_pad,
+        address: bdas[3] + res_base_pad,
         size: resource_heap_size,
     };
     let sampler_bind_range = vk::DeviceAddressRangeEXT {
-        address: bdas[3] + samp_base_pad,
+        address: bdas[4] + samp_base_pad,
         size: sampler_heap_size,
     };
 
-    // Single vkMapMemory2 over the whole BDA arena: write vertices, 8-bit indices, resource & sampler heaps!
-    unsafe {
+    // Keep the arena persistently mapped via vkMapMemory2 so per-frame DGC stream updates are 1 memcpy!
+    let dgc_cmds_mapped = unsafe {
         let arena_ptr = v14_fn.map_memory2(device, memory, 0, total_size)? as *mut u8;
 
         ptr::copy_nonoverlapping(
@@ -3129,18 +3318,19 @@ fn create_host_bda_arena_and_heaps(
             vertex_bytes.len(),
         );
         ptr::copy_nonoverlapping(
-            CUBE_INDICES_U8.as_ptr(),
+            meshlet_bytes.as_ptr(),
             arena_ptr.add(mem_offsets[1] as usize),
-            CUBE_INDICES_U8.len(),
+            meshlet_bytes.len(),
+        );
+        ptr::copy_nonoverlapping(
+            CUBE_MESHLET_INDICES_U8.as_ptr(),
+            arena_ptr.add(mem_offsets[2] as usize),
+            CUBE_MESHLET_INDICES_U8.len(),
         );
 
-        let res_ptr = arena_ptr.add((mem_offsets[2] + res_base_pad) as usize);
-        let samp_ptr = arena_ptr.add((mem_offsets[3] + samp_base_pad) as usize);
+        let res_ptr = arena_ptr.add((mem_offsets[3] + res_base_pad) as usize);
+        let samp_ptr = arena_ptr.add((mem_offsets[4] + samp_base_pad) as usize);
 
-        let vb_addr_range = vk::DeviceAddressRangeEXT {
-            address: bdas[0],
-            size: buf_specs[0].0,
-        };
         let make_view_info = |tex: &TextureEntry| {
             vk::ImageViewCreateInfo::default()
                 .image(tex.image)
@@ -3170,11 +3360,6 @@ fn create_host_bda_arena_and_heaps(
 
         let resources = [
             vk::ResourceDescriptorInfoEXT::default()
-                .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .data(vk::ResourceDescriptorDataEXT {
-                    p_address_range: &vb_addr_range,
-                }),
-            vk::ResourceDescriptorInfoEXT::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
                 .data(vk::ResourceDescriptorDataEXT {
                     p_image: &albedo_img_desc,
@@ -3191,11 +3376,6 @@ fn create_host_bda_arena_and_heaps(
                 }),
         ];
         let res_dst_ranges = [
-            vk::HostAddressRangeEXT {
-                address: res_ptr.add(vertex_desc_offset as usize).cast(),
-                size: buf_desc_size as usize,
-                ..Default::default()
-            },
             vk::HostAddressRangeEXT {
                 address: res_ptr.add(albedo_desc_offset as usize).cast(),
                 size: img_desc_size as usize,
@@ -3243,48 +3423,55 @@ fn create_host_bda_arena_and_heaps(
             samp_dst_range.as_ptr(),
         );
 
-        v14_fn.unmap_memory2(device, memory)?;
         if r_res != vk::Result::SUCCESS {
+            let _ = v14_fn.unmap_memory2(device, memory);
             return Err(format!("vkWriteResourceDescriptorsEXT failed: {r_res:?}"));
         }
         if s_res != vk::Result::SUCCESS {
+            let _ = v14_fn.unmap_memory2(device, memory);
             return Err(format!("vkWriteSamplerDescriptorsEXT failed: {s_res:?}"));
         }
-    }
+
+        arena_ptr.add(mem_offsets[5] as usize).cast::<DgcMeshDrawCommand>()
+    };
 
     tracing::debug!(
         arena_bytes = total_size,
-        buf_desc_size,
         img_desc_size,
         samp_desc_size,
         resource_heap_size,
         sampler_heap_size,
         max_push_data_size = heap_props.max_push_data_size,
-        "Suballocated host BDA arena + descriptor heaps initialized"
+        "Suballocated host BDA arena (raw BDA meshlets + image-only resource heap + DGC stream) initialized"
     );
 
     let arena = HostBdaArena {
         memory,
-        vertex: SubBuffer {
+        vertices: SubBuffer {
             buffer: buffers[0],
             device_address: bdas[0],
-            size: buf_specs[0].0,
         },
-        index: SubBuffer {
+        meshlets: SubBuffer {
             buffer: buffers[1],
             device_address: bdas[1],
-            size: buf_specs[1].0,
         },
-        resource_heap: SubBuffer {
+        tri_indices: SubBuffer {
             buffer: buffers[2],
             device_address: bdas[2],
-            size: buf_specs[2].0,
         },
-        sampler_heap: SubBuffer {
+        resource_heap: SubBuffer {
             buffer: buffers[3],
             device_address: bdas[3],
-            size: buf_specs[3].0,
         },
+        sampler_heap: SubBuffer {
+            buffer: buffers[4],
+            device_address: bdas[4],
+        },
+        dgc_cmds: SubBuffer {
+            buffer: buffers[5],
+            device_address: bdas[5],
+        },
+        dgc_cmds_mapped,
     };
     let heaps = DescriptorHeaps {
         resource_bind_range,
@@ -3293,7 +3480,6 @@ fn create_host_bda_arena_and_heaps(
         sampler_bind_range,
         sampler_reserved_offset,
         sampler_reserved_size,
-        vertex_desc_idx,
         albedo_desc_idx,
         arm_desc_idx,
         normal_desc_idx,
@@ -3302,28 +3488,183 @@ fn create_host_bda_arena_and_heaps(
     Ok((arena, heaps))
 }
 
-unsafe fn destroy_host_bda_arena(device: &Device, arena: &HostBdaArena) {
+unsafe fn destroy_host_bda_arena(
+    device: &Device,
+    v14_fn: &Vulkan14DeviceFn,
+    arena: &HostBdaArena,
+) {
     unsafe {
+        let _ = v14_fn.unmap_memory2(device, arena.memory);
+        device.destroy_buffer(arena.dgc_cmds.buffer, None);
         device.destroy_buffer(arena.sampler_heap.buffer, None);
         device.destroy_buffer(arena.resource_heap.buffer, None);
-        device.destroy_buffer(arena.index.buffer, None);
-        device.destroy_buffer(arena.vertex.buffer, None);
+        device.destroy_buffer(arena.tri_indices.buffer, None);
+        device.destroy_buffer(arena.meshlets.buffer, None);
+        device.destroy_buffer(arena.vertices.buffer, None);
         device.free_memory(arena.memory, None);
     }
 }
 
+/// Creates `VK_EXT_device_generated_commands` layout (`PUSH_DATA` + `DRAW_MESH_TASKS`) and
+/// device-local preprocess scratch buffer sized from `vkGetGeneratedCommandsMemoryRequirementsEXT`.
+fn create_dgc_state(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &Device,
+    dgc: &ext::device_generated_commands::Device,
+    shaders: [vk::ShaderEXT; 3],
+    memory_priority_enabled: bool,
+) -> Result<DgcState, String> {
+    let stages = vk::ShaderStageFlags::TASK_EXT
+        | vk::ShaderStageFlags::MESH_EXT
+        | vk::ShaderStageFlags::FRAGMENT;
+
+    let push_data_token = vk::IndirectCommandsPushConstantTokenEXT::default().update_range(
+        vk::PushConstantRange {
+            stage_flags: stages,
+            offset: 0,
+            size: mem::size_of::<FramePushConstants>() as u32,
+        },
+    );
+    let tokens = [
+        vk::IndirectCommandsLayoutTokenEXT::default()
+            .ty(vk::IndirectCommandsTokenTypeEXT::PUSH_DATA)
+            .offset(0)
+            .data(vk::IndirectCommandsTokenDataEXT {
+                p_push_constant: &push_data_token,
+            }),
+        vk::IndirectCommandsLayoutTokenEXT::default()
+            .ty(vk::IndirectCommandsTokenTypeEXT::DRAW_MESH_TASKS)
+            .offset(mem::size_of::<FramePushConstants>() as u32),
+    ];
+
+    let layout_info = vk::IndirectCommandsLayoutCreateInfoEXT::default()
+        .flags(vk::IndirectCommandsLayoutUsageFlagsEXT::empty())
+        .shader_stages(stages)
+        .indirect_stride(mem::size_of::<DgcMeshDrawCommand>() as u32)
+        .pipeline_layout(vk::PipelineLayout::null())
+        .tokens(&tokens);
+
+    let mut layout = vk::IndirectCommandsLayoutEXT::null();
+    let res = unsafe {
+        (dgc.fp().create_indirect_commands_layout_ext)(
+            dgc.device(),
+            &layout_info,
+            ptr::null(),
+            &mut layout,
+        )
+    };
+    if res != vk::Result::SUCCESS {
+        return Err(format!("vkCreateIndirectCommandsLayoutEXT failed: {res:?}"));
+    }
+
+    let mut shader_info = vk::GeneratedCommandsShaderInfoEXT::default().shaders(&shaders);
+    let req_info = vk::GeneratedCommandsMemoryRequirementsInfoEXT::default()
+        .indirect_commands_layout(layout)
+        .max_sequence_count(1)
+        .max_draw_count(1)
+        .push_next(&mut shader_info);
+    let mut mem_reqs2 = vk::MemoryRequirements2::default();
+    unsafe {
+        (dgc.fp().get_generated_commands_memory_requirements_ext)(
+            dgc.device(),
+            &req_info,
+            &mut mem_reqs2,
+        );
+    }
+    let reqs = mem_reqs2.memory_requirements;
+
+    let (preprocess_buffer, preprocess_memory, preprocess_address, preprocess_size) =
+        if reqs.size > 0 {
+            let buffer = unsafe {
+                device.create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(reqs.size)
+                        .usage(
+                            vk::BufferUsageFlags::INDIRECT_BUFFER
+                                | vk::BufferUsageFlags::STORAGE_BUFFER
+                                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                        )
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+            }
+            .map_err(|e| format!("create_buffer(dgc_preprocess) failed: {e:?}"))?;
+            let buf_reqs = unsafe { device.get_buffer_memory_requirements(buffer) };
+            let type_bits = reqs.memory_type_bits & buf_reqs.memory_type_bits;
+            let mem_type = find_memory_type(
+                instance,
+                physical_device,
+                if type_bits != 0 {
+                    type_bits
+                } else {
+                    buf_reqs.memory_type_bits
+                },
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?;
+            let mut flags_info =
+                vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut priority_info = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+            let mut alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(buf_reqs.size.max(reqs.size))
+                .memory_type_index(mem_type)
+                .push_next(&mut flags_info);
+            if memory_priority_enabled {
+                alloc_info = alloc_info.push_next(&mut priority_info);
+            }
+            let memory = unsafe { device.allocate_memory(&alloc_info, None) }
+                .map_err(|e| format!("allocate_memory(dgc_preprocess) failed: {e:?}"))?;
+            unsafe { device.bind_buffer_memory(buffer, memory, 0) }
+                .map_err(|e| format!("bind_buffer_memory(dgc_preprocess) failed: {e:?}"))?;
+            let addr = unsafe {
+                device.get_buffer_device_address(
+                    &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+                )
+            };
+            (buffer, memory, addr, reqs.size)
+        } else {
+            (vk::Buffer::null(), vk::DeviceMemory::null(), 0, 0)
+        };
+
+    tracing::debug!(
+        preprocess_size,
+        stride = mem::size_of::<DgcMeshDrawCommand>(),
+        "VK_EXT_device_generated_commands layout & preprocess buffer initialized"
+    );
+
+    Ok(DgcState {
+        layout,
+        preprocess_buffer,
+        preprocess_memory,
+        preprocess_address,
+        preprocess_size,
+    })
+}
+
+unsafe fn destroy_dgc_state(
+    device: &Device,
+    dgc: &ext::device_generated_commands::Device,
+    state: &DgcState,
+) {
+    unsafe {
+        if state.preprocess_buffer != vk::Buffer::null() {
+            device.destroy_buffer(state.preprocess_buffer, None);
+        }
+        if state.preprocess_memory != vk::DeviceMemory::null() {
+            device.free_memory(state.preprocess_memory, None);
+        }
+        (dgc.fp().destroy_indirect_commands_layout_ext)(dgc.device(), state.layout, ptr::null());
+    }
+}
+
 /// Loads pre-compiled native GPU shader binaries from `.shader_cache/` (`VK_SHADER_CODE_TYPE_BINARY_EXT`)
-/// when available and valid for this GPU/driver/UUID/SPIR-V hash, or compiles from SPIR-V and
-/// persists the driver binaries via `vkGetShaderBinaryDataEXT`.
-///
-/// Uses native `SPV_EXT_descriptor_heap` + `SPV_KHR_untyped_pointers` (`ResourceHeapEXT` / `SamplerHeapEXT`),
-/// so ZERO `VkShaderDescriptorSetAndBindingMappingInfoEXT` is passed and compiled binaries are completely
-/// independent of descriptor heap offsets!
-fn create_or_load_heap_shader_objects(
+/// for our 3 linked stages (Task -> Mesh -> MaterialX OpenPBR Fragment), or compiles from Slang SPIR-V
+/// and persists the driver binaries via `vkGetShaderBinaryDataEXT`.
+fn create_or_load_mesh_shader_objects(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     shader_object: &ext::shader_object::Device,
-) -> Result<(vk::ShaderEXT, vk::ShaderEXT), String> {
+) -> Result<(vk::ShaderEXT, vk::ShaderEXT, vk::ShaderEXT), String> {
     let start = Instant::now();
 
     let mut so_props = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
@@ -3339,26 +3680,41 @@ fn create_or_load_heap_shader_objects(
         &core_props.driver_version.to_le_bytes(),
         &so_props.shader_binary_uuid,
         &so_props.shader_binary_version.to_le_bytes(),
-        VERT_SPV,
+        TASK_SPV,
+        MESH_SPV,
         FRAG_SPV,
     ]);
 
     let cache_dir = PathBuf::from(SHADER_CACHE_DIR);
-    let vert_cache_path = cache_dir.join(format!("cube_{cache_hash:016x}.vert.bin"));
+    let task_cache_path = cache_dir.join(format!("cube_{cache_hash:016x}.task.bin"));
+    let mesh_cache_path = cache_dir.join(format!("cube_{cache_hash:016x}.mesh.bin"));
     let frag_cache_path = cache_dir.join(format!("cube_{cache_hash:016x}.frag.bin"));
 
-    // Fast path: attempt loading pre-compiled native GPU shader binaries from disk!
-    if let (Ok(vert_bin), Ok(frag_bin)) = (fs::read(&vert_cache_path), fs::read(&frag_cache_path)) {
+    let bin_flags = vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP
+        | vk::ShaderCreateFlagsEXT::INDIRECT_BINDABLE;
+
+    if let (Ok(task_bin), Ok(mesh_bin), Ok(frag_bin)) = (
+        fs::read(&task_cache_path),
+        fs::read(&mesh_cache_path),
+        fs::read(&frag_cache_path),
+    ) {
         let bin_infos = [
             vk::ShaderCreateInfoEXT::default()
-                .flags(vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP)
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .next_stage(vk::ShaderStageFlags::FRAGMENT)
+                .flags(bin_flags)
+                .stage(vk::ShaderStageFlags::TASK_EXT)
+                .next_stage(vk::ShaderStageFlags::MESH_EXT)
                 .code_type(vk::ShaderCodeTypeEXT::BINARY)
-                .code(&vert_bin)
+                .code(&task_bin)
                 .name(c"main"),
             vk::ShaderCreateInfoEXT::default()
-                .flags(vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP)
+                .flags(bin_flags)
+                .stage(vk::ShaderStageFlags::MESH_EXT)
+                .next_stage(vk::ShaderStageFlags::FRAGMENT)
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&mesh_bin)
+                .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(bin_flags)
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .next_stage(vk::ShaderStageFlags::empty())
                 .code_type(vk::ShaderCodeTypeEXT::BINARY)
@@ -3371,11 +3727,12 @@ fn create_or_load_heap_shader_objects(
                 tracing::info!(
                     cache_hit = true,
                     shader_load_ms = format_args!("{:.3}", start.elapsed().as_secs_f64() * 1_000.0),
-                    vert_binary_bytes = vert_bin.len(),
+                    task_binary_bytes = task_bin.len(),
+                    mesh_binary_bytes = mesh_bin.len(),
                     frag_binary_bytes = frag_bin.len(),
-                    "Loaded native untyped-pointer heap shader objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
+                    "Loaded native Task/Mesh/OpenPBR shader objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
                 );
-                return Ok((shaders[0], shaders[1]));
+                return Ok((shaders[0], shaders[1], shaders[2]));
             }
             Err((partial, err)) => {
                 for s in partial {
@@ -3391,16 +3748,21 @@ fn create_or_load_heap_shader_objects(
         }
     }
 
-    // Cold path: compile & link native SPV_EXT_descriptor_heap + SPV_KHR_untyped_pointers SPIR-V
-    // directly with ZERO VkShaderDescriptorSetAndBindingMappingInfoEXT!
-    let heap_flags = vk::ShaderCreateFlagsEXT::LINK_STAGE | vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
+    let heap_flags = vk::ShaderCreateFlagsEXT::LINK_STAGE | bin_flags;
     let shader_infos = [
         vk::ShaderCreateInfoEXT::default()
             .flags(heap_flags)
-            .stage(vk::ShaderStageFlags::VERTEX)
+            .stage(vk::ShaderStageFlags::TASK_EXT)
+            .next_stage(vk::ShaderStageFlags::MESH_EXT)
+            .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+            .code(TASK_SPV)
+            .name(c"main"),
+        vk::ShaderCreateInfoEXT::default()
+            .flags(heap_flags)
+            .stage(vk::ShaderStageFlags::MESH_EXT)
             .next_stage(vk::ShaderStageFlags::FRAGMENT)
             .code_type(vk::ShaderCodeTypeEXT::SPIRV)
-            .code(VERT_SPV)
+            .code(MESH_SPV)
             .name(c"main"),
         vk::ShaderCreateInfoEXT::default()
             .flags(heap_flags)
@@ -3411,19 +3773,24 @@ fn create_or_load_heap_shader_objects(
             .name(c"main"),
     ];
 
-    let shaders = unsafe { shader_object.create_shaders(&shader_infos, None) }
-        .map_err(|(_, e)| format!("vkCreateShadersEXT (DESCRIPTOR_HEAP + untyped pointers) failed: {e:?}"))?;
+    let shaders = unsafe { shader_object.create_shaders(&shader_infos, None) }.map_err(|(_, e)| {
+        format!("vkCreateShadersEXT (TASK + MESH + FRAGMENT + DESCRIPTOR_HEAP + INDIRECT_BINDABLE) failed: {e:?}")
+    })?;
 
-    let mut vert_bin_len = 0usize;
+    let mut task_bin_len = 0usize;
+    let mut mesh_bin_len = 0usize;
     let mut frag_bin_len = 0usize;
-    if let (Ok(vert_bin), Ok(frag_bin)) = (
+    if let (Ok(task_bin), Ok(mesh_bin), Ok(frag_bin)) = (
         unsafe { shader_object.get_shader_binary_data(shaders[0]) },
         unsafe { shader_object.get_shader_binary_data(shaders[1]) },
+        unsafe { shader_object.get_shader_binary_data(shaders[2]) },
     ) {
-        vert_bin_len = vert_bin.len();
+        task_bin_len = task_bin.len();
+        mesh_bin_len = mesh_bin.len();
         frag_bin_len = frag_bin.len();
         if fs::create_dir_all(&cache_dir).is_ok() {
-            let _ = fs::write(&vert_cache_path, &vert_bin);
+            let _ = fs::write(&task_cache_path, &task_bin);
+            let _ = fs::write(&mesh_cache_path, &mesh_bin);
             let _ = fs::write(&frag_cache_path, &frag_bin);
         }
     }
@@ -3431,14 +3798,16 @@ fn create_or_load_heap_shader_objects(
     tracing::info!(
         cache_hit = false,
         shader_load_ms = format_args!("{:.3}", start.elapsed().as_secs_f64() * 1_000.0),
-        vert_spv_bytes = VERT_SPV.len(),
-        vert_binary_bytes = vert_bin_len,
+        task_spv_bytes = TASK_SPV.len(),
+        task_binary_bytes = task_bin_len,
+        mesh_spv_bytes = MESH_SPV.len(),
+        mesh_binary_bytes = mesh_bin_len,
         frag_spv_bytes = FRAG_SPV.len(),
         frag_binary_bytes = frag_bin_len,
-        "Compiled shader objects from SPIR-V and saved native binaries to .shader_cache/"
+        "Compiled Task/Mesh/OpenPBR shader objects from Slang SPIR-V and saved native binaries"
     );
 
-    Ok((shaders[0], shaders[1]))
+    Ok((shaders[0], shaders[1], shaders[2]))
 }
 
 fn create_timeline_semaphore(device: &Device) -> Result<vk::Semaphore, String> {

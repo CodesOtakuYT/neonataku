@@ -52,14 +52,15 @@ struct FrameConstants
 {
     column_major float4x4 mvp;
     column_major float4x4 model;
+    uint64_t vertices_bda;
+    uint64_t meshlets_bda;
+    uint64_t tri_indices_bda;
+    uint meshlet_count;
     float time;
-    uint vertex_desc_idx;
     uint albedo_desc_idx;
     uint arm_desc_idx;
     uint normal_desc_idx;
     uint sampler_desc_idx;
-    uint _pad0;
-    uint _pad1;
 };
 
 [[vk::push_constant]]
@@ -239,14 +240,15 @@ struct FrameConstants
 {
     column_major float4x4 mvp;
     column_major float4x4 model;
+    uint64_t vertices_bda;
+    uint64_t meshlets_bda;
+    uint64_t tri_indices_bda;
+    uint meshlet_count;
     float time;
-    uint vertex_desc_idx;
     uint albedo_desc_idx;
     uint arm_desc_idx;
     uint normal_desc_idx;
     uint sampler_desc_idx;
-    uint _pad0;
-    uint _pad1;
 };
 
 [[vk::push_constant]]
@@ -399,25 +401,20 @@ def main() -> None:
     elem = renderable_elements[0]
     shader = generator.generate(elem.getName(), elem, context)
 
-    raw_vert = shader.getSourceCode("vertex")
     raw_frag = shader.getSourceCode("pixel")
 
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    (RAW_DIR / "open_pbr_cube.vert.slang").write_text(raw_vert, encoding="utf-8")
     (RAW_DIR / "open_pbr_cube.frag.slang").write_text(raw_frag, encoding="utf-8")
 
     surface_node = doc.getNode("SR_neon_cube")
-    adapted_vert = adapt_vertex_shader()
     adapted_frag = adapt_fragment_shader(raw_frag, surface_node)
 
     SHADERS_DIR.mkdir(parents=True, exist_ok=True)
-    (SHADERS_DIR / "cube.vert.slang").write_text(adapted_vert, encoding="utf-8")
     (SHADERS_DIR / "cube.frag.slang").write_text(adapted_frag, encoding="utf-8")
 
     print(
         f"Generated raw MaterialX OpenPBR Slang baseline ({len(raw_frag)} B) "
-        f"and adapted shaders/cube.vert.slang ({len(adapted_vert)} B) + "
-        f"shaders/cube.frag.slang ({len(adapted_frag)} B)"
+        f"and adapted shaders/cube.frag.slang ({len(adapted_frag)} B)"
     )
 
 

@@ -45,14 +45,15 @@ struct FrameConstants
 {
     column_major float4x4 mvp;
     column_major float4x4 model;
+    uint64_t vertices_bda;
+    uint64_t meshlets_bda;
+    uint64_t tri_indices_bda;
+    uint meshlet_count;
     float time;
-    uint vertex_desc_idx;
     uint albedo_desc_idx;
     uint arm_desc_idx;
     uint normal_desc_idx;
     uint sampler_desc_idx;
-    uint _pad0;
-    uint _pad1;
 };
 
 [[vk::push_constant]]

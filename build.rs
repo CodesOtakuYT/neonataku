@@ -16,38 +16,44 @@ fn find_slangc() -> PathBuf {
     PathBuf::from("slangc")
 }
 
-fn compile_slang(slangc: &Path, src_path: &str, out_name: &str, stage: &str) {
+fn compile_slang(slangc: &Path, src_path: &str, out_name: &str, stage: &str, extra_caps: &[&str]) {
     println!("cargo::rerun-if-changed={src_path}");
 
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
     let out_path = Path::new(&out_dir).join(out_name);
 
-    let output = Command::new(slangc)
-        .args([
-            src_path,
-            "-target",
-            "spirv",
-            "-profile",
-            "spirv_1_6",
-            "-O3",
-            "-emit-spirv-directly",
-            "-fvk-use-entrypoint-name",
-            "-capability",
-            "spvDescriptorHeapEXT",
-            "-entry",
-            "main",
-            "-stage",
-            stage,
-            "-o",
-            out_path.to_str().expect("non-UTF8 OUT_DIR"),
-        ])
-        .output()
-        .unwrap_or_else(|e| {
-            panic!(
-                "Failed to invoke Slang compiler at '{}': {e}\nInstall Slang into .tools/slang or set SLANG_DIR / PATH.",
-                slangc.display()
-            )
-        });
+    let mut cmd = Command::new(slangc);
+    cmd.args([
+        src_path,
+        "-target",
+        "spirv",
+        "-profile",
+        "spirv_1_6",
+        "-O3",
+        "-emit-spirv-directly",
+        "-fvk-use-entrypoint-name",
+        "-fvk-use-scalar-layout",
+        "-capability",
+        "spvDescriptorHeapEXT",
+    ]);
+    for cap in extra_caps {
+        cmd.args(["-capability", cap]);
+    }
+    cmd.args([
+        "-entry",
+        "main",
+        "-stage",
+        stage,
+        "-o",
+        out_path.to_str().expect("non-UTF8 OUT_DIR"),
+    ]);
+
+    let output = cmd.output().unwrap_or_else(|e| {
+        panic!(
+            "Failed to invoke Slang compiler at '{}': {e}\nInstall Slang into .tools/slang or set SLANG_DIR / PATH.",
+            slangc.display()
+        )
+    });
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -62,6 +68,29 @@ fn compile_slang(slangc: &Path, src_path: &str, out_name: &str, stage: &str) {
 fn main() {
     println!("cargo::rerun-if-env-changed=SLANG_DIR");
     let slangc = find_slangc();
-    compile_slang(&slangc, "shaders/cube.vert.slang", "cube.vert.spv", "vertex");
-    compile_slang(&slangc, "shaders/cube.frag.slang", "cube.frag.spv", "fragment");
+    compile_slang(
+        &slangc,
+        "shaders/cube.task.slang",
+        "cube.task.spv",
+        "amplification",
+        &[
+            "spvMeshShadingEXT",
+            "spvGroupNonUniform",
+            "spvGroupNonUniformBallot",
+        ],
+    );
+    compile_slang(
+        &slangc,
+        "shaders/cube.mesh.slang",
+        "cube.mesh.spv",
+        "mesh",
+        &["spvMeshShadingEXT"],
+    );
+    compile_slang(
+        &slangc,
+        "shaders/cube.frag.slang",
+        "cube.frag.spv",
+        "fragment",
+        &[],
+    );
 }
