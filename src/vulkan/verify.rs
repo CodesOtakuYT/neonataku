@@ -111,7 +111,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         device.create_image(
             &vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(vk::Format::R8G8B8A8_UNORM)
+                .format(vk::Format::R8G8B8A8_SRGB)
                 .extent(vk::Extent3D {
                     width: WIDTH,
                     height: HEIGHT,
@@ -152,7 +152,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
             &vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk::Format::R8G8B8A8_UNORM)
+                .format(vk::Format::R8G8B8A8_SRGB)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,

@@ -2407,5 +2407,5 @@ float4 main(VertexData _vd) : SV_Target0
 
     // Apply micro-cavity AO + glTF emissive glow and ACES filmic tone mapping (linear -> B8G8R8A8_SRGB)
     float3 hdr = openpbr_out.color * lerp(0.28, 1.0, ao) + emissive * 2.4;
-    return float4(aces_filmic(hdr), 1.0);
+    return float4(aces_filmic(hdr * 0.55), 1.0);
 }

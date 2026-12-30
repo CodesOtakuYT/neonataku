@@ -40,6 +40,6 @@ float4 main(SkyVertOut input) : SV_Target0
         DescriptorHandle<SamplerState>(uint2(pc.sampler_idx, 0));
 
     float3 hdr = env_cube.SampleLevel(samp, dir, 0.0).rgb;
-    float3 mapped = aces_tonemap(hdr * 0.95);
+    float3 mapped = aces_tonemap(hdr * 0.55);
     return float4(mapped, 1.0);
 }
