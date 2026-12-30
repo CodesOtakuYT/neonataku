@@ -48,6 +48,26 @@ pub struct MeshAsset {
     pub bound_center_radius: [f32; 4],
 }
 
+/// Bindless PBR material entry stored in `HostBdaArena` (`MaterialGpu*`) and indexed per draw.
+/// Supports both glTF 2.0/2.1 Metallic-Roughness + Emissive + AO + Normal maps and procedural PBR.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct MaterialGpu {
+    pub base_color_factor: [f32; 4],
+    /// `xyz` = emissive factor, `w` = roughness factor.
+    pub emissive_roughness: [f32; 4],
+    /// `x` = metallic factor, `y` = coat weight, `z` = normal scale, `w` = occlusion strength.
+    pub metallic_coat_normal_ao: [f32; 4],
+    /// Bindless `ResourceHeapEXT` index for albedo/baseColor texture.
+    pub albedo_tex_idx: u32,
+    /// Bindless `ResourceHeapEXT` index for metallic-roughness (G=rough, B=metal) texture.
+    pub mr_tex_idx: u32,
+    /// Bindless `ResourceHeapEXT` index for tangent-space normal map.
+    pub normal_tex_idx: u32,
+    /// Low 16 bits = `emissive_tex_idx`, high 16 bits = `ao_tex_idx` (both bindless `ResourceHeapEXT`).
+    pub emissive_ao_packed: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct OrbitSeed {
@@ -57,7 +77,7 @@ pub struct OrbitSeed {
     pub transform_params: [f32; 4],
     /// `rgb` = albedo tint multiplier, `w` = roughness scale
     pub tint_roughness: [f32; 4],
-    /// `x` = metalness bias, `y` = coat weight scale, `z` = mesh_family (0..3), `w` = shader_index (2 or 3)
+    /// `x` = material_id (u32 as f32), `y` = asset_lod0_idx (u32 as f32), `z` = has_lod1 (0 or 1), `w` = shader_index (2 or 3)
     pub material_mesh: [f32; 4],
 }
 
@@ -110,7 +130,19 @@ impl SceneGeometry {
         geom
     }
 
-    fn append_mesh(&mut self, verts: &[Vertex], indices: &[u32]) {
+    pub fn new_empty() -> Self {
+        Self {
+            vertices: Vec::new(),
+            meshlets: Vec::new(),
+            meshlet_vertices: Vec::new(),
+            meshlet_triangles: Vec::new(),
+            assets: Vec::new(),
+            total_triangles: 0,
+        }
+    }
+
+    pub fn append_mesh(&mut self, verts: &[Vertex], indices: &[u32]) -> u32 {
+        let asset_idx = self.assets.len() as u32;
         let base_vertex = self.vertices.len() as u32;
         self.vertices.extend_from_slice(verts);
 
@@ -135,6 +167,7 @@ impl SceneGeometry {
             _pad1: 0,
             bound_center_radius: mesh_bound,
         });
+        asset_idx
     }
 }
 

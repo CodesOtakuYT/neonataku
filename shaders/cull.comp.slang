@@ -1,7 +1,5 @@
 // Vulkan 1.4 100% GPU-Driven Compute Kinematics + Frustum Culling + LOD Selection Shader
-// - ZERO per-frame CPU instance math or buffer uploads (O(1) CPU cost from 256 to 16,384+ objects!)
-// - Writes per-draw payload (`DrawData`) + ultra-lean 48-byte `DgcMeshDrawCommand` (16 B PUSH_DATA!)
-//   directly into DEVICE_LOCAL VRAM using lock-free warp ballot compaction
+// Supports both glTF 2.0/2.1 multi-material scenes and 16K procedural galaxy scenes!
 
 struct MeshAsset
 {
@@ -17,7 +15,7 @@ struct OrbitSeed
     float4 orbit_params;     // x=radius, y=orbit_speed, z=initial_angle, w=vertical_amp
     float4 transform_params; // x=base_y, y=scale, z=spin_y, w=spin_x
     float4 tint_roughness;   // rgb=albedo tint, w=roughness scale
-    float4 material_mesh;    // x=metal_bias, y=coat_scale, z=mesh_family (0..3), w=shader_idx (2|3)
+    float4 material_mesh;    // x=material_id, y=asset_lod0_idx, z=has_lod1 (0|1), w=shader_idx (2|3)
 };
 
 struct DrawData
@@ -29,7 +27,7 @@ struct DrawData
     uint meshlet_offset;
     uint meshlet_count;
     uint instance_id;
-    uint _pad0;
+    uint material_id;
 };
 
 struct DgcMeshDrawCommand
@@ -56,6 +54,7 @@ struct SceneGlobals
     DgcMeshDrawCommand* out_cmds;
     uint* out_draw_count;
     DrawData* out_draw_data;
+    uint64_t materials_bda;
     uint64_t vertices_bda;
     uint64_t meshlets_bda;
     uint64_t meshlet_verts_bda;
@@ -63,11 +62,7 @@ struct SceneGlobals
     uint instance_count;
     uint forced_shader_idx;
     uint debug_mode;
-    uint albedo_desc_idx;
-    uint arm_desc_idx;
-    uint normal_desc_idx;
     uint sampler_desc_idx;
-    uint _pad0;
 };
 
 struct CullPushConstants
@@ -107,6 +102,7 @@ void main(uint gid : SV_DispatchThreadID)
     MeshAsset mesh = (MeshAsset)0;
     float4x4 model = float4x4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);
     uint shader_idx = 2u;
+    uint material_id = 0u;
 
     if (gid < g.instance_count)
     {
@@ -120,11 +116,14 @@ void main(uint gid : SV_DispatchThreadID)
 
         float scale = seed.transform_params.y;
         float ry = t * seed.transform_params.z + seed.orbit_params.z;
-        float rx = 0.35 + t * seed.transform_params.w + seed.orbit_params.z * 0.7;
+        float rx = (seed.transform_params.w != 0.0)
+            ? (0.35 + t * seed.transform_params.w + seed.orbit_params.z * 0.7)
+            : 0.0;
         model = build_trs(pos, rx, ry, scale);
 
-        uint family = uint(seed.material_mesh.z + 0.5);
-        uint lod0_idx = family * 2u;
+        material_id = uint(seed.material_mesh.x + 0.5);
+        uint lod0_idx = uint(seed.material_mesh.y + 0.5);
+        bool has_lod1 = seed.material_mesh.z > 0.5;
         MeshAsset lod0 = g.meshes[lod0_idx];
 
         float3 world_center = mul(model, float4(lod0.bound_center_radius.xyz, 1.0)).xyz;
@@ -145,13 +144,12 @@ void main(uint gid : SV_DispatchThreadID)
         {
             float cam_dist = length(world_center - g.camera_pos_time.xyz);
             float projected = world_radius / max(cam_dist, 0.25);
-            uint chosen_mesh = (gid == 0u || projected > 0.055) ? lod0_idx : (lod0_idx + 1u);
+            uint chosen_mesh = (!has_lod1 || gid == 0u || projected > 0.055) ? lod0_idx : (lod0_idx + 1u);
             mesh = g.meshes[chosen_mesh];
             shader_idx = uint(seed.material_mesh.w + 0.5);
         }
     }
 
-    // Lock-free warp ballot compaction: at most 1 atomic per 32 instances!
     uint lane_offset = WavePrefixCountBits(visible);
     uint wave_total = WaveActiveCountBits(visible);
     uint wave_base = 0;
@@ -170,11 +168,11 @@ void main(uint gid : SV_DispatchThreadID)
             dd.mvp = mul(g.view_proj, model);
             dd.model = model;
             dd.tint_roughness = seed.tint_roughness;
-            dd.metal_params = float4(seed.material_mesh.x, seed.material_mesh.y, 0.0, 0.0);
+            dd.metal_params = float4(0.0, 1.0, 0.0, 0.0);
             dd.meshlet_offset = mesh.meshlet_offset;
             dd.meshlet_count = mesh.meshlet_count;
             dd.instance_id = gid;
-            dd._pad0 = 0u;
+            dd.material_id = material_id;
             g.out_draw_data[out_idx] = dd;
 
             DgcMeshDrawCommand cmd;

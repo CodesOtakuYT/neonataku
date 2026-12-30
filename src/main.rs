@@ -1,9 +1,12 @@
 mod camera;
+mod gltf_loader;
 mod math;
 mod mesh;
 mod observability;
 mod texture;
 mod vulkan;
+
+use std::path::PathBuf;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -14,8 +17,8 @@ use winit::window::{Window, WindowId};
 
 use vulkan::VulkanRenderer;
 
-#[derive(Default)]
 struct App {
+    gltf_path: Option<PathBuf>,
     window: Option<Window>,
     renderer: Option<VulkanRenderer>,
 }
@@ -28,13 +31,14 @@ impl ApplicationHandler for App {
 
         let _span = tracing::info_span!("app_init").entered();
         let attrs = Window::default_attributes()
-            .with_title("Neonataku Vulkan 1.4 GPU-Driven Engine (Compute Cull + DGC + Mesh Shaders + OpenPBR)")
+            .with_title("Neonataku Vulkan 1.4 GPU-Driven Engine (glTF + MaterialX OpenPBR + DGC + Mesh Shaders)")
             .with_inner_size(LogicalSize::new(1280, 800));
 
         let window = event_loop
             .create_window(attrs)
             .expect("failed to create window");
-        let renderer = VulkanRenderer::new(&window).expect("failed to initialize Vulkan 1.4");
+        let renderer = VulkanRenderer::new(&window, self.gltf_path.as_deref())
+            .expect("failed to initialize Vulkan 1.4");
 
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -82,22 +86,22 @@ impl ApplicationHandler for App {
                 }
                 KeyCode::Digit1 if !repeat => {
                     if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.set_instance_count(256);
+                        renderer.select_instance_preset(0);
                     }
                 }
                 KeyCode::Digit2 if !repeat => {
                     if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.set_instance_count(1_024);
+                        renderer.select_instance_preset(1);
                     }
                 }
                 KeyCode::Digit3 if !repeat => {
                     if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.set_instance_count(4_096);
+                        renderer.select_instance_preset(2);
                     }
                 }
                 KeyCode::Digit4 if !repeat => {
                     if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.set_instance_count(16_384);
+                        renderer.select_instance_preset(3);
                     }
                 }
                 _ => {}
@@ -153,12 +157,31 @@ impl ApplicationHandler for App {
     }
 }
 
+fn parse_gltf_arg() -> Option<PathBuf> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--galaxy") {
+        return None;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--gltf")
+        && let Some(p) = args.get(pos + 1)
+    {
+        return Some(PathBuf::from(p));
+    }
+    let default_glb = PathBuf::from("assets/DamagedHelmet.glb");
+    if default_glb.is_file() {
+        Some(default_glb)
+    } else {
+        None
+    }
+}
+
 fn main() {
     observability::init_tracing();
 
+    let gltf_path = parse_gltf_arg();
     if std::env::args().any(|arg| arg == "--verify") {
         let _span = tracing::info_span!("headless_verify").entered();
-        if let Err(err) = vulkan::run_headless_verify() {
+        if let Err(err) = vulkan::run_headless_verify(gltf_path.as_deref()) {
             tracing::error!(error = %err, "Headless GPU verification failed");
             std::process::exit(1);
         }
@@ -167,6 +190,10 @@ fn main() {
 
     let event_loop = EventLoop::new().expect("failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::default();
+    let mut app = App {
+        gltf_path,
+        window: None,
+        renderer: None,
+    };
     event_loop.run_app(&mut app).expect("event loop error");
 }

@@ -22,6 +22,7 @@ struct SceneGlobals
     uint64_t out_cmds_bda;
     uint64_t out_draw_count_bda;
     uint64_t out_draw_data_bda;
+    uint64_t materials_bda;
     uint64_t vertices_bda;
     uint64_t meshlets_bda;
     uint64_t meshlet_verts_bda;
@@ -29,11 +30,7 @@ struct SceneGlobals
     uint instance_count;
     uint forced_shader_idx;
     uint debug_mode;
-    uint albedo_desc_idx;
-    uint arm_desc_idx;
-    uint normal_desc_idx;
     uint sampler_desc_idx;
-    uint _pad0;
 };
 
 struct DrawRefPushData

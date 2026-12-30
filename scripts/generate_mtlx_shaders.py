@@ -236,6 +236,17 @@ LightData mx_get_light(int idx)
     return l;
 }
 
+struct MaterialGpu
+{
+    float4 base_color_factor;
+    float4 emissive_roughness;
+    float4 metallic_coat_normal_ao;
+    uint albedo_tex_idx;
+    uint mr_tex_idx;
+    uint normal_tex_idx;
+    uint emissive_ao_packed;
+};
+
 struct DrawData
 {
     column_major float4x4 mvp;
@@ -245,7 +256,7 @@ struct DrawData
     uint meshlet_offset;
     uint meshlet_count;
     uint instance_id;
-    uint _pad0;
+    uint material_id;
 };
 
 struct SceneGlobals
@@ -258,6 +269,7 @@ struct SceneGlobals
     uint64_t out_cmds_bda;
     uint64_t out_draw_count_bda;
     uint64_t out_draw_data_bda;
+    MaterialGpu* materials;
     uint64_t vertices_bda;
     uint64_t meshlets_bda;
     uint64_t meshlet_verts_bda;
@@ -265,11 +277,7 @@ struct SceneGlobals
     uint instance_count;
     uint forced_shader_idx;
     uint debug_mode;
-    uint albedo_desc_idx;
-    uint arm_desc_idx;
-    uint normal_desc_idx;
     uint sampler_desc_idx;
-    uint _pad0;
 };
 
 struct DrawRefPushData
@@ -319,28 +327,37 @@ float4 main(VertexData _vd) : SV_Target0
     vd = _vd;
     DrawData d = *pc.draw;
     SceneGlobals g = *pc.globals;
+    MaterialGpu mat = g.materials[d.material_id];
 
     float3 N_geom = normalize(vd.normalWorld);
     float3 T_geom = normalize(vd.tangentWorld);
     float3 B_geom = normalize(vd.bitangentWorld);
 
-    DescriptorHandle<Texture2D> albedoTex = DescriptorHandle<Texture2D>(uint2(g.albedo_desc_idx, 0));
-    DescriptorHandle<Texture2D> armTex = DescriptorHandle<Texture2D>(uint2(g.arm_desc_idx, 0));
-    DescriptorHandle<Texture2D> normalTex = DescriptorHandle<Texture2D>(uint2(g.normal_desc_idx, 0));
+    uint emissive_idx = mat.emissive_ao_packed & 0xFFFFu;
+    uint ao_idx = (mat.emissive_ao_packed >> 16u) & 0xFFFFu;
+
+    DescriptorHandle<Texture2D> albedoTex = DescriptorHandle<Texture2D>(uint2(mat.albedo_tex_idx, 0));
+    DescriptorHandle<Texture2D> mrTex = DescriptorHandle<Texture2D>(uint2(mat.mr_tex_idx, 0));
+    DescriptorHandle<Texture2D> normalTex = DescriptorHandle<Texture2D>(uint2(mat.normal_tex_idx, 0));
+    DescriptorHandle<Texture2D> emissiveTex = DescriptorHandle<Texture2D>(uint2(emissive_idx, 0));
+    DescriptorHandle<Texture2D> aoTex = DescriptorHandle<Texture2D>(uint2(ao_idx, 0));
     DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
 
     float3 albedo_tex = (*albedoTex).Sample(*linearSamp, vd.texcoord_0).rgb;
-    float3 arm_tex = (*armTex).Sample(*linearSamp, vd.texcoord_0).rgb;
+    float3 mr_tex = (*mrTex).Sample(*linearSamp, vd.texcoord_0).rgb;
     float3 normal_tex = (*normalTex).Sample(*linearSamp, vd.texcoord_0).rgb;
+    float3 emissive_tex = (*emissiveTex).Sample(*linearSamp, vd.texcoord_0).rgb;
+    float ao_tex = (*aoTex).Sample(*linearSamp, vd.texcoord_0).r;
 
-    float ao = arm_tex.r;
-    float roughness = clamp(arm_tex.g * d.tint_roughness.w, 0.04, 1.0);
-    float metalness = clamp(arm_tex.b + d.metal_params.x, 0.0, 1.0);
-    float coat_w = clamp({coat_weight:.6f} * d.metal_params.y, 0.0, 1.0);
-    float3 base_color = albedo_tex * lerp(float3(0.88), vd.color * 1.12, 0.38) * d.tint_roughness.rgb;
+    float ao = lerp(1.0, ao_tex, mat.metallic_coat_normal_ao.w);
+    float roughness = clamp(mr_tex.g * mat.emissive_roughness.w * d.tint_roughness.w, 0.04, 1.0);
+    float metalness = clamp(mr_tex.b * mat.metallic_coat_normal_ao.x, 0.0, 1.0);
+    float coat_w = clamp(mat.metallic_coat_normal_ao.y, 0.0, 1.0);
+    float3 base_color = albedo_tex * mat.base_color_factor.rgb * vd.color * d.tint_roughness.rgb;
+    float3 emissive = emissive_tex * mat.emissive_roughness.rgb;
 
     float3 mapped_normal = float3(0.0);
-    mx_normalmap_float(normal_tex, 1.0, N_geom, T_geom, B_geom, mapped_normal);
+    mx_normalmap_float(normal_tex, mat.metallic_coat_normal_ao.z, N_geom, T_geom, B_geom, mapped_normal);
 
     surfaceshader openpbr_out = {{ float3(0.0), float3(0.0) }};
     NG_open_pbr_surface_surfaceshader(
@@ -388,8 +405,8 @@ float4 main(VertexData _vd) : SV_Target0
         openpbr_out
     );
 
-    // Apply micro-cavity AO from ARM.r and ACES filmic tone mapping (output linear into B8G8R8A8_SRGB)
-    float3 hdr = openpbr_out.color * lerp(0.35, 1.0, ao);
+    // Apply micro-cavity AO + glTF emissive glow and ACES filmic tone mapping (linear -> B8G8R8A8_SRGB)
+    float3 hdr = openpbr_out.color * lerp(0.28, 1.0, ao) + emissive * 2.4;
     return float4(aces_filmic(hdr), 1.0);
 }}
 """

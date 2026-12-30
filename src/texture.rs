@@ -18,11 +18,31 @@ pub struct PbrTextureSet {
     pub normal: ProceduralTexture,
 }
 
+pub struct TextureSource {
+    pub tex: ProceduralTexture,
+    pub srgb: bool,
+}
+
 #[derive(Clone, Copy)]
-enum MipMode {
+pub enum MipMode {
     Srgb,
     Linear,
     NormalMap,
+}
+
+pub fn solid_texture_1x1(rgba: [u8; 4], srgb: bool) -> TextureSource {
+    TextureSource {
+        tex: ProceduralTexture {
+            width: 1,
+            height: 1,
+            mips: vec![MipLevel {
+                width: 1,
+                height: 1,
+                rgba: rgba.to_vec(),
+            }],
+        },
+        srgb,
+    }
 }
 
 /// Generates a cohesive procedural PBR material set (Albedo + ARM + Tangent-Space Normal)
@@ -154,7 +174,7 @@ pub fn generate_pbr_texture_set(size: u32) -> PbrTextureSet {
     }
 }
 
-fn build_mip_chain(
+pub fn build_mip_chain(
     width: u32,
     height: u32,
     base_rgba: Vec<u8>,

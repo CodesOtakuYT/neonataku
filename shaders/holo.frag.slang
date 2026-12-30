@@ -1,5 +1,16 @@
 // Vulkan 1.4 Holographic Tech-Accent Fragment Shader (IndirectExecutionSetEXT slot 3)
 
+struct MaterialGpu
+{
+    float4 base_color_factor;
+    float4 emissive_roughness;
+    float4 metallic_coat_normal_ao;
+    uint albedo_tex_idx;
+    uint mr_tex_idx;
+    uint normal_tex_idx;
+    uint emissive_ao_packed;
+};
+
 struct DrawData
 {
     column_major float4x4 mvp;
@@ -9,7 +20,7 @@ struct DrawData
     uint meshlet_offset;
     uint meshlet_count;
     uint instance_id;
-    uint _pad0;
+    uint material_id;
 };
 
 struct SceneGlobals
@@ -22,6 +33,7 @@ struct SceneGlobals
     uint64_t out_cmds_bda;
     uint64_t out_draw_count_bda;
     uint64_t out_draw_data_bda;
+    MaterialGpu* materials;
     uint64_t vertices_bda;
     uint64_t meshlets_bda;
     uint64_t meshlet_verts_bda;
@@ -29,11 +41,7 @@ struct SceneGlobals
     uint instance_count;
     uint forced_shader_idx;
     uint debug_mode;
-    uint albedo_desc_idx;
-    uint arm_desc_idx;
-    uint normal_desc_idx;
     uint sampler_desc_idx;
-    uint _pad0;
 };
 
 struct DrawRefPushData
@@ -78,7 +86,8 @@ float4 main(VertexData vd) : SV_Target0
     float3 T_geom = normalize(vd.tangentWorld);
     float3 B_geom = normalize(vd.bitangentWorld);
 
-    DescriptorHandle<Texture2D> normalTex = DescriptorHandle<Texture2D>(uint2(g.normal_desc_idx, 0));
+    MaterialGpu mat = g.materials[d.material_id];
+    DescriptorHandle<Texture2D> normalTex = DescriptorHandle<Texture2D>(uint2(mat.normal_tex_idx, 0));
     DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
 
     float3 n_sample = (*normalTex).Sample(*linearSamp, vd.texcoord_0).rgb * 2.0 - 1.0;

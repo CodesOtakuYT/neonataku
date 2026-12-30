@@ -2,7 +2,7 @@ use std::f32::consts::TAU;
 use std::ffi::{CStr, CString, c_void};
 use std::fs;
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Instant;
 
@@ -12,12 +12,13 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::camera::OrbitCamera;
+use crate::gltf_loader::{LoadedScene, load_gltf_scene};
 use crate::math::{Mat4, extract_frustum_planes_reverse_z};
-use crate::mesh::{MeshAsset, Meshlet, OrbitSeed, SceneGeometry, Vertex};
+use crate::mesh::{MaterialGpu, MeshAsset, Meshlet, OrbitSeed, SceneGeometry, Vertex};
 use crate::observability::{
     FrameTelemetry, GpuObservability, PresentScanoutSample, qpc_frequency, qpc_now,
 };
-use crate::texture::{ProceduralTexture, generate_pbr_texture_set};
+use crate::texture::{TextureSource, generate_pbr_texture_set, solid_texture_1x1};
 
 const CULL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cull.comp.spv"));
 const TASK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scene.task.spv"));
@@ -86,6 +87,7 @@ struct SceneGlobals {
     out_cmds_bda: u64,
     out_draw_count_bda: u64,
     out_draw_data_bda: u64,
+    materials_bda: u64,
     vertices_bda: u64,
     meshlets_bda: u64,
     meshlet_verts_bda: u64,
@@ -93,11 +95,7 @@ struct SceneGlobals {
     instance_count: u32,
     forced_shader_idx: u32,
     debug_mode: u32,
-    albedo_desc_idx: u32,
-    arm_desc_idx: u32,
-    normal_desc_idx: u32,
     sampler_desc_idx: u32,
-    _pad0: u32,
 }
 
 #[repr(C)]
@@ -111,12 +109,13 @@ struct CullPushConstants {
 const _: () = assert!(mem::size_of::<Vertex>() == 80);
 const _: () = assert!(mem::size_of::<Meshlet>() == 64);
 const _: () = assert!(mem::size_of::<MeshAsset>() == 32);
+const _: () = assert!(mem::size_of::<MaterialGpu>() == 64);
 const _: () = assert!(mem::size_of::<OrbitSeed>() == 64);
 const _: () = assert!(mem::size_of::<DrawData>() == 176);
 const _: () = assert!(mem::size_of::<DgcMeshDrawCommand>() == 48);
 const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, draw_data_bda) == 16);
 const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, dispatch) == 32);
-const _: () = assert!(mem::size_of::<SceneGlobals>() == 280);
+const _: () = assert!(mem::size_of::<SceneGlobals>() == 272);
 
 #[inline]
 fn align_up(value: u64, alignment: u64) -> u64 {
@@ -165,7 +164,7 @@ fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
         orbit_params: [0.0, 0.0, 0.0, 0.0],
         transform_params: [0.0, 1.15, 0.45, 0.28],
         tint_roughness: [1.05, 0.94, 0.80, 0.70],
-        material_mesh: [0.38, 1.15, 0.0, SHADER_SLOT_OPENPBR as f32],
+        material_mesh: [0.0, 0.0, 1.0, SHADER_SLOT_OPENPBR as f32],
     });
 
     // 1..=12: Inner orbital ring of 12 Beveled Cubes
@@ -186,12 +185,7 @@ fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
             orbit_params: [2.25, 0.28, (i as f32 / 12.0) * TAU, 0.48],
             transform_params: [0.0, 0.46, 0.75, 0.55],
             tint_roughness: [c[0], c[1], c[2], 0.65 + 0.45 * ((i % 3) as f32 / 2.0)],
-            material_mesh: [
-                if i % 2 == 0 { 0.35 } else { -0.25 },
-                1.0,
-                1.0,
-                SHADER_SLOT_OPENPBR as f32,
-            ],
+            material_mesh: [0.0, 2.0, 1.0, SHADER_SLOT_OPENPBR as f32],
         });
     }
 
@@ -211,7 +205,7 @@ fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
             orbit_params: [3.05, -0.34, (i as f32 / 8.0) * TAU, 0.85],
             transform_params: [0.0, 0.66, 0.85, 0.65],
             tint_roughness: [c[0], c[1], c[2], 0.30],
-            material_mesh: [0.0, 0.0, 3.0, SHADER_SLOT_HOLO as f32],
+            material_mesh: [0.0, 6.0, 1.0, SHADER_SLOT_HOLO as f32],
         });
     }
 
@@ -224,7 +218,6 @@ fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
         let r3 = hash_f32(idx * 4 + 4);
 
         let arm = (idx % 4) as f32;
-        // Bias density toward inner-mid rings while reaching out to r=42
         let radial_t = r0.powf(0.72);
         let radius = 3.8 + radial_t * 38.0;
         let spiral_twist = radial_t * 4.8;
@@ -236,14 +229,13 @@ fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
         let vert_amp = 0.25 + r3 * 0.75;
         let scale = 0.24 + r3 * 0.42;
 
-        // Mix all 4 mesh families; ~20% are glowing Holographic Tech Rings swapped via IndirectExecutionSetEXT!
-        let (family, shader_slot, tint) = if idx % 5 == 0 {
+        let (lod0_idx, shader_slot, tint) = if idx % 5 == 0 {
             let c = holo_palette[(idx as usize) % holo_palette.len()];
-            (3.0, SHADER_SLOT_HOLO as f32, c)
+            (6.0, SHADER_SLOT_HOLO as f32, c)
         } else {
-            let fam = match idx % 3 {
-                0 => 2.0, // Geodesic Orb
-                1 => 1.0, // Beveled Cube
+            let lod0 = match idx % 3 {
+                0 => 4.0, // Geodesic Orb
+                1 => 2.0, // Beveled Cube
                 _ => 0.0, // Torus Knot
             };
             let hue = angle + radial_t * 2.5;
@@ -252,18 +244,59 @@ fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
                 0.68 + 0.32 * (hue + 2.094).cos(),
                 0.76 + 0.24 * (hue + 4.188).cos(),
             ];
-            (fam, SHADER_SLOT_OPENPBR as f32, c)
+            (lod0, SHADER_SLOT_OPENPBR as f32, c)
         };
 
         seeds.push(OrbitSeed {
             orbit_params: [radius, orbit_speed, angle, vert_amp],
             transform_params: [base_y, scale, 0.35 + r1 * 0.9, 0.25 + r2 * 0.7],
             tint_roughness: [tint[0], tint[1], tint[2], 0.42 + r2 * 0.65],
-            material_mesh: [if idx % 3 == 0 { 0.55 } else { 0.05 }, 0.9, family, shader_slot],
+            material_mesh: [0.0, lod0_idx, 1.0, shader_slot],
         });
     }
 
     seeds
+}
+
+fn load_scene(gltf_path: Option<&Path>) -> Result<LoadedScene, String> {
+    if let Some(path) = gltf_path {
+        return load_gltf_scene(path, MAX_INSTANCES, SHADER_SLOT_OPENPBR);
+    }
+    let pbr = generate_pbr_texture_set(256);
+    let textures = vec![
+        TextureSource {
+            tex: pbr.albedo,
+            srgb: true,
+        },
+        TextureSource {
+            tex: pbr.arm,
+            srgb: false,
+        },
+        TextureSource {
+            tex: pbr.normal,
+            srgb: false,
+        },
+        solid_texture_1x1([0, 0, 0, 255], false),
+    ];
+    let materials = vec![MaterialGpu {
+        base_color_factor: [1.0, 1.0, 1.0, 1.0],
+        emissive_roughness: [0.0, 0.0, 0.0, 1.0],
+        metallic_coat_normal_ao: [1.0, 0.65, 1.0, 1.0],
+        albedo_tex_idx: 0,
+        mr_tex_idx: 1,
+        normal_tex_idx: 2,
+        emissive_ao_packed: 3 | (1 << 16), // emissive = black(3), ao = arm.r(1)
+    }];
+    Ok(LoadedScene {
+        name: "16K Procedural Galaxy".into(),
+        geometry: SceneGeometry::build_showcase(),
+        textures,
+        materials,
+        seeds: generate_galaxy_seeds(MAX_INSTANCES),
+        default_instances: DEFAULT_INSTANCES,
+        preset_counts: [256, 1_024, 4_096, MAX_INSTANCES as u32],
+        camera_distance: 5.4,
+    })
 }
 
 /// Core Vulkan 1.4 device functions loaded directly from the Vulkan 1.4 device table.
@@ -413,6 +446,7 @@ struct HostBdaArena {
     meshlet_verts: SubBuffer,
     meshlet_tris: SubBuffer,
     mesh_assets: SubBuffer,
+    materials: SubBuffer,
     resource_heap: SubBuffer,
     sampler_heap: SubBuffer,
     scene_globals: SubBuffer,
@@ -456,9 +490,7 @@ struct TextureEntry {
 
 struct DeviceTextureArena {
     memory: vk::DeviceMemory,
-    albedo: TextureEntry,
-    arm: TextureEntry,
-    normal: TextureEntry,
+    entries: Vec<TextureEntry>,
 }
 
 struct DepthTarget {
@@ -476,9 +508,6 @@ struct DescriptorHeaps {
     sampler_reserved_offset: vk::DeviceSize,
     sampler_reserved_size: vk::DeviceSize,
 
-    albedo_desc_idx: u32,
-    arm_desc_idx: u32,
-    normal_desc_idx: u32,
     sampler_desc_idx: u32,
 }
 
@@ -576,6 +605,8 @@ pub struct VulkanRenderer {
     dgc_state: DgcState,
 
     camera: OrbitCamera,
+    scene_name: String,
+    preset_counts: [u32; 4],
     render_mode: u32,
     active_instances: u32,
     last_gpu_visible_draws: u32,
@@ -591,7 +622,7 @@ pub struct VulkanRenderer {
 }
 
 impl VulkanRenderer {
-    pub fn new(window: &Window) -> Result<Self, String> {
+    pub fn new(window: &Window, gltf_path: Option<&Path>) -> Result<Self, String> {
         let _init_span = tracing::info_span!("vulkan_init").entered();
         let entry = unsafe { Entry::load() }.map_err(|e| format!("Failed to load Vulkan: {e}"))?;
 
@@ -672,21 +703,15 @@ impl VulkanRenderer {
         obs.set_object_name(depth.image, c"Reverse-Z Depth Image (D32_SFLOAT, Dedicated)");
         obs.set_object_name(depth.view, c"Reverse-Z Depth View");
 
-        let scene_geom = SceneGeometry::build_showcase();
-        let pbr_cpu = generate_pbr_texture_set(256);
-        let texture_arena = create_pbr_texture_arena(
+        let scene = load_scene(gltf_path)?;
+        let texture_arena = create_texture_arena(
             &instance,
             gpu.physical_device,
             &device,
             &v14_fn,
-            &pbr_cpu.albedo,
-            &pbr_cpu.arm,
-            &pbr_cpu.normal,
+            &scene.textures,
             gpu.memory_priority,
         )?;
-        obs.set_object_name(texture_arena.albedo.image, c"PBR Albedo Texture (256x256, 9 mips)");
-        obs.set_object_name(texture_arena.arm.image, c"PBR ARM Texture (256x256, 9 mips)");
-        obs.set_object_name(texture_arena.normal.image, c"PBR Normal Texture (256x256, 9 mips)");
 
         let desc_heap_instance = ext::descriptor_heap::Instance::new(&entry, &instance);
         let (host_arena, heaps) = create_host_bda_arena_and_heaps(
@@ -697,7 +722,7 @@ impl VulkanRenderer {
             &v14_fn,
             &descriptor_heap,
             &texture_arena,
-            &scene_geom,
+            &scene,
             gpu.zero_init_memory,
             gpu.memory_priority,
         )?;
@@ -706,10 +731,11 @@ impl VulkanRenderer {
         obs.set_object_name(host_arena.meshlet_verts.buffer, c"Meshlet Vertex Indirection (Raw BDA)");
         obs.set_object_name(host_arena.meshlet_tris.buffer, c"Meshlet 8-bit Triangles (Raw BDA)");
         obs.set_object_name(host_arena.mesh_assets.buffer, c"MeshAsset Table (Raw BDA)");
+        obs.set_object_name(host_arena.materials.buffer, c"Bindless MaterialGpu[] Table (Raw BDA)");
         obs.set_object_name(host_arena.resource_heap.buffer, c"Image-Only ResourceHeapEXT");
         obs.set_object_name(host_arena.sampler_heap.buffer, c"SamplerHeapEXT");
         obs.set_object_name(host_arena.scene_globals.buffer, c"Per-Frame SceneGlobals (Raw BDA)");
-        obs.set_object_name(host_arena.seeds.buffer, c"Static 16K OrbitSeed[] (GPU Kinematics BDA)");
+        obs.set_object_name(host_arena.seeds.buffer, c"Static OrbitSeed[] (GPU Kinematics BDA)");
         obs.set_object_name(host_arena.draw_count_readback.buffer, c"Async 1-Frame-Delayed Draw Count Readback");
 
         let shaders = create_or_load_scene_shaders(
@@ -748,8 +774,11 @@ impl VulkanRenderer {
         let frames = create_frame_slots(&device, gpu.queue_family_index, &obs)?;
 
         let vram = obs.query_vram_budget(&instance, gpu.physical_device);
+        let mut camera = OrbitCamera::new();
+        camera.distance = scene.camera_distance;
         tracing::info!(
             gpu = %gpu.name,
+            scene = %scene.name,
             extent = format_args!("{}x{}", swapchain.extent.width, swapchain.extent.height),
             format = ?swapchain.format.format,
             present_mode = ?swapchain.present_mode,
@@ -759,17 +788,18 @@ impl VulkanRenderer {
                 .display_refresh_hz
                 .map(|hz| format!("{hz:.2}"))
                 .unwrap_or_else(|| "n/a".into()),
-            mesh_lods = scene_geom.assets.len(),
-            unique_meshlets = scene_geom.meshlets.len(),
-            unique_triangles = scene_geom.total_triangles,
-            active_instances = DEFAULT_INSTANCES,
-            max_instances = MAX_INSTANCES,
+            mesh_assets = scene.geometry.assets.len(),
+            materials = scene.materials.len(),
+            textures = scene.textures.len(),
+            unique_meshlets = scene.geometry.meshlets.len(),
+            unique_triangles = scene.geometry.total_triangles,
+            active_instances = scene.default_instances,
+            presets = ?scene.preset_counts,
             exec_set_shaders = EXEC_SET_MAX_SHADERS,
             dgc_preprocess_bytes = dgc_state.preprocess_size,
-            device_allocs = 4u32,
             vram_used_mb = vram.map(|v| format!("{:.1}", v.used_mb)).unwrap_or_else(|| "n/a".into()),
             vram_budget_mb = vram.map(|v| format!("{:.0}", v.budget_mb)).unwrap_or_else(|| "n/a".into()),
-            "Neonataku Vulkan 1.4 100% GPU-Driven Engine initialized [1/2/3/4=256..16K Objects | Drag=Orbit | Scroll=Zoom | M=Mode | Space=Pause | V=Sync]"
+            "Neonataku Vulkan 1.4 GPU-Driven Engine initialized [1/2/3/4=Presets | Drag=Orbit | Scroll=Zoom | M=Mode | Space=Pause | V=Sync]"
         );
 
         Ok(Self {
@@ -807,9 +837,11 @@ impl VulkanRenderer {
             heaps,
             shaders,
             dgc_state,
-            camera: OrbitCamera::new(),
+            camera,
+            scene_name: scene.name,
+            preset_counts: scene.preset_counts,
             render_mode: 0,
-            active_instances: DEFAULT_INSTANCES,
+            active_instances: scene.default_instances,
             last_gpu_visible_draws: 0,
             paused: false,
             anim_time: 0.0,
@@ -853,11 +885,13 @@ impl VulkanRenderer {
         tracing::info!("Orbit camera reset");
     }
 
-    pub fn set_instance_count(&mut self, count: u32) {
+    pub fn select_instance_preset(&mut self, preset_idx: usize) {
+        let count = self.preset_counts[preset_idx.min(3)];
         self.active_instances = count.clamp(1, MAX_INSTANCES as u32);
         tracing::info!(
+            scene = %self.scene_name,
             active_instances = self.active_instances,
-            "Switched GPU-driven instance count (O(1) CPU cost — zero CPU loops!)"
+            "Switched GPU-driven instance preset (O(1) CPU cost — zero CPU loops!)"
         );
     }
 
@@ -1091,6 +1125,7 @@ impl VulkanRenderer {
             out_draw_count_bda: slot_draw_count_bda,
             out_draw_data_bda: self.dgc_state.out_draw_data.device_address
                 + (slot_idx * MAX_INSTANCES * mem::size_of::<DrawData>()) as u64,
+            materials_bda: self.host_arena.materials.device_address,
             vertices_bda: self.host_arena.vertices.device_address,
             meshlets_bda: self.host_arena.meshlets.device_address,
             meshlet_verts_bda: self.host_arena.meshlet_verts.device_address,
@@ -1098,11 +1133,7 @@ impl VulkanRenderer {
             instance_count,
             forced_shader_idx,
             debug_mode: self.render_mode,
-            albedo_desc_idx: self.heaps.albedo_desc_idx,
-            arm_desc_idx: self.heaps.arm_desc_idx,
-            normal_desc_idx: self.heaps.normal_desc_idx,
             sampler_desc_idx: self.heaps.sampler_desc_idx,
-            _pad0: 0,
         };
 
         unsafe {
@@ -1330,8 +1361,8 @@ impl VulkanRenderer {
                 .map(|v| format!(" | VRAM {:.0}/{:.0} MiB", v.used_mb, v.budget_mb))
                 .unwrap_or_default();
             window.set_title(&format!(
-                "Neonataku [{:?}] | {}/{} Draws ({:.0}% GPU-Culled) | {:.0} FPS | Cull {:.1} us + Render {:.1} us{} | [1-4] 256..16K [M] Mode",
-                self.swapchain.present_mode,
+                "Neonataku [{}] | {}/{} Draws ({:.0}% GPU-Culled) | {:.0} FPS | Cull {:.1} us + Render {:.1} us{} | [1-4] Presets [M] Mode",
+                self.scene_name,
                 self.last_gpu_visible_draws,
                 self.active_instances,
                 culled_pct,
@@ -1453,7 +1484,7 @@ impl Drop for VulkanRenderer {
             destroy_scene_shaders(&self.shader_object, &self.shaders);
 
             destroy_host_bda_arena(&self.device, &self.v14_fn, &self.host_arena);
-            destroy_pbr_texture_arena(&self.device, &self.texture_arena);
+            destroy_texture_arena(&self.device, &self.texture_arena);
             destroy_depth_target(&self.device, &self.depth);
 
             for view in self.swapchain.views.iter().flatten() {
@@ -1478,7 +1509,7 @@ impl Drop for VulkanRenderer {
 /// 2. Compute Frustum Culling (`cull.comp.slang`) writing `DgcMeshDrawCommand[]` + `sequence_count_address`
 /// 3. `VkIndirectExecutionSetEXT` multi-shader execution (OpenPBR + Holo in pass 1, Meshlet Inspector in pass 2)
 /// 4. Split GPU timestamps (`cull_us` + `render_us`) + `hostImageCopy` readback verification
-pub fn run_headless_verify() -> Result<(), String> {
+pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
     const WIDTH: u32 = 384;
     const HEIGHT: u32 = 384;
     let extent = vk::Extent2D {
@@ -1521,16 +1552,13 @@ pub fn run_headless_verify() -> Result<(), String> {
         extent,
         gpu.memory_priority,
     )?;
-    let scene_geom = SceneGeometry::build_showcase();
-    let pbr_cpu = generate_pbr_texture_set(256);
-    let texture_arena = create_pbr_texture_arena(
+    let scene = load_scene(gltf_path)?;
+    let texture_arena = create_texture_arena(
         &instance,
         gpu.physical_device,
         &device,
         &v14_fn,
-        &pbr_cpu.albedo,
-        &pbr_cpu.arm,
-        &pbr_cpu.normal,
+        &scene.textures,
         gpu.memory_priority,
     )?;
 
@@ -1543,7 +1571,7 @@ pub fn run_headless_verify() -> Result<(), String> {
         &v14_fn,
         &descriptor_heap,
         &texture_arena,
-        &scene_geom,
+        &scene,
         gpu.zero_init_memory,
         gpu.memory_priority,
     )?;
@@ -1668,10 +1696,12 @@ pub fn run_headless_verify() -> Result<(), String> {
     unsafe { device.bind_buffer_memory(readback_buf, rb_memory, 0) }
         .map_err(|e| format!("bind_buffer_memory(verify_readback) failed: {e:?}"))?;
 
-    let camera = OrbitCamera::new();
+    let mut camera = OrbitCamera::new();
+    camera.distance = scene.camera_distance;
     let (view_proj, cam_pos) = camera.view_proj(1.0);
     let frustum_planes = extract_frustum_planes_reverse_z(view_proj);
-    let instance_count = DEFAULT_INSTANCES;
+    let instance_count = scene.default_instances;
+    let stress_count = scene.preset_counts[3].min(scene.seeds.len() as u32);
 
     let run_pass = |slot: usize,
                     render_mode: u32,
@@ -1694,6 +1724,7 @@ pub fn run_headless_verify() -> Result<(), String> {
             out_draw_count_bda: dgc_state.draw_count.device_address + (slot * 16) as u64,
             out_draw_data_bda: dgc_state.out_draw_data.device_address
                 + (slot * MAX_INSTANCES * mem::size_of::<DrawData>()) as u64,
+            materials_bda: host_arena.materials.device_address,
             vertices_bda: host_arena.vertices.device_address,
             meshlets_bda: host_arena.meshlets.device_address,
             meshlet_verts_bda: host_arena.meshlet_verts.device_address,
@@ -1701,11 +1732,7 @@ pub fn run_headless_verify() -> Result<(), String> {
             instance_count: count,
             forced_shader_idx,
             debug_mode: render_mode,
-            albedo_desc_idx: heaps.albedo_desc_idx,
-            arm_desc_idx: heaps.arm_desc_idx,
-            normal_desc_idx: heaps.normal_desc_idx,
             sampler_desc_idx: heaps.sampler_desc_idx,
-            _pad0: 0,
         };
         unsafe {
             ptr::write(host_arena.scene_globals_mapped.add(slot), globals);
@@ -1869,9 +1896,9 @@ pub fn run_headless_verify() -> Result<(), String> {
     let (dbg_pixels, _dbg_ts, _dbg_qpc, dbg_draw_count, dbg_first_cmd) =
         run_pass(1, 1, instance_count, 2)?;
 
-    // Pass 3: Full 16,384-instance stress test!
+    // Pass 3: High-count preset stress test!
     let (_stress_pixels, stress_ts, stress_qpc, stress_draws, _stress_cmd) =
-        run_pass(0, 0, MAX_INSTANCES as u32, 3)?;
+        run_pass(0, 0, stress_count, 3)?;
     let stress_timing =
         obs.compute_split_timing(stress_ts[0], stress_ts[1], stress_ts[2], stress_qpc);
 
@@ -1903,7 +1930,7 @@ pub fn run_headless_verify() -> Result<(), String> {
         destroy_dgc_state(&device, &dgc, &dgc_state);
         destroy_scene_shaders(&shader_object, &shaders);
         destroy_host_bda_arena(&device, &v14_fn, &host_arena);
-        destroy_pbr_texture_arena(&device, &texture_arena);
+        destroy_texture_arena(&device, &texture_arena);
         destroy_depth_target(&device, &depth);
         device.destroy_device(None);
         if let Some((ref loader, messenger)) = debug_utils_messenger {
@@ -1914,15 +1941,19 @@ pub fn run_headless_verify() -> Result<(), String> {
 
     tracing::info!(
         gpu = %gpu.name,
+        scene = %scene.name,
         instances = instance_count,
         gpu_visible_draws = gpu_draw_count,
-        stress_16k_draws = stress_draws,
-        stress_16k_cull_us = format_args!("{:.2}", stress_timing.gpu_cull_us),
-        stress_16k_render_us = format_args!("{:.2}", stress_timing.gpu_render_us),
+        stress_instances = stress_count,
+        stress_draws = stress_draws,
+        stress_cull_us = format_args!("{:.2}", stress_timing.gpu_cull_us),
+        stress_render_us = format_args!("{:.2}", stress_timing.gpu_render_us),
         first_frag_slot = first_cmd.frag_shader_idx,
         dbg_frag_slot = dbg_first_cmd.frag_shader_idx,
-        unique_meshlets = scene_geom.meshlets.len(),
-        unique_triangles = scene_geom.total_triangles,
+        unique_meshlets = scene.geometry.meshlets.len(),
+        unique_triangles = scene.geometry.total_triangles,
+        materials = scene.materials.len(),
+        textures = scene.textures.len(),
         gpu_cull_us = format_args!("{:.2}", timing.gpu_cull_us),
         gpu_render_us = format_args!("{:.2}", timing.gpu_render_us),
         gpu_total_us = format_args!("{:.2}", timing.gpu_pass_us),
@@ -3292,52 +3323,51 @@ fn poll_past_present_timings(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_pbr_texture_arena(
+fn create_texture_arena(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     device: &Device,
     v14_fn: &Vulkan14DeviceFn,
-    albedo_cpu: &ProceduralTexture,
-    arm_cpu: &ProceduralTexture,
-    normal_cpu: &ProceduralTexture,
+    sources: &[TextureSource],
     memory_priority_enabled: bool,
 ) -> Result<DeviceTextureArena, String> {
-    let _span = tracing::debug_span!("pbr_texture_arena_upload").entered();
+    let _span = tracing::debug_span!("texture_arena_upload", count = sources.len()).entered();
 
-    let specs = [
-        (albedo_cpu, vk::Format::R8G8B8A8_SRGB),
-        (arm_cpu, vk::Format::R8G8B8A8_UNORM),
-        (normal_cpu, vk::Format::R8G8B8A8_UNORM),
-    ];
-
-    let mut images = [vk::Image::null(); 3];
-    let mut offsets = [0u64; 3];
+    let mut images = Vec::with_capacity(sources.len());
+    let mut formats = Vec::with_capacity(sources.len());
+    let mut offsets = Vec::with_capacity(sources.len());
     let mut total_size = 0u64;
     let mut common_type_bits = u32::MAX;
 
-    for (i, (tex, format)) in specs.iter().enumerate() {
+    for (i, src) in sources.iter().enumerate() {
+        let format = if src.srgb {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(*format)
+            .format(format)
             .extent(vk::Extent3D {
-                width: tex.width,
-                height: tex.height,
+                width: src.tex.width,
+                height: src.tex.height,
                 depth: 1,
             })
-            .mip_levels(tex.mips.len() as u32)
+            .mip_levels(src.tex.mips.len() as u32)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER)
             .initial_layout(vk::ImageLayout::UNDEFINED);
-        images[i] = unsafe { device.create_image(&info, None) }
-            .map_err(|e| format!("create_image(pbr[{i}]) failed: {e:?}"))?;
-        let reqs = unsafe { device.get_image_memory_requirements(images[i]) };
+        let img = unsafe { device.create_image(&info, None) }
+            .map_err(|e| format!("create_image(tex[{i}]) failed: {e:?}"))?;
+        let reqs = unsafe { device.get_image_memory_requirements(img) };
         let offset = align_up(total_size, reqs.alignment.max(1));
-        offsets[i] = offset;
+        offsets.push(offset);
         total_size = offset + reqs.size;
         common_type_bits &= reqs.memory_type_bits;
+        images.push(img);
+        formats.push(format);
     }
 
     let mem_type = find_memory_type(
@@ -3349,36 +3379,41 @@ fn create_pbr_texture_arena(
 
     let mut priority_info = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.85);
     let mut alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(total_size)
+        .allocation_size(total_size.max(4096))
         .memory_type_index(mem_type);
     if memory_priority_enabled {
         alloc_info = alloc_info.push_next(&mut priority_info);
     }
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }
-        .map_err(|e| format!("allocate_memory(pbr_texture_arena) failed: {e:?}"))?;
+        .map_err(|e| format!("allocate_memory(texture_arena) failed: {e:?}"))?;
 
-    for i in 0..3 {
+    for i in 0..images.len() {
         unsafe { device.bind_image_memory(images[i], memory, offsets[i]) }
-            .map_err(|e| format!("bind_image_memory(pbr[{i}]) failed: {e:?}"))?;
+            .map_err(|e| format!("bind_image_memory(tex[{i}]) failed: {e:?}"))?;
     }
 
-    let transitions: [vk::HostImageLayoutTransitionInfo<'_>; 3] = std::array::from_fn(|i| {
-        vk::HostImageLayoutTransitionInfo::default()
-            .image(images[i])
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::GENERAL)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: specs[i].0.mips.len() as u32,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-    });
+    let transitions: Vec<vk::HostImageLayoutTransitionInfo<'_>> = images
+        .iter()
+        .enumerate()
+        .map(|(i, &img)| {
+            vk::HostImageLayoutTransitionInfo::default()
+                .image(img)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: sources[i].tex.mips.len() as u32,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+        })
+        .collect();
     unsafe { v14_fn.transition_image_layout(device, &transitions)? };
 
-    for (i, (tex, _)) in specs.iter().enumerate() {
-        let regions: Vec<vk::MemoryToImageCopy<'_>> = tex
+    for (i, src) in sources.iter().enumerate() {
+        let regions: Vec<vk::MemoryToImageCopy<'_>> = src
+            .tex
             .mips
             .iter()
             .enumerate()
@@ -3405,31 +3440,24 @@ fn create_pbr_texture_arena(
         unsafe { v14_fn.copy_memory_to_image(device, &copy_info)? };
     }
 
-    Ok(DeviceTextureArena {
-        memory,
-        albedo: TextureEntry {
-            image: images[0],
-            format: specs[0].1,
-            mip_levels: albedo_cpu.mips.len() as u32,
-        },
-        arm: TextureEntry {
-            image: images[1],
-            format: specs[1].1,
-            mip_levels: arm_cpu.mips.len() as u32,
-        },
-        normal: TextureEntry {
-            image: images[2],
-            format: specs[2].1,
-            mip_levels: normal_cpu.mips.len() as u32,
-        },
-    })
+    let entries = images
+        .into_iter()
+        .enumerate()
+        .map(|(i, image)| TextureEntry {
+            image,
+            format: formats[i],
+            mip_levels: sources[i].tex.mips.len() as u32,
+        })
+        .collect();
+
+    Ok(DeviceTextureArena { memory, entries })
 }
 
-unsafe fn destroy_pbr_texture_arena(device: &Device, arena: &DeviceTextureArena) {
+unsafe fn destroy_texture_arena(device: &Device, arena: &DeviceTextureArena) {
     unsafe {
-        device.destroy_image(arena.normal.image, None);
-        device.destroy_image(arena.arm.image, None);
-        device.destroy_image(arena.albedo.image, None);
+        for entry in arena.entries.iter().rev() {
+            device.destroy_image(entry.image, None);
+        }
         device.free_memory(arena.memory, None);
     }
 }
@@ -3443,7 +3471,7 @@ fn create_host_bda_arena_and_heaps(
     v14_fn: &Vulkan14DeviceFn,
     descriptor_heap: &ext::descriptor_heap::Device,
     texture_arena: &DeviceTextureArena,
-    scene_geom: &SceneGeometry,
+    scene: &LoadedScene,
     zero_init_memory: bool,
     memory_priority_enabled: bool,
 ) -> Result<(HostBdaArena, DescriptorHeaps), String> {
@@ -3463,12 +3491,10 @@ fn create_host_bda_arena_and_heaps(
     let res_heap_align = heap_props.resource_heap_alignment.max(1);
     let samp_heap_align = heap_props.sampler_heap_alignment.max(1);
 
-    // Pure image-only Resource Heap: [albedo (0) | arm (1) | normal (2) | driver reserved]
+    // Pure image-only bindless ResourceHeapEXT: [tex 0 .. tex N-1 | driver reserved]
     let img_stride = img_desc_size.max(img_align);
-    let albedo_desc_offset = 0u64;
-    let arm_desc_offset = img_stride;
-    let normal_desc_offset = img_stride * 2;
-    let resource_reserved_offset = align_up(normal_desc_offset + img_stride, res_heap_align);
+    let tex_count = texture_arena.entries.len() as u64;
+    let resource_reserved_offset = align_up(tex_count * img_stride, res_heap_align);
     let resource_reserved_size = heap_props.min_resource_heap_reserved_range;
     let resource_heap_size = align_up(
         resource_reserved_offset + resource_reserved_size,
@@ -3482,19 +3508,15 @@ fn create_host_bda_arena_and_heaps(
         sampler_reserved_offset + sampler_reserved_size,
         samp_heap_align,
     );
-
-    let albedo_desc_idx = (albedo_desc_offset / img_desc_size.max(1)) as u32;
-    let arm_desc_idx = (arm_desc_offset / img_desc_size.max(1)) as u32;
-    let normal_desc_idx = (normal_desc_offset / img_desc_size.max(1)) as u32;
     let sampler_desc_idx = (sampler_desc_offset / samp_desc_size.max(1)) as u32;
 
-    let vertex_bytes: &[u8] = bytemuck::cast_slice(&scene_geom.vertices);
-    let meshlet_bytes: &[u8] = bytemuck::cast_slice(&scene_geom.meshlets);
-    let meshlet_vert_bytes: &[u8] = bytemuck::cast_slice(&scene_geom.meshlet_vertices);
-    let meshlet_tri_bytes: &[u8] = &scene_geom.meshlet_triangles;
-    let mesh_asset_bytes: &[u8] = bytemuck::cast_slice(&scene_geom.assets);
-    let seeds = generate_galaxy_seeds(MAX_INSTANCES);
-    let seeds_bytes: &[u8] = bytemuck::cast_slice(&seeds);
+    let vertex_bytes: &[u8] = bytemuck::cast_slice(&scene.geometry.vertices);
+    let meshlet_bytes: &[u8] = bytemuck::cast_slice(&scene.geometry.meshlets);
+    let meshlet_vert_bytes: &[u8] = bytemuck::cast_slice(&scene.geometry.meshlet_vertices);
+    let meshlet_tri_bytes: &[u8] = &scene.geometry.meshlet_triangles;
+    let mesh_asset_bytes: &[u8] = bytemuck::cast_slice(&scene.geometry.assets);
+    let material_bytes: &[u8] = bytemuck::cast_slice(&scene.materials);
+    let seeds_bytes: &[u8] = bytemuck::cast_slice(&scene.seeds);
 
     let scene_globals_bytes = (FRAMES_IN_FLIGHT * mem::size_of::<SceneGlobals>()) as vk::DeviceSize;
     let draw_count_rb_bytes = (FRAMES_IN_FLIGHT * 16) as vk::DeviceSize;
@@ -3505,23 +3527,24 @@ fn create_host_bda_arena_and_heaps(
         vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
 
     let buf_specs = [
-        (vertex_bytes.len() as vk::DeviceSize, bda_storage),        // 0: vertices
-        (meshlet_bytes.len() as vk::DeviceSize, bda_storage),       // 1: meshlets
-        (meshlet_vert_bytes.len() as vk::DeviceSize, bda_storage),  // 2: meshlet_verts
-        (meshlet_tri_bytes.len() as vk::DeviceSize, bda_storage),   // 3: meshlet_tris
-        (mesh_asset_bytes.len() as vk::DeviceSize, bda_storage),    // 4: mesh_assets
-        (resource_heap_size + res_heap_align, bda_heap),            // 5: resource_heap
-        (sampler_heap_size + samp_heap_align, bda_heap),            // 6: sampler_heap
-        (scene_globals_bytes, bda_storage),                         // 7: scene_globals
-        (seeds_bytes.len() as vk::DeviceSize, bda_storage),         // 8: static 16K OrbitSeed[]
+        (vertex_bytes.len() as vk::DeviceSize, bda_storage),       // 0: vertices
+        (meshlet_bytes.len() as vk::DeviceSize, bda_storage),      // 1: meshlets
+        (meshlet_vert_bytes.len() as vk::DeviceSize, bda_storage), // 2: meshlet_verts
+        (meshlet_tri_bytes.len() as vk::DeviceSize, bda_storage),  // 3: meshlet_tris
+        (mesh_asset_bytes.len() as vk::DeviceSize, bda_storage),   // 4: mesh_assets
+        (material_bytes.len() as vk::DeviceSize, bda_storage),     // 5: materials
+        (resource_heap_size + res_heap_align, bda_heap),           // 6: resource_heap
+        (sampler_heap_size + samp_heap_align, bda_heap),           // 7: sampler_heap
+        (scene_globals_bytes, bda_storage),                        // 8: scene_globals
+        (seeds_bytes.len() as vk::DeviceSize, bda_storage),        // 9: OrbitSeed[]
         (
             draw_count_rb_bytes,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-        ), // 9: async 1-frame-delayed draw count readback
+        ), // 10: async draw count readback
     ];
 
-    let mut buffers = [vk::Buffer::null(); 10];
-    let mut mem_offsets = [0u64; 10];
+    let mut buffers = [vk::Buffer::null(); 11];
+    let mut mem_offsets = [0u64; 11];
     let mut total_size = 0u64;
     let mut common_type_bits = u32::MAX;
 
@@ -3578,8 +3601,8 @@ fn create_host_bda_arena_and_heaps(
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }
         .map_err(|e| format!("allocate_memory(host_bda_arena) failed: {e:?}"))?;
 
-    let mut bdas = [0u64; 10];
-    for i in 0..10 {
+    let mut bdas = [0u64; 11];
+    for i in 0..11 {
         unsafe { device.bind_buffer_memory(buffers[i], memory, mem_offsets[i]) }
             .map_err(|e| format!("bind_buffer_memory(host_arena[{i}]) failed: {e:?}"))?;
         bdas[i] = unsafe {
@@ -3587,14 +3610,14 @@ fn create_host_bda_arena_and_heaps(
         };
     }
 
-    let res_base_pad = align_up(bdas[5], res_heap_align) - bdas[5];
-    let samp_base_pad = align_up(bdas[6], samp_heap_align) - bdas[6];
+    let res_base_pad = align_up(bdas[6], res_heap_align) - bdas[6];
+    let samp_base_pad = align_up(bdas[7], samp_heap_align) - bdas[7];
     let resource_bind_range = vk::DeviceAddressRangeEXT {
-        address: bdas[5] + res_base_pad,
+        address: bdas[6] + res_base_pad,
         size: resource_heap_size,
     };
     let sampler_bind_range = vk::DeviceAddressRangeEXT {
-        address: bdas[6] + samp_base_pad,
+        address: bdas[7] + samp_base_pad,
         size: sampler_heap_size,
     };
 
@@ -3627,75 +3650,59 @@ fn create_host_bda_arena_and_heaps(
             mesh_asset_bytes.len(),
         );
         ptr::copy_nonoverlapping(
+            material_bytes.as_ptr(),
+            arena_ptr.add(mem_offsets[5] as usize),
+            material_bytes.len(),
+        );
+        ptr::copy_nonoverlapping(
             seeds_bytes.as_ptr(),
-            arena_ptr.add(mem_offsets[8] as usize),
+            arena_ptr.add(mem_offsets[9] as usize),
             seeds_bytes.len(),
         );
 
-        let res_ptr = arena_ptr.add((mem_offsets[5] + res_base_pad) as usize);
-        let samp_ptr = arena_ptr.add((mem_offsets[6] + samp_base_pad) as usize);
+        let res_ptr = arena_ptr.add((mem_offsets[6] + res_base_pad) as usize);
+        let samp_ptr = arena_ptr.add((mem_offsets[7] + samp_base_pad) as usize);
 
-        let make_view_info = |tex: &TextureEntry| {
-            vk::ImageViewCreateInfo::default()
-                .image(tex.image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(tex.format)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: tex.mip_levels,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-        };
-        let albedo_view_info = make_view_info(&texture_arena.albedo);
-        let arm_view_info = make_view_info(&texture_arena.arm);
-        let normal_view_info = make_view_info(&texture_arena.normal);
-
-        let albedo_img_desc = vk::ImageDescriptorInfoEXT::default()
-            .view(&albedo_view_info)
-            .layout(vk::ImageLayout::GENERAL);
-        let arm_img_desc = vk::ImageDescriptorInfoEXT::default()
-            .view(&arm_view_info)
-            .layout(vk::ImageLayout::GENERAL);
-        let normal_img_desc = vk::ImageDescriptorInfoEXT::default()
-            .view(&normal_view_info)
-            .layout(vk::ImageLayout::GENERAL);
-
-        let resources = [
-            vk::ResourceDescriptorInfoEXT::default()
-                .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .data(vk::ResourceDescriptorDataEXT {
-                    p_image: &albedo_img_desc,
-                }),
-            vk::ResourceDescriptorInfoEXT::default()
-                .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .data(vk::ResourceDescriptorDataEXT {
-                    p_image: &arm_img_desc,
-                }),
-            vk::ResourceDescriptorInfoEXT::default()
-                .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .data(vk::ResourceDescriptorDataEXT {
-                    p_image: &normal_img_desc,
-                }),
-        ];
-        let res_dst_ranges = [
-            vk::HostAddressRangeEXT {
-                address: res_ptr.add(albedo_desc_offset as usize).cast(),
+        let view_infos: Vec<vk::ImageViewCreateInfo<'_>> = texture_arena
+            .entries
+            .iter()
+            .map(|tex| {
+                vk::ImageViewCreateInfo::default()
+                    .image(tex.image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(tex.format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: tex.mip_levels,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+            })
+            .collect();
+        let img_descs: Vec<vk::ImageDescriptorInfoEXT<'_>> = view_infos
+            .iter()
+            .map(|vi| {
+                vk::ImageDescriptorInfoEXT::default()
+                    .view(vi)
+                    .layout(vk::ImageLayout::GENERAL)
+            })
+            .collect();
+        let resources: Vec<vk::ResourceDescriptorInfoEXT<'_>> = img_descs
+            .iter()
+            .map(|id| {
+                vk::ResourceDescriptorInfoEXT::default()
+                    .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                    .data(vk::ResourceDescriptorDataEXT { p_image: id })
+            })
+            .collect();
+        let res_dst_ranges: Vec<vk::HostAddressRangeEXT<'_>> = (0..texture_arena.entries.len())
+            .map(|i| vk::HostAddressRangeEXT {
+                address: res_ptr.add((i as u64 * img_stride) as usize).cast(),
                 size: img_desc_size as usize,
                 ..Default::default()
-            },
-            vk::HostAddressRangeEXT {
-                address: res_ptr.add(arm_desc_offset as usize).cast(),
-                size: img_desc_size as usize,
-                ..Default::default()
-            },
-            vk::HostAddressRangeEXT {
-                address: res_ptr.add(normal_desc_offset as usize).cast(),
-                size: img_desc_size as usize,
-                ..Default::default()
-            },
-        ];
+            })
+            .collect();
 
         let r_res = (descriptor_heap.fp().write_resource_descriptors_ext)(
             device.handle(),
@@ -3737,8 +3744,8 @@ fn create_host_bda_arena_and_heaps(
         }
 
         (
-            arena_ptr.add(mem_offsets[7] as usize).cast::<SceneGlobals>(),
-            arena_ptr.add(mem_offsets[9] as usize).cast::<u32>(),
+            arena_ptr.add(mem_offsets[8] as usize).cast::<SceneGlobals>(),
+            arena_ptr.add(mem_offsets[10] as usize).cast::<u32>(),
         )
     };
 
@@ -3764,25 +3771,29 @@ fn create_host_bda_arena_and_heaps(
             buffer: buffers[4],
             device_address: bdas[4],
         },
-        resource_heap: SubBuffer {
+        materials: SubBuffer {
             buffer: buffers[5],
             device_address: bdas[5],
         },
-        sampler_heap: SubBuffer {
+        resource_heap: SubBuffer {
             buffer: buffers[6],
             device_address: bdas[6],
         },
-        scene_globals: SubBuffer {
+        sampler_heap: SubBuffer {
             buffer: buffers[7],
             device_address: bdas[7],
         },
-        seeds: SubBuffer {
+        scene_globals: SubBuffer {
             buffer: buffers[8],
             device_address: bdas[8],
         },
-        draw_count_readback: SubBuffer {
+        seeds: SubBuffer {
             buffer: buffers[9],
             device_address: bdas[9],
+        },
+        draw_count_readback: SubBuffer {
+            buffer: buffers[10],
+            device_address: bdas[10],
         },
         scene_globals_mapped,
         draw_count_readback_mapped,
@@ -3794,9 +3805,6 @@ fn create_host_bda_arena_and_heaps(
         sampler_bind_range,
         sampler_reserved_offset,
         sampler_reserved_size,
-        albedo_desc_idx,
-        arm_desc_idx,
-        normal_desc_idx,
         sampler_desc_idx,
     };
     Ok((arena, heaps))
@@ -3814,6 +3822,7 @@ unsafe fn destroy_host_bda_arena(
         device.destroy_buffer(arena.scene_globals.buffer, None);
         device.destroy_buffer(arena.sampler_heap.buffer, None);
         device.destroy_buffer(arena.resource_heap.buffer, None);
+        device.destroy_buffer(arena.materials.buffer, None);
         device.destroy_buffer(arena.mesh_assets.buffer, None);
         device.destroy_buffer(arena.meshlet_tris.buffer, None);
         device.destroy_buffer(arena.meshlet_verts.buffer, None);
