@@ -995,7 +995,27 @@ float3 mx_surface_transmission(float3 N, float3 V, float3 X, float2 alpha, int d
 void mx_directional_light(LightData light, float3 position, out lightshader result)
 {
     result.direction = -light.direction;
-    result.intensity = light.color * light.intensity;
+    float shadow = 1.0;
+    float3 N_s = normalize(vd.normalWorld);
+    if (dot(N_s, result.direction) > 0.0)
+    {
+        SceneGlobals g = *pc.globals;
+        DescriptorHandle<RaytracingAccelerationStructure> tlas =
+            DescriptorHandle<RaytracingAccelerationStructure>(uint2(g._pad0, 0));
+        RayDesc ray;
+        ray.Origin = position + N_s * 0.008;
+        ray.Direction = result.direction;
+        ray.TMin = 0.005;
+        ray.TMax = 50.0;
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        q.TraceRayInline(*tlas, 0, 0xFF, ray);
+        q.Proceed();
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            shadow = 0.0;
+        }
+    }
+    result.intensity = light.color * light.intensity * shadow;
 }
 
 int numActiveLightSources()
@@ -2410,34 +2430,7 @@ float4 main(VertexData _vd) : SV_Target0
         openpbr_out
     );
 
-    // Hardware RT sun shadow query via VK_KHR_ray_query + ResourceHeapEXT TLAS
-    float sun_vis = 1.0;
-    {
-        float3 sun_dir = normalize(float3(0.45, 0.78, 0.42));
-        if (dot(N_geom, sun_dir) > 0.0)
-        {
-            DescriptorHandle<RaytracingAccelerationStructure> tlas =
-                DescriptorHandle<RaytracingAccelerationStructure>(uint2(g._pad0, 0));
-            RayDesc ray;
-            ray.Origin = vd.positionWorld + N_geom * 0.008;
-            ray.Direction = sun_dir;
-            ray.TMin = 0.005;
-            ray.TMax = 50.0;
-            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-            q.TraceRayInline(*tlas, 0, 0xFF, ray);
-            q.Proceed();
-            if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-            {
-                sun_vis = 0.22;
-            }
-        }
-        else
-        {
-            sun_vis = 0.28;
-        }
-    }
-
-    // Apply hardware RT sun shadow + micro-cavity AO + glTF emissive glow + ACES filmic
-    float3 hdr = openpbr_out.color * lerp(0.28, 1.0, ao) * sun_vis + emissive * 2.4;
-    return float4(aces_filmic(hdr * 0.72), 1.0);
+    // Apply micro-cavity AO + glTF emissive glow + ACES filmic (RT shadow already applied to direct sun only!)
+    float3 hdr = openpbr_out.color * lerp(0.35, 1.0, ao) + emissive * 2.4;
+    return float4(aces_filmic(hdr * 0.65), 1.0);
 }
