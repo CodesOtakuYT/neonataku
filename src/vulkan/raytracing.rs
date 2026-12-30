@@ -224,12 +224,14 @@ pub(super) fn build_scene_acceleration_structures(
     };
 
     // Instance buffer (1 identity instance pointing to BLAS)
+    // Vulkan VkTransformMatrixKHR is 3x4 row-major (12 floats: [1,0,0,0, 0,1,0,0, 0,0,1,0]).
+    // jay-ash stores it as [[f32; 3]; 4], so pack the 12 row-major floats across the 4x3 array:
     let identity_3x4 = vk::TransformMatrixKHR {
         matrix: [
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0], // idx 0,1,2  -> row0[0..3]
+            [0.0, 0.0, 1.0], // idx 3,4,5  -> row0[3]=0, row1[0]=0, row1[1]=1
+            [0.0, 0.0, 0.0], // idx 6,7,8  -> row1[2]=0, row1[3]=0, row2[0]=0
+            [0.0, 1.0, 0.0], // idx 9,10,11 -> row2[1]=0, row2[2]=1, row2[3]=0
         ],
     };
     let inst = vk::AccelerationStructureInstanceKHR {

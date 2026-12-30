@@ -2382,8 +2382,22 @@ float4 main(VertexData _vd) : SV_Target0
     float3 base_color = albedo_tex * mat.base_color_factor.rgb * vd.color * d.tint_roughness.rgb;
     float3 emissive = emissive_tex * mat.emissive_roughness.rgb;
 
-    float3 mapped_normal = float3(0.0);
-    mx_normalmap_float(normal_tex, mat.metallic_coat_normal_ao.z, N_geom, T_geom, B_geom, mapped_normal);
+    float3 mapped_normal = N_geom;
+    {
+        // Per-pixel screen-space cotangent frame (exact UV handedness on mirrored glTF UVs!)
+        float3 dp1 = ddx(vd.positionWorld);
+        float3 dp2 = ddy(vd.positionWorld);
+        float2 duv1 = ddx(vd.texcoord_0);
+        float2 duv2 = ddy(vd.texcoord_0);
+        float3 dp2perp = cross(dp2, N_geom);
+        float3 dp1perp = cross(N_geom, dp1);
+        float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+        float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+        float invmax = rsqrt(max(dot(T, T), dot(B, B)) + 1e-8);
+        float3 n_ts = normal_tex * 2.0 - 1.0;
+        n_ts.xy *= mat.metallic_coat_normal_ao.z;
+        mapped_normal = normalize(T * (invmax * n_ts.x) + B * (invmax * n_ts.y) + N_geom * n_ts.z);
+    }
 
     float3 V = normalize(g.camera_pos_time.xyz - vd.positionWorld);
     float3 N = normalize(mapped_normal);
@@ -2474,7 +2488,7 @@ float4 main(VertexData _vd) : SV_Target0
 
     float3 F_ibl = F0 + (max(float3(1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 5.0);
     float3 kD_ibl = (1.0 - F_ibl) * (1.0 - metalness);
-    float3 ibl_diff = kD_ibl * base_color * irradiance * 0.42;
+    float3 ibl_diff = kD_ibl * base_color * (irradiance * 0.42 + float3(0.14, 0.11, 0.08));
     float3 ibl_spec = prefiltered * (F_ibl * brdf.x + brdf.y * (1.0 - roughness)) * (1.0 - roughness * 0.55) * 0.55;
     float3 ambient = (ibl_diff + ibl_spec) * sky_vis * lerp(0.35, 1.0, ao);
 
