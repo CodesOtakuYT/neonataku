@@ -921,6 +921,16 @@ impl VulkanRenderer {
                 self.pending_dynamic_present_mode = None;
                 self.recreate_swapchain(inner.width, inner.height, "present_out_of_date")?;
             }
+            Err(vk::Result::ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) => {
+                if let Some(pt) = self.present_timing_loader.as_ref() {
+                    poll_past_present_timings(
+                        pt,
+                        &mut self.swapchain,
+                        &mut self.telemetry,
+                        self.qpc_freq,
+                    );
+                }
+            }
             Err(e) => {
                 self.obs.report_fault_if_device_lost(e);
                 return Err(format!("queue_present failed: {e:?}"));

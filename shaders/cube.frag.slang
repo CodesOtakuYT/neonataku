@@ -112,6 +112,7 @@ struct VertexData
 };
 
 static VertexData vd;
+static float g_sky_spec_vis = 1.0;
 
 #define u_viewPosition ((*pc.globals).camera_pos_time.xyz)
 static const int u_numActiveLightSources = 1;
@@ -965,7 +966,7 @@ float3 mx_environment_radiance(float3 N, float3 V, float3 X, float2 roughness, i
 
     float3 prefiltered = (*envCube).SampleLevel(*linearSamp, R, rough * 7.0).rgb;
     float2 brdf = (*brdfLut).SampleLevel(*linearSamp, clamp(float2(NdotV, rough), 0.01, 0.99), 0.0).rg;
-    return prefiltered * (fd.F0 * brdf.x + brdf.y);
+    return prefiltered * (fd.F0 * brdf.x + brdf.y) * g_sky_spec_vis;
 }
 
 float3 mx_environment_irradiance(float3 N)
@@ -1013,6 +1014,7 @@ void mx_directional_light(LightData light, float3 position, out lightshader resu
             shadow = 0.0;
         }
     }
+    g_sky_spec_vis = lerp(0.20, 1.0, shadow);
     result.intensity = light.color * light.intensity * shadow;
 }
 
@@ -2343,6 +2345,7 @@ float3 aces_filmic(float3 x)
 float4 main(VertexData _vd) : SV_Target0
 {
     vd = _vd;
+    g_sky_spec_vis = 1.0;
     DrawData d = *pc.draw;
     SceneGlobals g = *pc.globals;
     MaterialGpu mat = g.materials[d.material_id];
