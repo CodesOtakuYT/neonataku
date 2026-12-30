@@ -963,11 +963,9 @@ float3 mx_environment_radiance(float3 N, float3 V, float3 X, float2 roughness, i
     DescriptorHandle<Texture2D> brdfLut = DescriptorHandle<Texture2D>(uint2(g.brdf_lut_idx, 0));
     DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
 
-    float3 prefiltered = (*envCube).SampleLevel(*linearSamp, R, rough * 5.0).rgb;
+    float3 prefiltered = (*envCube).SampleLevel(*linearSamp, R, rough * 7.0).rgb;
     float2 brdf = (*brdfLut).SampleLevel(*linearSamp, clamp(float2(NdotV, rough), 0.01, 0.99), 0.0).rg;
-    float3 F = mx_compute_fresnel(NdotV, fd);
-    float3 comp = mx_ggx_energy_compensation(NdotV, rough, fd);
-    return prefiltered * (F * brdf.x + brdf.y) * comp;
+    return prefiltered * (fd.F0 * brdf.x + brdf.y);
 }
 
 float3 mx_environment_irradiance(float3 N)
@@ -975,7 +973,7 @@ float3 mx_environment_irradiance(float3 N)
     SceneGlobals g = *pc.globals;
     DescriptorHandle<TextureCube> envCube = DescriptorHandle<TextureCube>(uint2(g.env_cubemap_idx, 0));
     DescriptorHandle<SamplerState> linearSamp = DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
-    return (*envCube).SampleLevel(*linearSamp, N, 5.0).rgb * 0.85;
+    return (*envCube).SampleLevel(*linearSamp, N, 7.0).rgb * 0.85;
 }
 
 
