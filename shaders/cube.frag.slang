@@ -2360,6 +2360,119 @@ float3 aces_filmic(float3 x)
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+float2 hash22(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+// 2D Voronoi returning (F1 distance, F2-F1 edge distance, per-cell random hash)
+float3 voronoi_2d(float2 x)
+{
+    float2 n = floor(x);
+    float2 f = frac(x);
+
+    float md1 = 8.0;
+    float md2 = 8.0;
+    float cell_id = 0.0;
+
+    [unroll]
+    for (int j = -1; j <= 1; ++j)
+    {
+        [unroll]
+        for (int i = -1; i <= 1; ++i)
+        {
+            float2 g = float2(float(i), float(j));
+            float2 o = hash22(n + g);
+            float2 r = g + o - f;
+            float d = dot(r, r);
+            if (d < md1)
+            {
+                md2 = md1;
+                md1 = d;
+                cell_id = o.x;
+            }
+            else if (d < md2)
+            {
+                md2 = d;
+            }
+        }
+    }
+    float f1 = sqrt(md1);
+    float f2 = sqrt(md2);
+    return float3(f1, f2 - f1, cell_id);
+}
+
+// Stochastic Voronoi-tiled multi-scale procedural terrain height (zero grid repetition!)
+float terrain_detail_2d(float2 uv)
+{
+    // Macro Voronoi rock plates / terrain strata
+    float3 v_macro = voronoi_2d(uv * 0.22);
+    // Stochastic per-cell rotated/offset micro-Voronoi (Inigo Quilez texture bombing!)
+    float ang = v_macro.z * 6.2831853;
+    float ca = cos(ang), sa = sin(ang);
+    float2 uv_rot = float2(ca * uv.x - sa * uv.y, sa * uv.x + ca * uv.y) + v_macro.z * 13.7;
+    float3 v_micro = voronoi_2d(uv_rot * 1.45);
+    float3 v_fine = voronoi_2d(uv_rot * 4.2 + float2(5.1, 2.7));
+
+    float crack = smoothstep(0.0, 0.14, v_macro.y);
+    float pebble = (1.0 - v_micro.x) * 0.55 + (1.0 - v_fine.x) * 0.25;
+    return crack * 0.45 + pebble * 0.55;
+}
+
+// Tri-planar world-space Voronoi height + analytical bump normal (zero UV seams on spheres!)
+float4 sample_triplanar_voronoi(float3 p, float3 n_geom)
+{
+    float3 w = pow(abs(n_geom), 4.0);
+    w /= max(w.x + w.y + w.z, 1e-5);
+
+    float hx = terrain_detail_2d(p.yz);
+    float hy = terrain_detail_2d(p.xz);
+    float hz = terrain_detail_2d(p.xy);
+    float h = hx * w.x + hy * w.y + hz * w.z;
+
+    // Finite-difference world-space bump gradient
+    float e = 0.08;
+    float h_dx = terrain_detail_2d(p.yz) * w.x
+               + terrain_detail_2d(p.xz + float2(e, 0.0)) * w.y
+               + terrain_detail_2d(p.xy + float2(e, 0.0)) * w.z;
+    float h_dy = terrain_detail_2d(p.yz + float2(e, 0.0)) * w.x
+               + terrain_detail_2d(p.xz) * w.y
+               + terrain_detail_2d(p.xy + float2(0.0, e)) * w.z;
+    float h_dz = terrain_detail_2d(p.yz + float2(0.0, e)) * w.x
+               + terrain_detail_2d(p.xz + float2(0.0, e)) * w.y
+               + terrain_detail_2d(p.xy) * w.z;
+    float3 grad = float3(h_dx - h, h_dy - h, h_dz - h) / e;
+    // Project gradient onto surface tangent plane
+    grad -= n_geom * dot(grad, n_geom);
+    return float4(grad, h);
+}
+
+// Animated dual-layer tri-planar ocean wave normal
+float3 sample_ocean_normal(float3 p, float3 n_geom, float t)
+{
+    float3 w = pow(abs(n_geom), 4.0);
+    w /= max(w.x + w.y + w.z, 1e-5);
+
+    float2 d1 = float2(t * 0.35, t * 0.22);
+    float2 d2 = float2(-t * 0.28, t * 0.41);
+    float3 v1 = voronoi_2d(p.xz * 0.45 + d1) * w.y
+              + voronoi_2d(p.xy * 0.45 + d1) * w.z
+              + voronoi_2d(p.yz * 0.45 + d1) * w.x;
+    float3 v2 = voronoi_2d(p.xz * 1.15 + d2) * w.y
+              + voronoi_2d(p.xy * 1.15 + d2) * w.z
+              + voronoi_2d(p.yz * 1.15 + d2) * w.x;
+    float wave = (v1.x - 0.5) * 0.6 + (v2.x - 0.5) * 0.4;
+    float3 dpdx = ddx(p);
+    float3 dpdy = ddy(p);
+    float dwdx = ddx(wave);
+    float dwdy = ddy(wave);
+    float3 grad = (dpdx * dwdx + dpdy * dwdy) * 0.12;
+    grad -= n_geom * dot(grad, n_geom);
+    return normalize(n_geom - grad);
+}
+
 [shader("fragment")]
 float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
 {
@@ -2402,6 +2515,23 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
     float3 emissive = emissive_tex * mat.emissive_roughness.rgb;
 
     float3 mapped_normal = N_geom;
+    if (mat.metallic_coat_normal_ao.z < -1.5)
+    {
+        // Procedural animated tri-planar Voronoi ocean ripples
+        mapped_normal = sample_ocean_normal(vd.positionWorld, N_geom, g.camera_pos_time.w);
+    }
+    else if (mat.metallic_coat_normal_ao.z < -0.5)
+    {
+        // Procedural tri-planar stochastic Voronoi rock/grass/sand micro-detail + bump normal
+        float4 vor = sample_triplanar_voronoi(vd.positionWorld * 0.55, N_geom);
+        float h = vor.w;
+        float bump_strength = 0.28;
+        mapped_normal = normalize(N_geom - vor.xyz * bump_strength);
+        // Micro-albedo contrast (crevices darker, ridges crisp) + roughness variation
+        base_color *= lerp(0.76, 1.18, saturate(h));
+        roughness = clamp(roughness * lerp(1.12, 0.72, saturate(h)), 0.15, 0.98);
+    }
+    else
     {
         // Per-pixel screen-space cotangent frame (exact UV handedness on mirrored glTF UVs!)
         float3 dp1 = ddx(vd.positionWorld);

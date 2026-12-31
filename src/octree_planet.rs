@@ -489,19 +489,21 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         solid_texture_1x1([0, 0, 0, 255], false),
     ];
     let materials = vec![
+        // 0: Procedural Tri-Planar Stochastic Voronoi Terrain (normal_scale = -1.0)
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.85],
-            metallic_coat_normal_ao: [0.0, 0.0, 1.0, 1.0],
+            metallic_coat_normal_ao: [0.0, 0.0, -1.0, 1.0],
             albedo_tex_idx: 0,
             mr_tex_idx: 1,
             normal_tex_idx: 2,
             emissive_ao_packed: 3 | (1 << 16),
         },
+        // 1: Procedural Animated Tri-Planar Voronoi Ocean (normal_scale = -2.0)
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
-            emissive_roughness: [0.0, 0.0, 0.0, 0.09],
-            metallic_coat_normal_ao: [0.06, 0.0, 1.0, 1.0],
+            emissive_roughness: [0.0, 0.0, 0.0, 0.08],
+            metallic_coat_normal_ao: [0.06, 0.0, -2.0, 1.0],
             albedo_tex_idx: 0,
             mr_tex_idx: 1,
             normal_tex_idx: 2,
