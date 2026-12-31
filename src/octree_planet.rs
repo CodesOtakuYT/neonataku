@@ -254,6 +254,20 @@ fn biome_color(dir: [f32; 3], n: [f32; 3], alt: f32) -> [f32; 4] {
         col[2] * (1.0 - rock_blend) + rock[2] * rock_blend,
     ];
 
+    // Unified Macro-to-Micro Forest Canopy Tinting (Star Citizen Genesis technique):
+    // Sample the exact same grove mask used by 3D pine tree scatter so distant hills match
+    // the forest canopy silhouette before 3D trees smoothly fade in!
+    if alt > 18.0 && alt < 340.0 && lat < 0.72 && moisture > 0.32 {
+        let grove = value_noise_3d(dir[0] * 18.0 + 2.3, dir[1] * 18.0 - 1.1, dir[2] * 18.0 + 5.7);
+        let canopy_t = smoothstep(((grove - 0.40) / 0.14).clamp(0.0, 1.0)) * (1.0 - rock_blend);
+        let canopy = [0.06, 0.21, 0.08];
+        col = [
+            col[0] * (1.0 - canopy_t) + canopy[0] * canopy_t,
+            col[1] * (1.0 - canopy_t) + canopy[1] * canopy_t,
+            col[2] * (1.0 - canopy_t) + canopy[2] * canopy_t,
+        ];
+    }
+
     let v_jit = 0.93 + detail * 0.14;
     [
         (col[0] * v_jit).clamp(0.0, 1.0),
@@ -613,6 +627,11 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
     let rock_asset = geometry.assets.len() as u32;
     geometry.append_mesh(&rock_v, &rock_i);
 
+    let (mut grass_v, mut grass_i) = (Vec::new(), Vec::new());
+    append_grass_tuft(&mut grass_v, &mut grass_i);
+    let grass_asset = geometry.assets.len() as u32;
+    geometry.append_mesh(&grass_v, &grass_i);
+
     const SCATTER_GRID_RES: i32 = 512; // ~23m physical cell spacing on 6,000-unit planet
     const SCATTER_RADIUS: f32 = 1_150.0;
     const SCATTER_RADIUS_SQ: f32 = SCATTER_RADIUS * SCATTER_RADIUS;
@@ -705,6 +724,91 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                         transform_params: [yaw, rock_scale, SCATTER_RADIUS, 0.0],
                         tint_roughness: [tint, tint, tint, 1.0],
                         // Material 0 = real 1K Poly Haven tri-planar rock PBR!
+                        material_mesh: [0.0, rock_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+                    });
+                }
+            }
+        }
+    }
+
+    // Tier 2 Close-Range Ground Clutter (3D Grass Tufts & Small Pebbles on 2048x2048 grid, ~5.8m)
+    const SCATTER_GRID_RES_T2: i32 = 2048;
+    const SCATTER_RADIUS_T2: f32 = 180.0;
+    const SCATTER_RADIUS_T2_SQ: f32 = SCATTER_RADIUS_T2 * SCATTER_RADIUS_T2;
+    let cell_uv_t2 = 2.0 / SCATTER_GRID_RES_T2 as f32;
+    let mut visited_t2: std::collections::HashSet<(u8, i32, i32)> =
+        std::collections::HashSet::with_capacity(1024);
+
+    for leaf in &leaves {
+        let cw = leaf.center_world();
+        let ldx = cw[0] - cam_pos[0];
+        let ldy = cw[1] - cam_pos[1];
+        let ldz = cw[2] - cam_pos[2];
+        let max_leaf_dist = SCATTER_RADIUS_T2 + leaf.world_size() * 1.25;
+        if ldx * ldx + ldy * ldy + ldz * ldz > max_leaf_dist * max_leaf_dist {
+            continue;
+        }
+
+        let gx0 = (((leaf.u0 + 1.0) * 0.5 * SCATTER_GRID_RES_T2 as f32).floor() as i32)
+            .clamp(0, SCATTER_GRID_RES_T2 - 1);
+        let gx1 = (((leaf.u0 + leaf.size + 1.0) * 0.5 * SCATTER_GRID_RES_T2 as f32).ceil() as i32
+            - 1)
+            .clamp(0, SCATTER_GRID_RES_T2 - 1);
+        let gy0 = (((leaf.v0 + 1.0) * 0.5 * SCATTER_GRID_RES_T2 as f32).floor() as i32)
+            .clamp(0, SCATTER_GRID_RES_T2 - 1);
+        let gy1 = (((leaf.v0 + leaf.size + 1.0) * 0.5 * SCATTER_GRID_RES_T2 as f32).ceil() as i32
+            - 1)
+            .clamp(0, SCATTER_GRID_RES_T2 - 1);
+
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                let h0 = hash3(gx * 41 + 11, gy * 53 + 29, (leaf.face as i32) * 131 + 17);
+                if h0 < 0.62 {
+                    continue;
+                }
+                if !visited_t2.insert((leaf.face as u8, gx, gy)) {
+                    continue;
+                }
+
+                let jx = hash3(gx * 17 + 5, gy * 11 + 23, (leaf.face as i32) * 19);
+                let jy = hash3(gx * 7 + 31, gy * 23 + 13, (leaf.face as i32) * 37 + 3);
+                let u = -1.0 + (gx as f32 + 0.1 + jx * 0.8) * cell_uv_t2;
+                let v = -1.0 + (gy as f32 + 0.1 + jy * 0.8) * cell_uv_t2;
+                let dir = cube_to_sphere(leaf.face, u, v);
+
+                let alt = eval_elevation(dir[0], dir[1], dir[2]);
+                if alt < 18.0 {
+                    continue;
+                }
+                let r = OCTREE_PLANET_RADIUS + alt;
+                let pos = [dir[0] * r, dir[1] * r, dir[2] * r];
+                let cdx = pos[0] - cam_pos[0];
+                let cdy = pos[1] - cam_pos[1];
+                let cdz = pos[2] - cam_pos[2];
+                if cdx * cdx + cdy * cdy + cdz * cdz > SCATTER_RADIUS_T2_SQ {
+                    continue;
+                }
+
+                let lat = dir[1].abs();
+                let moisture =
+                    value_noise_3d(dir[0] * 4.2 + 7.1, dir[1] * 4.2 - 3.3, dir[2] * 4.2 + 1.9);
+                let yaw = jx * std::f32::consts::TAU;
+                let tint = 0.82 + jy * 0.36;
+
+                if alt < 310.0 && lat < 0.70 && moisture > 0.30 {
+                    let g_scale = 0.8 + jx * 0.9;
+                    seeds.push(OrbitSeed {
+                        orbit_params: [pos[0], pos[1], pos[2], -1.0],
+                        transform_params: [yaw, g_scale, SCATTER_RADIUS_T2, 0.0],
+                        tint_roughness: [tint, tint, tint, 1.0],
+                        material_mesh: [2.0, grass_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+                    });
+                } else if h0 > 0.84 {
+                    let p_scale = 0.45 + jx * 0.65;
+                    seeds.push(OrbitSeed {
+                        orbit_params: [pos[0], pos[1], pos[2], -1.0],
+                        transform_params: [yaw, p_scale, SCATTER_RADIUS_T2, 0.0],
+                        tint_roughness: [tint, tint, tint, 1.0],
                         material_mesh: [0.0, rock_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
                     });
                 }
@@ -990,6 +1094,62 @@ fn append_boulder(
     let bot_h = -scale * 0.55;
     append_cone_tier(verts, indices, center, up, right, fwd, 0.0, top_h, scale * 0.95, 6, col);
     append_cone_tier(verts, indices, center, up, right, fwd, 0.0, bot_h, scale * 0.95, 6, col);
+}
+
+/// Appends a lush 3D grass/fern tuft (6 splayed blades with dark roots and sunlit tips).
+fn append_grass_tuft(verts: &mut Vec<Vertex>, indices: &mut Vec<u32>) {
+    let root_col = [0.09, 0.25, 0.08, 1.0];
+    let tip_col = [0.24, 0.56, 0.16, 1.0];
+    let blades = 6usize;
+    for i in 0..blades {
+        let a = (i as f32 / blades as f32) * std::f32::consts::TAU;
+        let ca = a.cos();
+        let sa = a.sin();
+        let tx = -sa;
+        let tz = ca;
+        let w = 0.22;
+        let h = 1.15 + (i % 2) as f32 * 0.35;
+        let lean = 0.55;
+
+        let base = verts.len() as u32;
+        let n = [ca * 0.35, 0.93, sa * 0.35];
+        let t = [tx, 0.0, tz];
+        verts.push(Vertex {
+            position: [tx * w, -0.15, tz * w],
+            _pad0: 0.0,
+            normal: n,
+            _pad1: 0.0,
+            tangent: t,
+            _pad2: 0.0,
+            uv: [0.0, 0.0],
+            _pad3: [0.0, 0.0],
+            color: root_col,
+        });
+        verts.push(Vertex {
+            position: [-tx * w, -0.15, -tz * w],
+            _pad0: 0.0,
+            normal: n,
+            _pad1: 0.0,
+            tangent: t,
+            _pad2: 0.0,
+            uv: [1.0, 0.0],
+            _pad3: [0.0, 0.0],
+            color: root_col,
+        });
+        verts.push(Vertex {
+            position: [ca * lean, h, sa * lean],
+            _pad0: 0.0,
+            normal: [0.0, 1.0, 0.0],
+            _pad1: 0.0,
+            tangent: t,
+            _pad2: 0.0,
+            uv: [0.5, 1.0],
+            _pad3: [0.0, 0.0],
+            color: tip_col,
+        });
+        // Double-sided blade (both windings so blades are visible from all angles)
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 1]);
+    }
 }
 
 
