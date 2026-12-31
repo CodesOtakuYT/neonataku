@@ -395,7 +395,8 @@ impl OrbitCamera {
             let nr = (new_rel[0] * new_rel[0] + new_rel[1] * new_rel[1] + new_rel[2] * new_rel[2])
                 .sqrt()
                 .max(1.0);
-            let min_r = new_body.radius + 10.0;
+            let min_clearance = if new_body.name == "Terra" { 15.0 } else { 320.0 };
+            let min_r = new_body.radius + min_clearance;
             if nr < min_r {
                 let s = min_r / nr;
                 self.plane_pos = [
