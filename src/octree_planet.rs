@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::gltf_loader::LoadedScene;
 use crate::mesh::{MaterialGpu, OrbitSeed, SceneGeometry, Vertex, generate_uv_sphere};
 use crate::texture::{MipMode, TextureSource, build_mip_chain, solid_texture_1x1};
-use crate::vulkan::SHADER_SLOT_OPENPBR;
+use crate::vulkan::{SHADER_SLOT_FOLIAGE, SHADER_SLOT_OPENPBR};
 
 /// KSP-scale planet: ~12,000 world units (12 km) diameter, 6,000-unit sea-level radius!
 pub const OCTREE_PLANET_RADIUS: f32 = 6_000.0;
@@ -811,8 +811,8 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                         orbit_params: [pos[0], pos[1], pos[2], -1.0],
                         transform_params: [yaw, tree_scale, SCATTER_RADIUS, 0.0],
                         tint_roughness: [tint, tint, tint, 1.0],
-                        // lod_levels = 1.0 -> GPU automatically switches LOD0 (3D) <-> LOD1 (4-tri impostor)!
-                        material_mesh: [2.0, tree_asset as f32, 1.0, SHADER_SLOT_OPENPBR as f32],
+                        // lod_levels = 1.0 -> GPU switches LOD0 (3D) <-> LOD1 (4-tri impostor) on lean DGC Slot 5!
+                        material_mesh: [2.0, tree_asset as f32, 1.0, SHADER_SLOT_FOLIAGE as f32],
                     });
                 } else if h0 > 0.80 && (cdx * cdx + cdy * cdy + cdz * cdz) < BOULDER_RADIUS * BOULDER_RADIUS {
                     let rock_scale = 1.8 + jx * 2.2;
@@ -899,7 +899,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                         orbit_params: [pos[0], pos[1], pos[2], -1.0],
                         transform_params: [yaw, g_scale, SCATTER_RADIUS_T2, 0.0],
                         tint_roughness: [tint, tint, tint, 1.0],
-                        material_mesh: [2.0, grass_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+                        material_mesh: [2.0, grass_asset as f32, 0.0, SHADER_SLOT_FOLIAGE as f32],
                     });
                 } else if h0 > 0.84 {
                     let p_scale = 0.45 + jx * 0.65;

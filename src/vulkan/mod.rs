@@ -60,6 +60,8 @@ const MESH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scene.mesh.spv
 const FRAG_OPENPBR_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.frag.spv"));
 const FRAG_HOLO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/holo.frag.spv"));
 const FRAG_DEBUG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/debug.frag.spv"));
+pub(super) const FRAG_FOLIAGE_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/foliage.frag.spv"));
 const UI_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.vert.spv"));
 const UI_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.frag.spv"));
 const SKY_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv"));
@@ -81,7 +83,8 @@ const SHADER_CACHE_DIR: &str = ".shader_cache";
 pub(crate) const SHADER_SLOT_OPENPBR: u32 = 2;
 pub(crate) const SHADER_SLOT_HOLO: u32 = 3;
 const SHADER_SLOT_DEBUG: u32 = 4;
-const EXEC_SET_MAX_SHADERS: u32 = 5;
+pub(crate) const SHADER_SLOT_FOLIAGE: u32 = 5;
+const EXEC_SET_MAX_SHADERS: u32 = 6;
 
 struct PendingSceneLoad {
     scene: crate::gltf_loader::LoadedScene,

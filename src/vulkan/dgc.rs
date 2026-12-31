@@ -8,7 +8,8 @@ use super::gpu_types::{DgcMeshDrawCommand, DrawData, align_up};
 use super::memory::SubBuffer;
 use super::shaders::SceneShaders;
 use super::{
-    EXEC_SET_MAX_SHADERS, FRAMES_IN_FLIGHT, MAX_INSTANCES, SHADER_SLOT_DEBUG, SHADER_SLOT_HOLO,
+    EXEC_SET_MAX_SHADERS, FRAMES_IN_FLIGHT, MAX_INSTANCES, SHADER_SLOT_DEBUG, SHADER_SLOT_FOLIAGE,
+    SHADER_SLOT_HOLO,
 };
 
 pub(super) struct DgcState {
@@ -67,6 +68,9 @@ pub(super) fn create_dgc_state(
         vk::WriteIndirectExecutionSetShaderEXT::default()
             .index(SHADER_SLOT_DEBUG)
             .shader(shaders.frag_debug),
+        vk::WriteIndirectExecutionSetShaderEXT::default()
+            .index(SHADER_SLOT_FOLIAGE)
+            .shader(shaders.frag_foliage),
     ];
     unsafe {
         (dgc.fp().update_indirect_execution_set_shader_ext)(

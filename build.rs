@@ -124,6 +124,13 @@ fn main() {
     );
     compile_slang(
         &slangc,
+        "shaders/foliage.frag.slang",
+        "foliage.frag.spv",
+        "fragment",
+        &["spvRayQueryKHR"],
+    );
+    compile_slang(
+        &slangc,
         "shaders/ui.vert.slang",
         "ui.vert.spv",
         "vertex",
