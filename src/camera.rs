@@ -3,11 +3,105 @@ use crate::math::{
     vec3_norm, vec3_scale,
 };
 
-/// Locked-mouse FPS free-fly camera (WASD + Q/E + Shift sprint + raw mouse look).
+type Quat = [f32; 4]; // [x, y, z, w]
+
+#[inline]
+fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn quat_normalize(q: Quat) -> Quat {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len > 1e-8 {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+#[inline]
+fn quat_mul(a: Quat, b: Quat) -> Quat {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+#[inline]
+fn quat_from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let (s, c) = (angle * 0.5).sin_cos();
+    [axis[0] * s, axis[1] * s, axis[2] * s, c]
+}
+
+#[inline]
+fn quat_rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
+    let qv = [q[0], q[1], q[2]];
+    let t = vec3_scale(vec3_cross(qv, v), 2.0);
+    let u = vec3_cross(qv, t);
+    [
+        v[0] + q[3] * t[0] + u[0],
+        v[1] + q[3] * t[1] + u[1],
+        v[2] + q[3] * t[2] + u[2],
+    ]
+}
+
+/// Shortest-arc quaternion rotating unit vector `from` to unit vector `to`.
+#[inline]
+fn quat_from_to(from: Vec3, to: Vec3) -> Quat {
+    let d = vec3_dot(from, to).clamp(-1.0, 1.0);
+    if d > 0.999_999 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    if d < -0.999_999 {
+        let ortho = if from[0].abs() < 0.9 {
+            vec3_norm(vec3_cross([1.0, 0.0, 0.0], from))
+        } else {
+            vec3_norm(vec3_cross([0.0, 1.0, 0.0], from))
+        };
+        return [ortho[0], ortho[1], ortho[2], 0.0];
+    }
+    let c = vec3_cross(from, to);
+    quat_normalize([c[0], c[1], c[2], 1.0 + d])
+}
+
+/// Builds a unit quaternion whose local `-Z` points along `fwd` and `+Y` aligns with `up`.
+fn quat_look_at(fwd: Vec3, up_hint: Vec3) -> Quat {
+    let f = vec3_norm(fwd);
+    let r = vec3_norm(vec3_cross(f, up_hint));
+    let u = vec3_cross(r, f);
+    // Rotation matrix columns: [r, u, -f]
+    let m00 = r[0];
+    let m01 = u[0];
+    let m02 = -f[0];
+    let m10 = r[1];
+    let m11 = u[1];
+    let m12 = -f[1];
+    let m20 = r[2];
+    let m21 = u[2];
+    let m22 = -f[2];
+    let trace = m00 + m11 + m22;
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        quat_normalize([(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s])
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        quat_normalize([0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s])
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        quat_normalize([(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s])
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        quat_normalize([(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s])
+    }
+}
+
+/// Quaternion-driven planetary & FPS free-fly camera (zero gimbal lock at planet poles!).
 pub struct OrbitCamera {
     pub position: Vec3,
-    pub yaw: f32,
-    pub pitch: f32,
+    pub orientation: Quat,
     pub move_speed: f32,
     pub fov_y_rad: f32,
     pub near: f32,
@@ -24,8 +118,7 @@ impl OrbitCamera {
     pub fn new() -> Self {
         let mut cam = Self {
             position: [0.0, 0.0, 0.0],
-            yaw: 0.0,
-            pitch: 0.0,
+            orientation: [0.0, 0.0, 0.0, 1.0],
             move_speed: 2.5,
             fov_y_rad: 55.0f32.to_radians(),
             near: 0.05,
@@ -49,16 +142,36 @@ impl OrbitCamera {
     pub fn set_initial_distance(&mut self, distance: f32) {
         let dir = vec3_norm([0.39, 0.33, 0.86]);
         self.position = vec3_scale(dir, distance);
+        let to_origin = vec3_scale(dir, -1.0);
         if distance > 3_000.0 {
-            // Planet-aligned local horizon: pitch = -1.48 looks down toward the planet center!
-            self.yaw = 0.0;
-            self.pitch = -1.48;
+            // Planet-aligned local horizon looking down at the planet from orbit
+            let up_ref = if dir[1].abs() < 0.95 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let east = vec3_norm(vec3_cross(up_ref, dir));
+            let north = vec3_cross(dir, east);
+            // Slightly pitched off straight-down so horizon & clouds frame cleanly
+            let fwd = vec3_norm(vec3_add(vec3_scale(to_origin, 0.996), vec3_scale(north, 0.09)));
+            self.orientation = quat_look_at(fwd, north);
         } else {
-            let to_origin = vec3_scale(dir, -1.0);
-            self.yaw = to_origin[0].atan2(to_origin[2]);
-            self.pitch = to_origin[1].clamp(-1.0, 1.0).asin();
+            self.orientation = quat_look_at(to_origin, [0.0, 1.0, 0.0]);
         }
         self.move_speed = (distance * 0.28).clamp(1.2, 40.0);
+    }
+
+    pub fn set_yaw_pitch(&mut self, yaw: f32, pitch: f32) {
+        let (sin_p, cos_p) = pitch.sin_cos();
+        let (sin_y, cos_y) = yaw.sin_cos();
+        let fwd = vec3_norm([sin_y * cos_p, sin_p, cos_y * cos_p]);
+        self.orientation = quat_look_at(fwd, self.local_up());
+    }
+
+    pub fn pitch_by(&mut self, delta: f32) {
+        let right = self.right();
+        let q_pitch = quat_from_axis_angle(right, delta);
+        self.orientation = quat_normalize(quat_mul(q_pitch, self.orientation));
     }
 
     pub fn clear_keys(&mut self) {
@@ -86,8 +199,18 @@ impl OrbitCamera {
 
     pub fn on_mouse_delta(&mut self, dx: f64, dy: f64) {
         const SENSITIVITY: f32 = 0.0022;
-        self.yaw += dx as f32 * SENSITIVITY;
-        self.pitch = (self.pitch - dy as f32 * SENSITIVITY).clamp(-1.52, 1.52);
+        let up = self.local_up();
+        let q_yaw = quat_from_axis_angle(up, -(dx as f32) * SENSITIVITY);
+        self.orientation = quat_normalize(quat_mul(q_yaw, self.orientation));
+
+        let right = self.right();
+        let q_pitch = quat_from_axis_angle(right, -(dy as f32) * SENSITIVITY);
+        let candidate = quat_normalize(quat_mul(q_pitch, self.orientation));
+        let cand_fwd = vec3_norm(quat_rotate_vec3(candidate, [0.0, 0.0, -1.0]));
+        // Prevent flipping past straight-up/straight-down relative to local horizon
+        if vec3_dot(cand_fwd, up).abs() < 0.996 {
+            self.orientation = candidate;
+        }
     }
 
     pub fn on_scroll(&mut self, delta_lines: f32) {
@@ -109,27 +232,21 @@ impl OrbitCamera {
     }
 
     pub fn forward(&self) -> Vec3 {
-        let up = self.local_up();
-        let ref_v = if up[1].abs() < 0.95 {
-            [0.0, 1.0, 0.0]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
-        let east = vec3_norm(vec3_cross(ref_v, up));
-        let north = vec3_cross(up, east);
-        let (sin_p, cos_p) = self.pitch.sin_cos();
-        let (sin_y, cos_y) = self.yaw.sin_cos();
-        vec3_norm([
-            (east[0] * sin_y + north[0] * cos_y) * cos_p + up[0] * sin_p,
-            (east[1] * sin_y + north[1] * cos_y) * cos_p + up[1] * sin_p,
-            (east[2] * sin_y + north[2] * cos_y) * cos_p + up[2] * sin_p,
-        ])
+        vec3_norm(quat_rotate_vec3(self.orientation, [0.0, 0.0, -1.0]))
+    }
+
+    pub fn right(&self) -> Vec3 {
+        vec3_norm(quat_rotate_vec3(self.orientation, [1.0, 0.0, 0.0]))
+    }
+
+    pub fn up(&self) -> Vec3 {
+        vec3_norm(quat_rotate_vec3(self.orientation, [0.0, 1.0, 0.0]))
     }
 
     pub fn update(&mut self, dt: f32) {
-        let up = self.local_up();
+        let old_up = self.local_up();
         let fwd = self.forward();
-        let right = vec3_norm(vec3_cross(fwd, up));
+        let right = self.right();
 
         let mut dir = [0.0f32; 3];
         if self.key_w {
@@ -145,10 +262,10 @@ impl OrbitCamera {
             dir = vec3_add(dir, vec3_scale(right, -1.0));
         }
         if self.key_e {
-            dir = vec3_add(dir, up);
+            dir = vec3_add(dir, old_up);
         }
         if self.key_q {
-            dir = vec3_add(dir, vec3_scale(up, -1.0));
+            dir = vec3_add(dir, vec3_scale(old_up, -1.0));
         }
 
         let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
@@ -156,6 +273,11 @@ impl OrbitCamera {
             let speed = self.move_speed * if self.key_shift { 3.0 } else { 1.0 };
             let step = vec3_scale(vec3_norm(dir), speed * dt);
             self.position = vec3_add(self.position, step);
+
+            // Parallel-transport camera orientation along the curved planet surface (zero pole gimbal lock!)
+            let new_up = self.local_up();
+            let align = quat_from_to(old_up, new_up);
+            self.orientation = quat_normalize(quat_mul(align, self.orientation));
         }
     }
 
@@ -175,8 +297,8 @@ impl OrbitCamera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> (Mat4, Vec3) {
-        let up = self.local_up();
         let fwd = self.forward();
+        let up = self.up();
         let target = vec3_add(self.position, fwd);
         let view = mat4_look_at(self.position, target, up);
         let proj = mat4_perspective_infinite_reverse_z(self.fov_y_rad, aspect, self.effective_near());
@@ -184,8 +306,8 @@ impl OrbitCamera {
     }
 
     pub fn view_and_inv_proj(&self, aspect: f32) -> (Mat4, Mat4) {
-        let up = self.local_up();
         let fwd = self.forward();
+        let up = self.up();
         let target = vec3_add(self.position, fwd);
         let view = mat4_look_at(self.position, target, up);
         let near = self.effective_near();

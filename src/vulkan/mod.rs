@@ -69,6 +69,8 @@ pub(super) const FRAG_CLOUD_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cloud.frag.spv"));
 pub(super) const FRAG_OCEAN_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ocean.frag.spv"));
+pub(super) const FRAG_TERRAIN_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv"));
 const UI_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.vert.spv"));
 const UI_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.frag.spv"));
 const SKY_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv"));
@@ -92,7 +94,8 @@ pub(crate) const SHADER_SLOT_HOLO: u32 = 3;
 const SHADER_SLOT_DEBUG: u32 = 4;
 pub(crate) const SHADER_SLOT_FOLIAGE: u32 = 5;
 pub(crate) const SHADER_SLOT_OCEAN: u32 = 6;
-const EXEC_SET_MAX_SHADERS: u32 = 7;
+pub(crate) const SHADER_SLOT_TERRAIN: u32 = 7;
+const EXEC_SET_MAX_SHADERS: u32 = 8;
 
 struct PendingSceneLoad {
     scene: crate::gltf_loader::LoadedScene,
@@ -371,8 +374,7 @@ impl VulkanRenderer {
         let mut camera = OrbitCamera::new();
         if scene.name.contains("Sponza") {
             camera.position = [-0.55, 0.15, 0.0];
-            camera.yaw = std::f32::consts::FRAC_PI_2;
-            camera.pitch = 0.08;
+            camera.set_yaw_pitch(std::f32::consts::FRAC_PI_2, 0.08);
         } else {
             camera.set_initial_distance(scene.camera_distance);
         }
@@ -611,8 +613,7 @@ impl VulkanRenderer {
             self.camera.clear_keys();
             if self.scene_name.contains("Sponza") {
                 self.camera.position = [-0.55, 0.15, 0.0];
-                self.camera.yaw = std::f32::consts::FRAC_PI_2;
-                self.camera.pitch = 0.08;
+                self.camera.set_yaw_pitch(std::f32::consts::FRAC_PI_2, 0.08);
             } else {
                 self.camera.set_initial_distance(scene.camera_distance);
             }

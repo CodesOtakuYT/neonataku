@@ -145,6 +145,13 @@ fn main() {
     );
     compile_slang(
         &slangc,
+        "shaders/terrain.frag.slang",
+        "terrain.frag.spv",
+        "fragment",
+        &["spvRayQueryKHR"],
+    );
+    compile_slang(
+        &slangc,
         "shaders/ui.vert.slang",
         "ui.vert.spv",
         "vertex",
