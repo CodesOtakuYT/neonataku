@@ -1,6 +1,6 @@
 use crate::math::{
-    Mat4, Vec3, mat4_look_at, mat4_mul, mat4_perspective_infinite_reverse_z, vec3_add, vec3_cross,
-    vec3_norm, vec3_scale,
+    Mat4, Vec3, mat4_mul, mat4_perspective_infinite_reverse_z, vec3_add, vec3_cross, vec3_norm,
+    vec3_scale,
 };
 
 type Quat = [f32; 4]; // [x, y, z, w]
@@ -451,20 +451,29 @@ impl OrbitCamera {
         }
     }
 
+    /// Exact view matrix built directly from the orthonormal quaternion basis `(right, up, fwd)`.
+    /// Avoids `mat4_look_at(pos, pos + fwd, up)` which suffers catastrophic `f32` cancellation in deep space!
+    fn view_matrix(&self) -> Mat4 {
+        let r = self.right();
+        let u = self.up();
+        let f = self.forward();
+        let p = self.position;
+        [
+            [r[0], u[0], -f[0], 0.0],
+            [r[1], u[1], -f[1], 0.0],
+            [r[2], u[2], -f[2], 0.0],
+            [-vec3_dot(r, p), -vec3_dot(u, p), vec3_dot(f, p), 1.0],
+        ]
+    }
+
     pub fn view_proj(&self, aspect: f32) -> (Mat4, Vec3) {
-        let fwd = self.forward();
-        let up = self.up();
-        let target = vec3_add(self.position, fwd);
-        let view = mat4_look_at(self.position, target, up);
+        let view = self.view_matrix();
         let proj = mat4_perspective_infinite_reverse_z(self.fov_y_rad, aspect, self.effective_near());
         (mat4_mul(proj, view), self.position)
     }
 
     pub fn view_and_inv_proj(&self, aspect: f32) -> (Mat4, Mat4) {
-        let fwd = self.forward();
-        let up = self.up();
-        let target = vec3_add(self.position, fwd);
-        let view = mat4_look_at(self.position, target, up);
+        let view = self.view_matrix();
         let near = self.effective_near();
         // Analytical inverse of infinite Reverse-Z perspective matrix (Vulkan +Y down)
         let f = 1.0 / (self.fov_y_rad * 0.5).tan();
