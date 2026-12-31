@@ -106,6 +106,8 @@ struct SceneGlobals
     uint _pad2;
     float4 screen_size_near_far;
     float4 cam_forward_pad;
+    float4* ocean_disp;
+    float4* ocean_norm;
 };
 
 struct DrawRefPushData
@@ -2528,13 +2530,15 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
     float3 mapped_normal = N_geom;
     if (mat.metallic_coat_normal_ao.z < -1.5)
     {
-        // Production Ocean Shader: Multi-Octave Gerstner Waves + Beer-Lambert Depth Absorption
-        // + Animated Shoreline/Whitecap Foam + Wave-Crest Subsurface Scattering (SSS)!
+        // AAA 3-Cascade JONSWAP Spectral FFT Ocean Shader:
+        // - 256x256 GPU Compute FFT Normals + Jacobian Whitecap Crest Foam (140m + 38m + 11m cascades)
+        // - Beer-Lambert Depth Absorption (turquoise shallows -> cobalt -> abyssal navy)
+        // - Wave-Crest Subsurface Scattering (SSS) + Soft Shoreline Surf Foam
         float t = g.camera_pos_time.w;
         float3 to_cam_o = g.camera_pos_time.xyz - vd.positionWorld;
         float ocean_dist = length(to_cam_o);
         float3 v_dir = to_cam_o / max(ocean_dist, 1e-4);
-        float ripple_fade = saturate(1.0 - ocean_dist / 1600.0);
+        float ripple_fade = saturate(1.0 - ocean_dist / 2200.0);
 
         // Local tangent frame on the spherical ocean
         float3 up_ref = (abs(N_geom.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
@@ -2542,55 +2546,65 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
         float3 B_o = cross(N_geom, T_o);
         float2 uv_w = float2(dot(vd.positionWorld, T_o), dot(vd.positionWorld, B_o));
 
-        // 4-Octave Gerstner Capillary + Swell Waves (subtle normal tilt — zero pendulum wobble!)
-        float2 dirs[4] = {
-            normalize(float2(0.86, 0.51)),
-            normalize(float2(-0.62, 0.78)),
-            normalize(float2(0.31, -0.95)),
-            normalize(float2(-0.91, -0.41))
-        };
-        float freqs[4] = { 0.14, 0.27, 0.52, 0.95 };
-        float amps[4]  = { 0.08, 0.06, 0.045, 0.03 };
-        float speeds[4]= { 1.15, 1.65, 2.25, 2.95 };
-        float2 slope_sum = float2(0.0, 0.0);
-        float crest_sum = 0.0;
-        [unroll]
-        for (int wi = 0; wi < 4; ++wi)
+        // Sample 3 FFT Cascades (140m swells, 38m medium chop, 11m fine ripples) via BDA bilerp
+        float3 n_ts = float3(0.0, 1.0, 0.0);
+        float jac_foam = 0.0;
+        if (uint64_t(g.ocean_norm) != 0u && ripple_fade > 0.005)
         {
-            float phase = dot(uv_w, dirs[wi]) * freqs[wi] - t * speeds[wi];
-            float s = sin(phase);
-            float c = cos(phase);
-            slope_sum += dirs[wi] * (c * amps[wi] * (1.0 + 0.30 * s));
-            crest_sum += saturate(s) * amps[wi];
+            float2 c_uvs[3] = {
+                uv_w / 140.0,
+                uv_w / 38.0 + float2(0.37, 0.61),
+                uv_w / 11.0 + float2(0.73, 0.19)
+            };
+            float c_w[3] = { 1.0, 0.65 * saturate(1.0 - ocean_dist / 900.0), 0.40 * saturate(1.0 - ocean_dist / 250.0) };
+            float2 slope_acc = float2(0.0, 0.0);
+            [unroll]
+            for (int ci = 0; ci < 3; ++ci)
+            {
+                if (c_w[ci] > 0.01)
+                {
+                    float2 p = frac(c_uvs[ci]) * 256.0;
+                    uint x0 = uint(floor(p.x)) & 255u;
+                    uint y0 = uint(floor(p.y)) & 255u;
+                    uint x1 = (x0 + 1u) & 255u;
+                    uint y1 = (y0 + 1u) & 255u;
+                    float2 f = frac(p);
+                    float4 s00 = g.ocean_norm[y0 * 256u + x0];
+                    float4 s10 = g.ocean_norm[y0 * 256u + x1];
+                    float4 s01 = g.ocean_norm[y1 * 256u + x0];
+                    float4 s11 = g.ocean_norm[y1 * 256u + x1];
+                    float4 sample_n = lerp(lerp(s00, s10, f.x), lerp(s01, s11, f.x), f.y);
+                    slope_acc += (sample_n.xz / max(sample_n.y, 0.25)) * c_w[ci];
+                    jac_foam += sample_n.w * c_w[ci];
+                }
+            }
+            n_ts = normalize(float3(slope_acc.x * ripple_fade, 1.0, slope_acc.y * ripple_fade));
+            jac_foam = saturate(jac_foam * 0.75 * ripple_fade);
         }
-        float3 wave_n = normalize(N_geom - (T_o * slope_sum.x + B_o * slope_sum.y) * (0.45 * ripple_fade));
-        mapped_normal = wave_n;
+        mapped_normal = normalize(T_o * n_ts.x + N_geom * n_ts.y + B_o * n_ts.z);
 
-        // Beer-Lambert Depth Absorption (baked seabed depth in vd.color.r -> 0..220m)
+        // Beer-Lambert Depth Absorption (exact D12 quadtree seabed depth in vd.color.r -> 0..220m)
         float depth_m = vd.color.r * 220.0;
-        float3 beer = exp(-float3(0.048, 0.016, 0.006) * depth_m);
-        float3 shallow_col = float3(0.04, 0.38, 0.42);
-        float3 deep_col = float3(0.006, 0.035, 0.10);
+        float3 beer = exp(-float3(0.052, 0.018, 0.007) * depth_m);
+        float3 shallow_col = float3(0.04, 0.42, 0.46);
+        float3 deep_col = float3(0.005, 0.032, 0.095);
         float3 water_body = lerp(deep_col, shallow_col, beer);
 
-        // Fresnel sky-reflection tint + Wave-Crest Subsurface Scattering (SSS)
+        // Fresnel + Wave-Crest Subsurface Scattering (SSS)
         float fres = pow(1.0 - max(dot(mapped_normal, v_dir), 0.0), 4.5);
         float3 sun_d = normalize(float3(0.42, 0.82, 0.38));
-        float sss_factor = pow(saturate(dot(-v_dir, sun_d + mapped_normal * 0.45)), 4.0) * saturate(crest_sum * 3.5);
-        float3 sss_glow = float3(0.03, 0.36, 0.34) * sss_factor * 0.45;
+        float sss_factor = pow(saturate(dot(-v_dir, sun_d + mapped_normal * 0.45)), 4.0) * saturate(jac_foam * 1.5 + 0.25);
+        float3 sss_glow = float3(0.03, 0.44, 0.40) * sss_factor * 0.55 * ripple_fade;
 
-        // Animated Shoreline Foam (close/mid-range only, < 1,200m so orbit stays silky smooth!)
-        float shore_fade = saturate(1.0 - ocean_dist / 1200.0);
-        float shore_wave = sin(depth_m * 0.65 - t * 2.2 + crest_sum * 6.0) * 0.5 + 0.5;
-        float shore_foam = saturate(1.0 - depth_m / 12.0) * smoothstep(0.32, 0.80, shore_wave) * shore_fade;
-        float whitecap = smoothstep(0.14, 0.20, crest_sum) * 0.35 * ripple_fade;
-        float foam = saturate(shore_foam * 0.78 + whitecap);
+        // Soft Water-Side Shoreline Foam (exact depth_m < 3.5m) + Jacobian Whitecap Crest Foam
+        float shore_fade = saturate(1.0 - ocean_dist / 900.0);
+        float shore_foam = saturate(1.0 - depth_m / 3.5) * (0.45 + 0.55 * jac_foam) * shore_fade;
+        float foam = saturate(jac_foam * 0.85 + shore_foam * 0.75);
 
-        base_color = lerp(water_body + sss_glow, float3(0.03, 0.16, 0.30), fres * 0.40);
-        base_color = lerp(base_color, float3(0.86, 0.91, 0.95), foam);
-        // Balanced ocean roughness + damped IBL AO so water reflections are crisp, never blinding chrome!
-        roughness = lerp(lerp(0.20, 0.28, ripple_fade * 0.5), 0.78, foam);
-        ao *= 0.42;
+        base_color = lerp(water_body + sss_glow, float3(0.03, 0.16, 0.30), fres * 0.42);
+        base_color = lerp(base_color, float3(0.90, 0.94, 0.98), foam);
+        roughness = lerp(lerp(0.16, 0.24, ripple_fade * 0.5), 0.76, foam);
+        ao *= 0.45;
     }
     else if (mat.metallic_coat_normal_ao.z < -0.5)
     {

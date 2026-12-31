@@ -78,6 +78,13 @@ fn main() {
     );
     compile_slang(
         &slangc,
+        "shaders/ocean_fft.comp.slang",
+        "ocean_fft.comp.spv",
+        "compute",
+        &[],
+    );
+    compile_slang(
+        &slangc,
         "shaders/scene.task.slang",
         "scene.task.spv",
         "amplification",

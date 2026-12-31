@@ -123,6 +123,8 @@ struct SceneGlobals
     uint _pad2;
     float4 screen_size_near_far;
     float4 cam_forward_pad;
+    float4* ocean_disp;
+    float4* ocean_norm;
 };
 
 struct CullPushConstants

@@ -41,6 +41,9 @@ pub(super) struct HostBdaArena {
     pub(super) clusters: SubBuffer,
     pub(super) cluster_indices: SubBuffer,
     pub(super) cluster_counter: SubBuffer,
+    pub(super) ocean_ping: SubBuffer,
+    pub(super) ocean_disp: SubBuffer,
+    pub(super) ocean_norm: SubBuffer,
     pub(super) scene_globals_mapped: *mut SceneGlobals,
     pub(super) draw_count_readback_mapped: *const u32,
     pub(super) ui_quads_mapped: *mut UiQuad,
@@ -509,10 +512,13 @@ pub(super) fn create_host_bda_arena_and_heaps(
         (clusters_bytes, bda_storage),                             // 13: per-frame ClusterCell[]
         (cluster_indices_bytes, bda_storage),                      // 14: per-frame cluster light indices
         (cluster_counter_bytes, bda_storage_dst),                  // 15: per-frame cluster atomic counter
+        (3 * 256 * 256 * 8, bda_storage),                          // 16: ocean FFT ping (3 * 256^2 * float2)
+        (256 * 256 * 16, bda_storage),                             // 17: ocean FFT disp (256^2 * float4)
+        (256 * 256 * 16, bda_storage),                             // 18: ocean FFT norm+foam (256^2 * float4)
     ];
 
-    let mut buffers = [vk::Buffer::null(); 16];
-    let mut mem_offsets = [0u64; 16];
+    let mut buffers = [vk::Buffer::null(); 19];
+    let mut mem_offsets = [0u64; 19];
     let mut total_size = 0u64;
     let mut common_type_bits = u32::MAX;
 
@@ -569,7 +575,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }
         .map_err(|e| format!("allocate_memory(host_bda_arena) failed: {e:?}"))?;
 
-    let mut bdas = [0u64; 16];
+    let mut bdas = [0u64; 19];
     for i in 0..buffers.len() {
         unsafe { device.bind_buffer_memory(buffers[i], memory, mem_offsets[i]) }
             .map_err(|e| format!("bind_buffer_memory(host_arena[{i}]) failed: {e:?}"))?;
@@ -800,6 +806,18 @@ pub(super) fn create_host_bda_arena_and_heaps(
             buffer: buffers[15],
             device_address: bdas[15],
         },
+        ocean_ping: SubBuffer {
+            buffer: buffers[16],
+            device_address: bdas[16],
+        },
+        ocean_disp: SubBuffer {
+            buffer: buffers[17],
+            device_address: bdas[17],
+        },
+        ocean_norm: SubBuffer {
+            buffer: buffers[18],
+            device_address: bdas[18],
+        },
         scene_globals_mapped,
         draw_count_readback_mapped,
         ui_quads_mapped,
@@ -828,6 +846,9 @@ pub(super) unsafe fn destroy_host_bda_arena(
 ) {
     unsafe {
         let _ = v14_fn.unmap_memory2(device, arena.memory);
+        device.destroy_buffer(arena.ocean_norm.buffer, None);
+        device.destroy_buffer(arena.ocean_disp.buffer, None);
+        device.destroy_buffer(arena.ocean_ping.buffer, None);
         device.destroy_buffer(arena.cluster_counter.buffer, None);
         device.destroy_buffer(arena.cluster_indices.buffer, None);
         device.destroy_buffer(arena.clusters.buffer, None);

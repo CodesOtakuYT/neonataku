@@ -5,6 +5,21 @@
 [[vk::push_constant]]
 DrawRefPushData pc;
 
+float4 sample_fft_bilerp(float4* grid, float2 uv)
+{
+    float2 p = frac(uv) * 256.0;
+    uint x0 = uint(floor(p.x)) & 255u;
+    uint y0 = uint(floor(p.y)) & 255u;
+    uint x1 = (x0 + 1u) & 255u;
+    uint y1 = (y0 + 1u) & 255u;
+    float2 f = frac(p);
+    float4 c00 = grid[y0 * 256u + x0];
+    float4 c10 = grid[y0 * 256u + x1];
+    float4 c01 = grid[y1 * 256u + x0];
+    float4 c11 = grid[y1 * 256u + x1];
+    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+}
+
 [shader("mesh")]
 [outputtopology("triangle")]
 [numthreads(32, 1, 1)]
@@ -29,14 +44,37 @@ void main(
     {
         uint v_idx = g.meshlet_verts[m.vertex_offset + i];
         Vertex v = g.vertices[v_idx];
-        float4 h_pos_world = mul(d.model, float4(v.position, 1.0));
+        float3 local_pos = v.position;
+        float4 h_pos_world = mul(d.model, float4(local_pos, 1.0));
+        float3 world_pos = h_pos_world.xyz;
+        float3 world_n = normalize(mul(normal_mat, v.normal));
+
+        // Real 3D JONSWAP FFT Ocean Vertex Displacement (2 cascades: 140m swells + 38m chop!)
+        if (d.material_id == 1u && uint64_t(g.ocean_disp) != 0u)
+        {
+            float cam_d = length(world_pos - g.camera_pos_time.xyz);
+            float dist_fade = saturate(1.0 - cam_d / 1200.0);
+            float depth_fade = saturate(v.color.r * 220.0 / 10.0);
+            float disp_w = dist_fade * depth_fade;
+            if (disp_w > 0.005)
+            {
+                float3 up_ref = (abs(world_n.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+                float3 T_o = normalize(cross(up_ref, world_n));
+                float3 B_o = cross(world_n, T_o);
+                float2 uv_w = float2(dot(world_pos, T_o), dot(world_pos, B_o));
+                float3 d0 = sample_fft_bilerp(g.ocean_disp, uv_w / 140.0).xyz;
+                float3 d1 = sample_fft_bilerp(g.ocean_disp, uv_w / 38.0 + float2(0.37, 0.61)).xyz * 0.35;
+                float3 disp = (d0 + d1) * disp_w;
+                world_pos += T_o * disp.x + world_n * disp.y + B_o * disp.z;
+            }
+        }
 
         VertexData vd;
-        vd.SV_Position = mul(d.mvp, float4(v.position, 1.0));
-        vd.normalWorld = normalize(mul(normal_mat, v.normal));
+        vd.SV_Position = mul(g.view_proj, float4(world_pos, 1.0));
+        vd.normalWorld = world_n;
         vd.tangentWorld = normalize(mul(normal_mat, v.tangent));
         vd.bitangentWorld = cross(vd.normalWorld, vd.tangentWorld);
-        vd.positionWorld = h_pos_world.xyz;
+        vd.positionWorld = world_pos;
         vd.texcoord_0 = v.uv;
         vd.color = v.color.rgb;
         vd.meshlet_id = meshlet_id;

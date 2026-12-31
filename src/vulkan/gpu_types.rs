@@ -100,6 +100,18 @@ pub(super) struct SceneGlobals {
     pub(super) _pad2: u32,
     pub(super) screen_size_near_far: [f32; 4],
     pub(super) cam_forward_pad: [f32; 4],
+    pub(super) ocean_disp_bda: u64,
+    pub(super) ocean_norm_bda: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(super) struct OceanFftPushConstants {
+    pub(super) ping_bda: u64,
+    pub(super) disp_bda: u64,
+    pub(super) norm_bda: u64,
+    pub(super) time: f32,
+    pub(super) pass_idx: u32,
 }
 
 #[repr(C)]
@@ -141,7 +153,7 @@ const _: () = assert!(mem::size_of::<DrawData>() == 176);
 const _: () = assert!(mem::size_of::<DgcMeshDrawCommand>() == 48);
 const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, draw_data_bda) == 16);
 const _: () = assert!(mem::offset_of!(DgcMeshDrawCommand, dispatch) == 32);
-const _: () = assert!(mem::size_of::<SceneGlobals>() == 352);
+const _: () = assert!(mem::size_of::<SceneGlobals>() == 368);
 const _: () = assert!(mem::size_of::<PointLightGpu>() == 32);
 const _: () = assert!(mem::size_of::<ClusterCell>() == 8);
 

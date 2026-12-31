@@ -32,7 +32,7 @@ use self::device::{
 use self::dgc::{DgcState, create_dgc_state, destroy_dgc_state};
 use self::gpu_types::{
     ClusterPushConstants, CullPushConstants, DgcMeshDrawCommand, DrawData, MAX_POINT_LIGHTS,
-    PointLightGpu, SceneGlobals, SkyPushConstants, UiPushConstants,
+    OceanFftPushConstants, PointLightGpu, SceneGlobals, SkyPushConstants, UiPushConstants,
 };
 use self::memory::{
     DescriptorHeaps, DeviceTextureArena, HostBdaArena, create_host_bda_arena_and_heaps,
@@ -51,6 +51,8 @@ use self::swapchain::{
 const CULL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cull.comp.spv"));
 pub(super) const CLUSTER_CULL_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cluster_cull.comp.spv"));
+pub(super) const OCEAN_FFT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/ocean_fft.comp.spv"));
 const TASK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scene.task.spv"));
 const MESH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scene.mesh.spv"));
 const FRAG_OPENPBR_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cube.frag.spv"));
@@ -929,6 +931,8 @@ impl VulkanRenderer {
                 cluster_far,
             ],
             cam_forward_pad: [fwd[0], fwd[1], fwd[2], 0.0],
+            ocean_disp_bda: self.host_arena.ocean_disp.device_address,
+            ocean_norm_bda: self.host_arena.ocean_norm.device_address,
         };
 
         let cluster_pc = ClusterPushConstants {
@@ -1051,6 +1055,17 @@ impl VulkanRenderer {
                 Some(sky_pc),
                 Some((slot_ui_quads_bda, ui_quad_count)),
                 Some((cluster_pc, self.host_arena.cluster_counter.buffer)),
+                if self.scene_name.contains("Planet") {
+                    Some(OceanFftPushConstants {
+                        ping_bda: self.host_arena.ocean_ping.device_address,
+                        disp_bda: self.host_arena.ocean_disp.device_address,
+                        norm_bda: self.host_arena.ocean_norm.device_address,
+                        time: self.anim_time,
+                        pass_idx: 0,
+                    })
+                } else {
+                    None
+                },
             );
 
             self.device
@@ -1418,6 +1433,7 @@ unsafe fn record_gpu_driven_scene(
     sky_pass: Option<SkyPushConstants>,
     ui_pass: Option<(u64, u32)>,
     cluster_pass: Option<(ClusterPushConstants, vk::Buffer)>,
+    ocean_fft_pass: Option<OceanFftPushConstants>,
 ) {
     let color_range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1488,6 +1504,54 @@ unsafe fn record_gpu_driven_scene(
                 .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&cluster_pc)));
             (descriptor_heap.fp().cmd_push_data_ext)(cmd, &cluster_push_info);
             device.cmd_dispatch(cmd, 54, 1, 1);
+        }
+
+        // --- Pass 1c: 256x256 JONSWAP Spectral FFT Ocean Simulation (3 GPU Compute Passes) ---
+        if let Some(mut fft_pc) = ocean_fft_pass {
+            shader_object.cmd_bind_shaders(
+                cmd,
+                &[vk::ShaderStageFlags::COMPUTE],
+                &[shaders.ocean_fft],
+            );
+            let comp_barrier = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+
+            // Pass 0: JONSWAP h(k,t) + Horizontal 256-pt IFFT (256 rows)
+            fft_pc.pass_idx = 0;
+            let p0 = vk::PushDataInfoEXT::default()
+                .offset(0)
+                .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&fft_pc)));
+            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &p0);
+            device.cmd_dispatch(cmd, 1, 256, 1);
+
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&comp_barrier),
+            );
+
+            // Pass 1: Vertical 256-pt IFFT (256 columns) -> Spatial Displacement
+            fft_pc.pass_idx = 1;
+            let p1 = vk::PushDataInfoEXT::default()
+                .offset(0)
+                .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&fft_pc)));
+            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &p1);
+            device.cmd_dispatch(cmd, 256, 1, 1);
+
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&comp_barrier),
+            );
+
+            // Pass 2: Spatial Derivatives -> Exact Normals + Jacobian Crest Foam
+            fft_pc.pass_idx = 2;
+            let p2 = vk::PushDataInfoEXT::default()
+                .offset(0)
+                .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&fft_pc)));
+            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &p2);
+            device.cmd_dispatch(cmd, 1, 256, 1);
         }
 
         device.cmd_write_timestamp2(

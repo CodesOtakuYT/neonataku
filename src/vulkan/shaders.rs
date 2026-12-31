@@ -6,7 +6,8 @@ use jay_ash::{Instance, ext, vk};
 
 use super::{
     CLUSTER_CULL_SPV, CULL_SPV, FRAG_DEBUG_SPV, FRAG_HOLO_SPV, FRAG_OPENPBR_SPV, MESH_SPV,
-    SHADER_CACHE_DIR, SKY_FRAG_SPV, SKY_VERT_SPV, TASK_SPV, UI_FRAG_SPV, UI_VERT_SPV,
+    OCEAN_FFT_SPV, SHADER_CACHE_DIR, SKY_FRAG_SPV, SKY_VERT_SPV, TASK_SPV, UI_FRAG_SPV,
+    UI_VERT_SPV,
 };
 
 pub(super) fn fnv1a_hash(chunks: &[&[u8]]) -> u64 {
@@ -33,6 +34,7 @@ pub(super) struct SceneShaders {
     pub(super) sky_vert: vk::ShaderEXT,
     pub(super) sky_frag: vk::ShaderEXT,
     pub(super) cluster_cull: vk::ShaderEXT,
+    pub(super) ocean_fft: vk::ShaderEXT,
 }
 
 
@@ -67,6 +69,7 @@ pub(super) fn create_or_load_scene_shaders(
         SKY_VERT_SPV,
         SKY_FRAG_SPV,
         CLUSTER_CULL_SPV,
+        OCEAN_FFT_SPV,
     ]);
 
     let cache_dir = PathBuf::from(SHADER_CACHE_DIR);
@@ -82,8 +85,9 @@ pub(super) fn create_or_load_scene_shaders(
         "sky_vert",
         "sky_frag",
         "cluster_cull",
+        "ocean_fft",
     ];
-    let paths: [PathBuf; 11] =
+    let paths: [PathBuf; 12] =
         std::array::from_fn(|i| cache_dir.join(format!("scene_{cache_hash:016x}.{}.bin", names[i])));
 
     let comp_flags = vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
@@ -170,6 +174,13 @@ pub(super) fn create_or_load_scene_shaders(
                 .code_type(vk::ShaderCodeTypeEXT::BINARY)
                 .code(&bins[10])
                 .name(c"main"),
+            vk::ShaderCreateInfoEXT::default()
+                .flags(comp_flags)
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .next_stage(vk::ShaderStageFlags::empty())
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(&bins[11])
+                .name(c"main"),
         ];
 
         match unsafe { shader_object.create_shaders(&infos, None) } {
@@ -177,10 +188,10 @@ pub(super) fn create_or_load_scene_shaders(
                 let total_bin_bytes: usize = bins.iter().map(Vec::len).sum();
                 tracing::info!(
                     cache_hit = true,
-                    shader_count = 11,
+                    shader_count = 12,
                     shader_load_ms = format_args!("{:.3}", start.elapsed().as_secs_f64() * 1_000.0),
                     total_binary_bytes = total_bin_bytes,
-                    "Loaded 11 native Shader Objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
+                    "Loaded 12 native Shader Objects from disk cache (VK_SHADER_CODE_TYPE_BINARY_EXT)"
                 );
                 return Ok(SceneShaders {
                     cull: s[0],
@@ -194,6 +205,7 @@ pub(super) fn create_or_load_scene_shaders(
                     sky_vert: s[8],
                     sky_frag: s[9],
                     cluster_cull: s[10],
+                    ocean_fft: s[11],
                 });
             }
             Err((partial, err)) => {
@@ -338,6 +350,20 @@ pub(super) fn create_or_load_scene_shaders(
     }
     .map_err(|(_, e)| format!("vkCreateShadersEXT(CLUSTER_CULL) failed: {e:?}"))?[0];
 
+    let ocean_fft = unsafe {
+        shader_object.create_shaders(
+            &[vk::ShaderCreateInfoEXT::default()
+                .flags(comp_flags)
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .next_stage(vk::ShaderStageFlags::empty())
+                .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+                .code(OCEAN_FFT_SPV)
+                .name(c"main")],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("vkCreateShadersEXT(OCEAN_FFT) failed: {e:?}"))?[0];
+
     let out = SceneShaders {
         cull: singles[0],
         task: task_mesh[0],
@@ -350,6 +376,7 @@ pub(super) fn create_or_load_scene_shaders(
         sky_vert: sky_pair[0],
         sky_frag: sky_pair[1],
         cluster_cull,
+        ocean_fft,
     };
 
     let all_handles = [
@@ -364,6 +391,7 @@ pub(super) fn create_or_load_scene_shaders(
         out.sky_vert,
         out.sky_frag,
         out.cluster_cull,
+        out.ocean_fft,
     ];
     let mut total_bin_bytes = 0usize;
     if fs::create_dir_all(&cache_dir).is_ok() {
@@ -391,6 +419,7 @@ pub(super) unsafe fn destroy_scene_shaders(
     shaders: &SceneShaders,
 ) {
     unsafe {
+        shader_object.destroy_shader(shaders.ocean_fft, None);
         shader_object.destroy_shader(shaders.cluster_cull, None);
         shader_object.destroy_shader(shaders.sky_frag, None);
         shader_object.destroy_shader(shaders.sky_vert, None);

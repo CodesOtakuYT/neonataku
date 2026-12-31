@@ -8,7 +8,9 @@ use super::device::{
     create_instance, create_logical_device, find_memory_type, pick_physical_device,
 };
 use super::dgc::{create_dgc_state, destroy_dgc_state};
-use super::gpu_types::{DgcMeshDrawCommand, DrawData, SceneGlobals, SkyPushConstants};
+use super::gpu_types::{
+    DgcMeshDrawCommand, DrawData, OceanFftPushConstants, SceneGlobals, SkyPushConstants,
+};
 use super::memory::{
     create_host_bda_arena_and_heaps, create_texture_arena, destroy_host_bda_arena,
     destroy_texture_arena,
@@ -337,6 +339,8 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
             _pad2: 0,
             screen_size_near_far: [WIDTH as f32, HEIGHT as f32, 0.05, 60.0],
             cam_forward_pad: [fwd[0], fwd[1], fwd[2], 0.0],
+            ocean_disp_bda: host_arena.ocean_disp.device_address,
+            ocean_norm_bda: host_arena.ocean_norm.device_address,
         };
         unsafe {
             ptr::write(host_arena.scene_globals_mapped.add(slot), globals);
@@ -385,6 +389,17 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
                 },
                 None,
                 Some((cluster_pc, host_arena.cluster_counter.buffer)),
+                if scene.name.contains("Planet") {
+                    Some(OceanFftPushConstants {
+                        ping_bda: host_arena.ocean_ping.device_address,
+                        disp_bda: host_arena.ocean_disp.device_address,
+                        norm_bda: host_arena.ocean_norm.device_address,
+                        time: 1.5,
+                        pass_idx: 0,
+                    })
+                } else {
+                    None
+                },
             );
 
             // Copy GPU-written draw_count + first DGC command back for verification.
