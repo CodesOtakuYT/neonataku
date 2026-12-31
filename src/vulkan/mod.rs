@@ -887,13 +887,14 @@ impl VulkanRenderer {
             let _ = self.apply_loaded_scene(loaded);
         }
 
-        // Live async adaptive Octree Planet re-subdivision + altitude-adaptive KSP flight speed!
+        // Live async adaptive Octree Planet re-subdivision + nearest-planet relative flight speed!
         if self.scene_name.starts_with("Octree Planet") {
             let cp = self.camera.position;
+            let (_, nearest_alt) = crate::octree_planet::nearest_planet(cp);
             let cam_r = (cp[0] * cp[0] + cp[1] * cp[1] + cp[2] * cp[2]).sqrt();
             let altitude = (cam_r - crate::octree_planet::OCTREE_PLANET_RADIUS).abs();
-            // Smoothly scale flight speed from ~2,400 u/s in orbit down to ~2 u/s on the ground!
-            self.camera.move_speed = (altitude * 0.45).clamp(2.0, 2_800.0);
+            // Smoothly scale flight speed relative to altitude above the NEAREST planet!
+            self.camera.move_speed = (nearest_alt.abs() * 0.45).clamp(2.0, 12_000.0);
 
             // In deep space (>14km altitude) when already at coarsest orbital LOD (D2),
             // quadtree leaves never change — skip pointless rebuilds/BLAS uploads for silky-smooth flight!

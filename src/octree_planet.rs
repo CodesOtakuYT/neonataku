@@ -9,6 +9,39 @@ use crate::vulkan::{SHADER_SLOT_FOLIAGE, SHADER_SLOT_OCEAN, SHADER_SLOT_OPENPBR,
 
 /// KSP-scale planet: ~12,000 world units (12 km) diameter, 6,000-unit sea-level radius!
 pub const OCTREE_PLANET_RADIUS: f32 = 6_000.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CelestialBody {
+    pub name: &'static str,
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+/// 5-world solar system: Terra (adaptive D12 homeworld), Luna, Ares (red desert), Cryo (ice world), and Ringed Gas Giant!
+pub const CELESTIAL_BODIES: [CelestialBody; 5] = [
+    CelestialBody { name: "Terra", center: [0.0, 0.0, 0.0], radius: OCTREE_PLANET_RADIUS },
+    CelestialBody { name: "Luna", center: [16_500.0, 4_800.0, -12_500.0], radius: 1_350.0 },
+    CelestialBody { name: "Ares", center: [-32_000.0, 6_500.0, 24_000.0], radius: 4_100.0 },
+    CelestialBody { name: "Cryo", center: [38_000.0, -8_000.0, 28_000.0], radius: 4_800.0 },
+    CelestialBody { name: "Aurelia", center: [-22_000.0, 12_000.0, -52_000.0], radius: 9_800.0 },
+];
+
+/// Returns the nearest celestial body (by surface altitude) and the camera/ship's altitude above its surface.
+pub fn nearest_planet(pos: [f32; 3]) -> (&'static CelestialBody, f32) {
+    let mut best = &CELESTIAL_BODIES[0];
+    let mut best_alt = f32::MAX;
+    for body in &CELESTIAL_BODIES {
+        let dx = pos[0] - body.center[0];
+        let dy = pos[1] - body.center[1];
+        let dz = pos[2] - body.center[2];
+        let alt = (dx * dx + dy * dy + dz * dz).sqrt() - body.radius;
+        if alt < best_alt {
+            best_alt = alt;
+            best = body;
+        }
+    }
+    (best, best_alt)
+}
 const MIN_DEPTH: u32 = 2;
 const MAX_DEPTH: u32 = 12;
 const PATCH_RES: usize = 16; // 16x16 quads (17x17 verts) per adaptive quadtree leaf
@@ -1069,6 +1102,126 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         tint_roughness: [1.0, 1.0, 1.0, 1.0],
         material_mesh: [0.0, moon_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
     });
+
+    // Multi-Planet Solar System: Luna, Ares (Red Desert), Cryo (Ice World), Aurelia (Ringed Gas Giant)!
+    let add_world = |geometry: &mut SceneGeometry,
+                     seeds: &mut Vec<OrbitSeed>,
+                     body: &CelestialBody,
+                     style: u32| {
+        let (mut v, i) = generate_uv_sphere(body.radius, 64, 40);
+        for vert in &mut v {
+            let d = vert.normal;
+            let n1 = fbm3(d[0] * 3.5 + style as f32 * 5.0, d[1] * 3.5, d[2] * 3.5, 4);
+            let n2 = fbm3(d[0] * 11.0, d[1] * 11.0 + style as f32 * 3.0, d[2] * 11.0, 3);
+            let lat = d[1].abs();
+            let (disp, col) = match style {
+                1 => {
+                    let cr = (n2 - 0.5) * 65.0;
+                    let c = 0.44 + n1 * 0.28 + (n2 - 0.5) * 0.14;
+                    (cr, [c, c * 0.99, c * 0.96, 1.0])
+                }
+                2 => {
+                    let disp = (n1 - 0.45) * 260.0 + (n2 - 0.5) * 60.0;
+                    let polar = smoothstep(((lat - 0.80) / 0.12).clamp(0.0, 1.0));
+                    let r = 0.68 + n1 * 0.22;
+                    let g = 0.28 + n1 * 0.16;
+                    let b = 0.14 + n2 * 0.08;
+                    (
+                        disp,
+                        [
+                            r * (1.0 - polar) + 0.90 * polar,
+                            g * (1.0 - polar) + 0.92 * polar,
+                            b * (1.0 - polar) + 0.95 * polar,
+                            1.0,
+                        ],
+                    )
+                }
+                3 => {
+                    let fissure = (1.0 - (n2 * 2.0 - 1.0).abs()).powf(4.0);
+                    let disp = (n1 - 0.5) * 140.0 - fissure * 90.0;
+                    let r = 0.66 * (1.0 - fissure * 0.65) + n1 * 0.22;
+                    let g = 0.82 * (1.0 - fissure * 0.45) + n1 * 0.14;
+                    let b = 0.96 * (1.0 - fissure * 0.25);
+                    (disp, [r, g, b, 1.0])
+                }
+                _ => {
+                    let band = (d[1] * 14.0 + (n1 - 0.5) * 2.4).sin() * 0.5 + 0.5;
+                    let r = 0.78 + band * 0.18;
+                    let g = 0.58 + band * 0.22;
+                    let b = 0.34 + (1.0 - band) * 0.18;
+                    (0.0, [r, g, b, 1.0])
+                }
+            };
+            let rr = body.radius + disp;
+            vert.position = [
+                body.center[0] + d[0] * rr,
+                body.center[1] + d[1] * rr,
+                body.center[2] + d[2] * rr,
+            ];
+            vert.color = col;
+        }
+        let asset = geometry.assets.len() as u32;
+        geometry.append_mesh(&v, &i);
+        seeds.push(OrbitSeed {
+            orbit_params: [0.0, 0.0, 0.0, 0.0],
+            transform_params: [0.0, 1.0, 0.0, 0.0],
+            tint_roughness: [1.0, 1.0, 1.0, 1.0],
+            material_mesh: [2.0, asset as f32, 0.0, SHADER_SLOT_FOLIAGE as f32],
+        });
+    };
+
+    add_world(&mut geometry, &mut seeds, &CELESTIAL_BODIES[1], 1); // Luna
+    add_world(&mut geometry, &mut seeds, &CELESTIAL_BODIES[2], 2); // Ares
+    add_world(&mut geometry, &mut seeds, &CELESTIAL_BODIES[3], 3); // Cryo
+    add_world(&mut geometry, &mut seeds, &CELESTIAL_BODIES[4], 4); // Aurelia (Gas Giant)
+
+    // Tilted Planetary Ring Disk around Aurelia
+    {
+        let center = CELESTIAL_BODIES[4].center;
+        let r_in = CELESTIAL_BODIES[4].radius * 1.32;
+        let r_out = CELESTIAL_BODIES[4].radius * 2.25;
+        let segs = 96usize;
+        let mut rv = Vec::with_capacity(segs * 2 + 2);
+        let mut ri = Vec::with_capacity(segs * 6);
+        let tilt = 0.32_f32;
+        let (st, ct) = tilt.sin_cos();
+        for s in 0..=segs {
+            let a = (s as f32 / segs as f32) * std::f32::consts::TAU;
+            let (sa, ca) = a.sin_cos();
+            for &(rad, col) in &[
+                (r_in, [0.85, 0.76, 0.58, 1.0]),
+                (r_out, [0.58, 0.52, 0.44, 1.0]),
+            ] {
+                let lx = ca * rad;
+                let lz = sa * rad;
+                let ry = lz * st;
+                let rz = lz * ct;
+                rv.push(Vertex {
+                    position: [center[0] + lx, center[1] + ry, center[2] + rz],
+                    _pad0: 0.0,
+                    normal: [0.0, ct, -st],
+                    _pad1: 0.0,
+                    tangent: [1.0, 0.0, 0.0],
+                    _pad2: 0.0,
+                    uv: [0.0, 0.0],
+                    _pad3: [0.0, 0.0],
+                    color: col,
+                });
+            }
+            if s < segs {
+                let b = (s * 2) as u32;
+                ri.extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
+            }
+        }
+        let ring_asset = geometry.assets.len() as u32;
+        geometry.append_mesh(&rv, &ri);
+        seeds.push(OrbitSeed {
+            orbit_params: [0.0, 0.0, 0.0, 0.0],
+            transform_params: [0.0, 1.0, 0.0, 0.0],
+            tint_roughness: [1.0, 1.0, 1.0, 1.0],
+            material_mesh: [2.0, ring_asset as f32, 0.0, SHADER_SLOT_FOLIAGE as f32],
+        });
+    }
 
     let textures = load_cached_terrain_textures();
     let materials = vec![

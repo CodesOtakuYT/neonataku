@@ -291,14 +291,20 @@ impl OrbitCamera {
         self.move_speed = (self.move_speed * factor).clamp(0.25, 25.0);
     }
 
-    /// Returns the local "up" vector: radial outward on the 12km planet, world +Y on flat scenes.
+    /// Returns the local "up" vector: radial outward from the NEAREST planet in the solar system,
+    /// or world +Y on non-planetary scenes.
     pub fn local_up(&self) -> Vec3 {
-        let r = (self.position[0] * self.position[0]
+        let r_origin = (self.position[0] * self.position[0]
             + self.position[1] * self.position[1]
             + self.position[2] * self.position[2])
             .sqrt();
-        if r > 3_000.0 {
-            [self.position[0] / r, self.position[1] / r, self.position[2] / r]
+        if r_origin > 3_000.0 {
+            let (body, _) = crate::octree_planet::nearest_planet(self.position);
+            vec3_norm([
+                self.position[0] - body.center[0],
+                self.position[1] - body.center[1],
+                self.position[2] - body.center[2],
+            ])
         } else {
             [0.0, 1.0, 0.0]
         }
@@ -319,25 +325,35 @@ impl OrbitCamera {
     pub fn update(&mut self, dt: f32) {
         if self.plane_mode {
             let dt = dt.clamp(0.0001, 0.05);
-            let pr = (self.plane_pos[0] * self.plane_pos[0]
-                + self.plane_pos[1] * self.plane_pos[1]
-                + self.plane_pos[2] * self.plane_pos[2])
-                .sqrt()
-                .max(1.0);
-            let old_up = [self.plane_pos[0] / pr, self.plane_pos[1] / pr, self.plane_pos[2] / pr];
+            let (body, alt_now) = crate::octree_planet::nearest_planet(self.plane_pos);
+            let rel_p = [
+                self.plane_pos[0] - body.center[0],
+                self.plane_pos[1] - body.center[1],
+                self.plane_pos[2] - body.center[2],
+            ];
+            let old_up = vec3_norm(rel_p);
 
-            // Throttle: W = accelerate, S = airbrake, Shift = supersonic afterburner
+            // Ship speed is dynamically relative to altitude above the CURRENT nearest planet!
+            // Nimble atmospheric flight near any planet's surface -> supersonic interplanetary warp in deep space!
+            let alt_clamped = alt_now.max(0.0);
+            let alt_scale = (1.0 + alt_clamped * 0.0018).clamp(1.0, 18.0);
             let target_speed = if self.key_shift {
-                950.0
+                (900.0 * alt_scale).min(18_000.0)
             } else if self.key_w {
-                260.0
+                (260.0 * alt_scale).min(5_000.0)
             } else if self.key_s {
-                35.0
+                (35.0 * (1.0 + alt_clamped * 0.0004)).min(400.0)
             } else {
-                105.0
+                (105.0 * alt_scale).min(2_200.0)
             };
             self.plane_speed += (target_speed - self.plane_speed) * (dt * 3.0).min(1.0);
-            let target_warp = ((self.plane_speed - 140.0) / 750.0).clamp(0.0, 1.0);
+            let target_warp = if self.key_shift {
+                0.95
+            } else if self.key_w {
+                0.35
+            } else {
+                0.0
+            };
             self.speed_warp += (target_warp - self.speed_warp) * (dt * 5.0).min(1.0);
 
             // Steering input (keys + smooth mouse)
@@ -368,19 +384,31 @@ impl OrbitCamera {
                 fwd = cand_fwd;
             }
 
-            // Advance jet along forward vector
+            // Advance jet along forward vector & keep safely above the nearest planet's surface
             self.plane_pos = vec3_add(self.plane_pos, vec3_scale(fwd, self.plane_speed * dt));
-            let nr = (self.plane_pos[0] * self.plane_pos[0]
-                + self.plane_pos[1] * self.plane_pos[1]
-                + self.plane_pos[2] * self.plane_pos[2])
+            let (new_body, _) = crate::octree_planet::nearest_planet(self.plane_pos);
+            let new_rel = [
+                self.plane_pos[0] - new_body.center[0],
+                self.plane_pos[1] - new_body.center[1],
+                self.plane_pos[2] - new_body.center[2],
+            ];
+            let nr = (new_rel[0] * new_rel[0] + new_rel[1] * new_rel[1] + new_rel[2] * new_rel[2])
                 .sqrt()
                 .max(1.0);
-            // Keep jet safely above sea level (6008m minimum)
-            if nr < 6_008.0 {
-                let s = 6_008.0 / nr;
-                self.plane_pos = [self.plane_pos[0] * s, self.plane_pos[1] * s, self.plane_pos[2] * s];
+            let min_r = new_body.radius + 10.0;
+            if nr < min_r {
+                let s = min_r / nr;
+                self.plane_pos = [
+                    new_body.center[0] + new_rel[0] * s,
+                    new_body.center[1] + new_rel[1] * s,
+                    new_body.center[2] + new_rel[2] * s,
+                ];
             }
-            let new_up = [self.plane_pos[0] / nr.max(6_008.0), self.plane_pos[1] / nr.max(6_008.0), self.plane_pos[2] / nr.max(6_008.0)];
+            let new_up = vec3_norm([
+                self.plane_pos[0] - new_body.center[0],
+                self.plane_pos[1] - new_body.center[1],
+                self.plane_pos[2] - new_body.center[2],
+            ]);
             let align = quat_from_to(old_up, new_up);
             fwd = vec3_norm(quat_rotate_vec3(align, fwd));
 
@@ -442,16 +470,15 @@ impl OrbitCamera {
         }
     }
 
-    /// Adaptive Reverse-Z near plane: stays 0.05m near the surface and scales up to 50m in deep space
-    /// so zooming far out from the 12km planet keeps 1,000x better depth precision with zero z-fighting!
+    /// Adaptive Reverse-Z near plane relative to the nearest planet's surface altitude!
     pub fn effective_near(&self) -> f32 {
         let dist = (self.position[0] * self.position[0]
             + self.position[1] * self.position[1]
             + self.position[2] * self.position[2])
             .sqrt();
         if dist > 3_000.0 {
-            let alt = (dist - 6_000.0).max(0.0);
-            (alt * 0.002).clamp(self.near, 50.0)
+            let (_, alt) = crate::octree_planet::nearest_planet(self.position);
+            (alt.max(0.0) * 0.002).clamp(self.near, 50.0)
         } else {
             self.near
         }
