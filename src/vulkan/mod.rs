@@ -148,6 +148,8 @@ pub struct VulkanRenderer {
     paused: bool,
     anim_time: f32,
     last_frame_instant: Instant,
+    octree_focus: [f32; 3],
+    last_octree_rebuild: Instant,
 
     timeline_semaphore: vk::Semaphore,
     timeline_counter: u64,
@@ -423,6 +425,8 @@ impl VulkanRenderer {
             paused: false,
             anim_time: 0.0,
             last_frame_instant: Instant::now(),
+            octree_focus: [86.0, 73.0, 189.0],
+            last_octree_rebuild: Instant::now(),
             timeline_semaphore,
             timeline_counter: 0,
             retire_queue: RetireQueue::new(),
@@ -543,6 +547,8 @@ impl VulkanRenderer {
         self.dgc_state = dgc_state;
         self.active_scene_idx = next_idx;
         self.scene_name = scene.name;
+        self.octree_focus = self.camera.position;
+        self.last_octree_rebuild = Instant::now();
         self.active_instances = scene.default_instances;
         self.preset_counts = scene.preset_counts;
         self.last_gpu_visible_draws = 0;
@@ -562,6 +568,73 @@ impl VulkanRenderer {
             active_instances = self.active_instances,
             "Switched live scene successfully"
         );
+        Ok(())
+    }
+
+    fn rebuild_octree_for_camera(&mut self, cam_pos: [f32; 3]) -> Result<(), String> {
+        let scene = crate::octree_planet::build_octree_planet_scene(cam_pos);
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            destroy_dgc_state(&self.device, &self.dgc, &self.dgc_state);
+            destroy_host_bda_arena(&self.device, &self.v14_fn, &self.host_arena);
+            destroy_ray_tracing_state(&self.device, &self.rt_state);
+            destroy_texture_arena(&self.device, &self.texture_arena);
+        }
+        let texture_arena = create_texture_arena(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            &self.v14_fn,
+            &scene.textures,
+            &self.ibl,
+            self.memory_priority_enabled,
+        )?;
+        let rt_state = build_scene_acceleration_structures(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            &self.v14_fn,
+            self.queue,
+            self.queue_family_index,
+            &scene.geometry,
+            &scene.seeds,
+        )?;
+        let desc_heap_instance = ext::descriptor_heap::Instance::new(&self._entry, &self.instance);
+        let (host_arena, heaps) = create_host_bda_arena_and_heaps(
+            &self.instance,
+            &desc_heap_instance,
+            self.physical_device,
+            &self.device,
+            &self.v14_fn,
+            &self.descriptor_heap,
+            &texture_arena,
+            rt_state.tlas_bda,
+            &scene,
+            self.zero_init_memory,
+            self.memory_priority_enabled,
+        )?;
+        let dgc_state = create_dgc_state(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            &self.shader_object,
+            &self.dgc,
+            self.queue_family_index,
+            &self.shaders,
+            self.memory_priority_enabled,
+        )?;
+
+        self.texture_arena = texture_arena;
+        self.rt_state = rt_state;
+        self.host_arena = host_arena;
+        self.heaps = heaps;
+        self.dgc_state = dgc_state;
+        self.scene_name = scene.name;
+        self.preset_counts = scene.preset_counts;
+        self.active_instances = scene.default_instances;
+        self.ui.mark_atlas_dirty();
+        self.octree_focus = cam_pos;
+        self.last_octree_rebuild = Instant::now();
         Ok(())
     }
 
@@ -784,6 +857,22 @@ impl VulkanRenderer {
             self.anim_time += dt;
         }
         self.camera.update(dt);
+
+        // Live adaptive Octree Planet re-subdivision as camera flies from orbit down to surface!
+        if self.scene_name.starts_with("Octree Planet")
+            && now.duration_since(self.last_octree_rebuild).as_secs_f32() > 0.65
+        {
+            let cp = self.camera.position;
+            let dx = cp[0] - self.octree_focus[0];
+            let dy = cp[1] - self.octree_focus[1];
+            let dz = cp[2] - self.octree_focus[2];
+            let moved = (dx * dx + dy * dy + dz * dz).sqrt();
+            let cam_r = (cp[0] * cp[0] + cp[1] * cp[1] + cp[2] * cp[2]).sqrt();
+            let altitude = (cam_r - crate::octree_planet::OCTREE_PLANET_RADIUS).abs();
+            if moved > (altitude * 0.35).max(10.0) {
+                let _ = self.rebuild_octree_for_camera(cp);
+            }
+        }
 
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
         let (view_proj, cam_pos) = self.camera.view_proj(aspect);

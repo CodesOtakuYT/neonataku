@@ -4,6 +4,7 @@ mod ibl;
 mod math;
 mod mesh;
 mod observability;
+mod octree_planet;
 mod scene;
 mod smooth_voxel;
 mod texture;
@@ -272,6 +273,9 @@ fn parse_gltf_arg() -> Option<PathBuf> {
     }
     if args.iter().any(|a| a == "--smooth-voxel") {
         return Some(PathBuf::from("builtin:smooth-voxel"));
+    }
+    if args.iter().any(|a| a == "--octree-planet") {
+        return Some(PathBuf::from("builtin:octree-planet"));
     }
     if let Some(pos) = args.iter().position(|a| a == "--gltf")
         && let Some(p) = args.get(pos + 1)
