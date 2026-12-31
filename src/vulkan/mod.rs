@@ -2,6 +2,7 @@
 mod device;
 mod dgc;
 mod gpu_types;
+mod hiz;
 mod memory;
 mod passes;
 mod raytracing;
@@ -56,6 +57,8 @@ use self::swapchain::{
 const CULL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cull.comp.spv"));
 pub(super) const CLUSTER_CULL_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cluster_cull.comp.spv"));
+pub(super) const HIZ_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/hiz.comp.spv"));
 pub(super) const OCEAN_FFT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ocean_fft.comp.spv"));
 const TASK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scene.task.spv"));

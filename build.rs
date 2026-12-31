@@ -186,4 +186,11 @@ fn main() {
         "compute",
         &[],
     );
+    compile_slang(
+        &slangc,
+        "shaders/hiz.comp.slang",
+        "hiz.comp.spv",
+        "compute",
+        &[],
+    );
 }
