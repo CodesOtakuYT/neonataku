@@ -82,10 +82,10 @@ float2 jonswap_h0(int2 n_idx)
     float spread = max(cos_theta, 0.0);
     spread = lerp(0.18, spread * spread, 0.85);
 
-    // Short-wave capillary damping
-    float damp = exp(-k_len * k_len * 0.015);
+    // Short-wave capillary damping + physical Beaufort-8 swell calibration (~3.5m significant wave height)
+    float damp = exp(-k_len * k_len * 0.008);
     float dk = TWO_PI / PATCH_L;
-    float amp = sqrt(max(2.0 * s_k * spread * damp * dk * dk, 0.0)) * 0.70710678;
+    float amp = sqrt(max(2.0 * s_k * spread * damp * dk * dk, 0.0)) * 14.0;
 
     return gauss2(n_idx) * amp;
 }
