@@ -410,23 +410,39 @@ impl OrbitCamera {
                 self.plane_pos[1] - new_body.center[1],
                 self.plane_pos[2] - new_body.center[2],
             ]);
-            let align = quat_from_to(old_up, new_up);
-            fwd = vec3_norm(quat_rotate_vec3(align, fwd));
+            // Only parallel-transport `fwd` when staying in the SAME planet's gravity well!
+            // Crossing between two planets keeps `fwd` 100% continuous (zero 180-deg oscillation!).
+            if new_body.name == body.name {
+                let align = quat_from_to(old_up, new_up);
+                fwd = vec3_norm(quat_rotate_vec3(align, fwd));
+            }
+            // Smoothly blend camera/jet up vector when near a planet; avoid snapping on planet handoff
+            let cur_up = vec3_norm(quat_rotate_vec3(self.plane_orientation, [0.0, 1.0, 0.0]));
+            let blend_up = if new_body.name == body.name {
+                let k = (dt * 4.0).min(1.0);
+                vec3_norm([
+                    cur_up[0] + (new_up[0] - cur_up[0]) * k,
+                    cur_up[1] + (new_up[1] - cur_up[1]) * k,
+                    cur_up[2] + (new_up[2] - cur_up[2]) * k,
+                ])
+            } else {
+                cur_up
+            };
 
             // Build level basis + apply aerodynamic bank roll around forward axis
-            let base_q = quat_look_at(fwd, new_up);
+            let base_q = quat_look_at(fwd, blend_up);
             let bank_q = quat_from_axis_angle(fwd, self.plane_bank);
             self.plane_orientation = quat_normalize(quat_mul(bank_q, base_q));
 
             // 3rd-person chase camera trailing smoothly behind & above the jet
             let chase_pos = vec3_add(
                 vec3_add(self.plane_pos, vec3_scale(fwd, -15.0)),
-                vec3_scale(new_up, 4.2),
+                vec3_scale(blend_up, 4.2),
             );
             self.position = chase_pos;
             let look_target = vec3_add(self.plane_pos, vec3_scale(fwd, 25.0));
             let cam_fwd = vec3_norm(vec3_add(look_target, vec3_scale(chase_pos, -1.0)));
-            let cam_base = quat_look_at(cam_fwd, new_up);
+            let cam_base = quat_look_at(cam_fwd, blend_up);
             let cam_bank = quat_from_axis_angle(cam_fwd, self.plane_bank * 0.25);
             self.orientation = quat_normalize(quat_mul(cam_bank, cam_base));
             return;
@@ -472,7 +488,11 @@ impl OrbitCamera {
     }
 
     /// Adaptive Reverse-Z near plane relative to the nearest planet's surface altitude!
+    /// Capped at 1.5m in Jet Mode so the 3D jet 15m ahead of the chase camera is never clipped!
     pub fn effective_near(&self) -> f32 {
+        if self.plane_mode {
+            return 1.5;
+        }
         let dist = (self.position[0] * self.position[0]
             + self.position[1] * self.position[1]
             + self.position[2] * self.position[2])
