@@ -2589,25 +2589,31 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
         // Beer-Lambert Depth Absorption (exact D12 quadtree seabed depth in vd.color.r -> 0..220m)
         float depth_m = vd.color.r * 220.0;
 
-        // Shallow-Water Snell's Law Wave Refraction: bend wave crests parallel to the coastline!
-        float refract_w = (1.0 - smoothstep(0.0, 22.0, depth_m)) * ripple_fade;
-        if (refract_w > 0.01)
+        // Layer 2: Coastal Shoaling Surf Waves (100% parallel to any curved coastline, zero UV shear!)
+        float surf_w = smoothstep(0.2, 2.5, depth_m) * (1.0 - smoothstep(14.0, 32.0, depth_m)) * ripple_fade;
+        float surf_crest_foam = 0.0;
+        if (surf_w > 0.01)
         {
             float3 dp_dx = ddx(vd.positionWorld);
             float3 dp_dy = ddy(vd.positionWorld);
             float dd_dx = ddx(depth_m);
             float dd_dy = ddy(depth_m);
-            // World-space gradient of seabed depth (points straight offshore, perpendicular to beach!)
             float3 shore_grad = dp_dx * dd_dx + dp_dy * dd_dy;
             float sg_len = length(shore_grad);
             if (sg_len > 1e-5)
             {
                 float3 shore_dir = shore_grad / sg_len;
-                float shore_phase = depth_m * 0.95 + t * 2.4;
-                float shore_tilt = cos(shore_phase) * 0.32 * refract_w;
-                mapped_normal = normalize(mapped_normal + shore_dir * shore_tilt);
+                float along = sin(uv_w.x * 0.045 + cos(uv_w.y * 0.041)) * 1.4;
+                float phase = pow(max(depth_m, 0.01), 0.78) * 1.65 + t * 2.1 + along;
+                float wave_s = sin(phase);
+                float wave_c = cos(phase);
+                // Steep shore-parallel crest normal + frothy breaking whitecap right at the wave peak
+                float tilt = wave_c * 0.48 * surf_w;
+                mapped_normal = normalize(mapped_normal + shore_dir * tilt);
+                surf_crest_foam = pow(saturate(wave_s), 4.0) * (0.45 + 0.55 * jac_foam) * surf_w;
             }
         }
+
         float3 beer = exp(-float3(0.052, 0.018, 0.007) * depth_m);
         float3 shallow_col = float3(0.04, 0.42, 0.46);
         float3 deep_col = float3(0.005, 0.032, 0.095);
@@ -2616,13 +2622,13 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
         // Fresnel + Wave-Crest Subsurface Scattering (SSS)
         float fres = pow(1.0 - max(dot(mapped_normal, v_dir), 0.0), 4.5);
         float3 sun_d = normalize(float3(0.42, 0.82, 0.38));
-        float sss_factor = pow(saturate(dot(-v_dir, sun_d + mapped_normal * 0.45)), 4.0) * saturate(jac_foam * 1.5 + 0.25);
+        float sss_factor = pow(saturate(dot(-v_dir, sun_d + mapped_normal * 0.45)), 4.0) * saturate(jac_foam * 1.5 + surf_crest_foam + 0.25);
         float3 sss_glow = float3(0.03, 0.44, 0.40) * sss_factor * 0.55 * ripple_fade;
 
-        // Soft Water-Side Shoreline Foam (exact depth_m < 3.5m) + Jacobian Whitecap Crest Foam
+        // Soft Water-Side Shoreline Foam + Breaking Shoaling Crest Foam + Open-Ocean Jacobian Whitecaps
         float shore_fade = saturate(1.0 - ocean_dist / 900.0);
-        float shore_foam = saturate(1.0 - depth_m / 3.5) * (0.45 + 0.55 * jac_foam) * shore_fade;
-        float foam = saturate(jac_foam * 0.85 + shore_foam * 0.75);
+        float shore_foam = saturate(1.0 - depth_m / 2.8) * (0.40 + 0.60 * jac_foam) * shore_fade;
+        float foam = saturate(jac_foam * 0.80 + surf_crest_foam * 0.85 + shore_foam * 0.70);
 
         base_color = lerp(water_body + sss_glow, float3(0.03, 0.16, 0.30), fres * 0.42);
         base_color = lerp(base_color, float3(0.90, 0.94, 0.98), foam);

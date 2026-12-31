@@ -49,14 +49,15 @@ void main(
         float3 world_pos = h_pos_world.xyz;
         float3 world_n = normalize(mul(normal_mat, v.normal));
 
-        // Real 3D JONSWAP FFT Ocean Vertex Displacement (2 cascades: 140m swells + 38m chop!)
+        // 2-Layer Ocean Vertex Displacement:
+        // - Open Ocean (depth > 25m): 256x256 JONSWAP FFT (140m swells + 38m chop)
+        // - Coastal Surf (depth 0.4..30m): Depth-driven shoaling waves parallel to the shoreline!
         if (d.material_id == 1u && uint64_t(g.ocean_disp) != 0u)
         {
             float cam_d = length(world_pos - g.camera_pos_time.xyz);
             float dist_fade = saturate(1.0 - cam_d / 1200.0);
-            float depth_fade = saturate(v.color.r * 220.0 / 10.0);
-            float disp_w = dist_fade * depth_fade;
-            if (disp_w > 0.005)
+            float depth_m = v.color.r * 220.0;
+            if (dist_fade > 0.005 && depth_m > 0.2)
             {
                 float3 up_ref = (abs(world_n.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
                 float3 T_o = normalize(cross(up_ref, world_n));
@@ -65,10 +66,20 @@ void main(
                 float2 uv_w = (absN.y >= absN.x && absN.y >= absN.z)
                     ? world_pos.xz
                     : ((absN.x >= absN.z) ? world_pos.yz : world_pos.xy);
+
+                // Layer 1: Open-ocean JONSWAP FFT swells
+                float open_w = smoothstep(4.0, 28.0, depth_m) * dist_fade;
                 float3 d0 = sample_fft_bilerp(g.ocean_disp, uv_w / 140.0).xyz;
                 float3 d1 = sample_fft_bilerp(g.ocean_disp, uv_w / 38.0 + float2(0.37, 0.61)).xyz * 0.35;
-                float3 disp = (d0 + d1) * disp_w;
-                world_pos += T_o * disp.x + world_n * disp.y + B_o * disp.z;
+                float3 disp = (d0 + d1) * open_w;
+
+                // Layer 2: Shore-parallel shoaling wave crests driven by scalar depth SDF
+                float surf_w = smoothstep(0.4, 3.0, depth_m) * (1.0 - smoothstep(14.0, 32.0, depth_m)) * dist_fade;
+                float along = sin(uv_w.x * 0.045 + cos(uv_w.y * 0.041)) * 1.4;
+                float phase = pow(max(depth_m, 0.01), 0.78) * 1.65 + g.camera_pos_time.w * 2.1 + along;
+                float surf_h = pow(sin(phase) * 0.5 + 0.5, 2.2) * 0.95 * surf_w;
+
+                world_pos += T_o * disp.x + world_n * (disp.y + surf_h) + B_o * disp.z;
             }
         }
 
