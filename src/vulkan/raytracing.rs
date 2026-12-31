@@ -75,8 +75,12 @@ pub(super) fn build_scene_acceleration_structures(
     let mut flat_indices: Vec<u32> = Vec::with_capacity(geometry.total_triangles * 3);
     let mut included_assets = vec![false; geometry.assets.len()];
     for seed in seeds {
-        if seed.orbit_params[0] != 0.0 {
-            continue; // skip orbiting objects (e.g. moon/clouds) so they don't cast frozen shadows at origin
+        if seed.orbit_params[0] != 0.0 || seed.orbit_params[3] < -0.5 {
+            continue; // skip orbiting objects and instanced scatter props
+        }
+        let mat_id = (seed.material_mesh[0] + 0.5) as u32;
+        if mat_id == 1 {
+            continue; // skip animated FFT-displaced ocean so wave troughs never self-shadow against rest plane!
         }
         let lod0_idx = (seed.material_mesh[1] + 0.5) as usize;
         if lod0_idx < included_assets.len() {
