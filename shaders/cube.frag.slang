@@ -2361,7 +2361,7 @@ float3 aces_filmic(float3 x)
 }
 
 [shader("fragment")]
-float4 main(VertexData _vd) : SV_Target0
+float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
 {
     vd = _vd;
     g_sky_spec_vis = 1.0;
@@ -2422,9 +2422,12 @@ float4 main(VertexData _vd) : SV_Target0
     float cam_dist = length(to_cam);
     float3 V = to_cam / max(cam_dist, 1e-5);
     float3 N = normalize(mapped_normal);
-    if (dot(N, V) < 0.0)
+    // Only flip normal on actual backfaces of double-sided geometry (e.g. foliage/curtains).
+    // Never negate N when dot(N, V) < 0 on a front-facing silhouette (that points N into the ground -> black edges!).
+    if (!is_front_face)
     {
         N = -N;
+        N_geom = -N_geom;
     }
     float NdotV = max(dot(N, V), 1e-4);
 
