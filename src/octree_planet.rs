@@ -600,15 +600,21 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         });
     }
 
-    // Procedural 3D Scatter: Coherent Fixed-Grid Pine Trees (mat 2) + Granite Boulders (mat 0)
-    // Anchored to canonical (face, gx, gy) world-space cells so props NEVER move, resize, or pop
-    // when the underlying terrain quadtree subdivides across depth levels!
-    let mut tree_v = Vec::new();
-    let mut tree_i = Vec::new();
-    let mut rock_v = Vec::new();
-    let mut rock_i = Vec::new();
+    // GPU-Driven Instanced 3D Scatter: 1 shared Pine Tree asset + 1 shared Granite Boulder asset!
+    // Every prop is a tiny 64-byte OrbitSeed (orbit_params.w = -1.0) frustum-culled, distance-culled,
+    // and smoothly scale-faded on the GPU in cull.comp.slang — zero CPU vertex buffer merging!
+    let (mut tree_v, mut tree_i) = (Vec::new(), Vec::new());
+    append_pine_tree(&mut tree_v, &mut tree_i, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0, 0.0);
+    let tree_asset = geometry.assets.len() as u32;
+    geometry.append_mesh(&tree_v, &tree_i);
+
+    let (mut rock_v, mut rock_i) = (Vec::new(), Vec::new());
+    append_boulder(&mut rock_v, &mut rock_i, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0, 0.0);
+    let rock_asset = geometry.assets.len() as u32;
+    geometry.append_mesh(&rock_v, &rock_i);
+
     const SCATTER_GRID_RES: i32 = 512; // ~23m physical cell spacing on 6,000-unit planet
-    const SCATTER_RADIUS: f32 = 1_100.0;
+    const SCATTER_RADIUS: f32 = 1_150.0;
     const SCATTER_RADIUS_SQ: f32 = SCATTER_RADIUS * SCATTER_RADIUS;
     let cell_uv = 2.0 / SCATTER_GRID_RES as f32;
     let mut visited_cells: std::collections::HashSet<(u8, i32, i32)> =
@@ -650,7 +656,6 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                 let v = -1.0 + (gy as f32 + 0.15 + jy * 0.70) * cell_uv;
                 let dir = cube_to_sphere(leaf.face, u, v);
 
-                // Fast sphere-surface distance reject before expensive elevation/biome noise
                 let approx_p = [
                     dir[0] * OCTREE_PLANET_RADIUS,
                     dir[1] * OCTREE_PLANET_RADIUS,
@@ -681,38 +686,30 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                     value_noise_3d(dir[0] * 4.2 + 7.1, dir[1] * 4.2 - 3.3, dir[2] * 4.2 + 1.9);
                 let grove =
                     value_noise_3d(dir[0] * 18.0 + 2.3, dir[1] * 18.0 - 1.1, dir[2] * 18.0 + 5.7);
+                let yaw = jx * std::f32::consts::TAU;
+                let tint = 0.85 + jy * 0.30;
 
                 // Fixed physical world-space sizes (100% invariant to quadtree depth)
                 if alt < 340.0 && lat < 0.72 && moisture > 0.32 && grove > 0.44 {
                     let tree_scale = 2.6 + jx * 1.8;
-                    append_pine_tree(&mut tree_v, &mut tree_i, pos, dir, tree_scale, jx);
+                    seeds.push(OrbitSeed {
+                        orbit_params: [pos[0], pos[1], pos[2], -1.0],
+                        transform_params: [yaw, tree_scale, SCATTER_RADIUS, 0.0],
+                        tint_roughness: [tint, tint, tint, 1.0],
+                        material_mesh: [2.0, tree_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+                    });
                 } else if h0 > 0.80 {
                     let rock_scale = 1.8 + jx * 2.2;
-                    append_boulder(&mut rock_v, &mut rock_i, pos, dir, rock_scale, jx);
+                    seeds.push(OrbitSeed {
+                        orbit_params: [pos[0], pos[1], pos[2], -1.0],
+                        transform_params: [yaw, rock_scale, SCATTER_RADIUS, 0.0],
+                        tint_roughness: [tint, tint, tint, 1.0],
+                        // Material 0 = real 1K Poly Haven tri-planar rock PBR!
+                        material_mesh: [0.0, rock_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+                    });
                 }
             }
         }
-    }
-    if !tree_i.is_empty() {
-        let tree_asset = geometry.assets.len() as u32;
-        geometry.append_mesh(&tree_v, &tree_i);
-        seeds.push(OrbitSeed {
-            orbit_params: [0.0, 0.0, 0.0, 0.0],
-            transform_params: [0.0, 1.0, 0.0, 0.0],
-            tint_roughness: [1.0, 1.0, 1.0, 1.0],
-            material_mesh: [2.0, tree_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
-        });
-    }
-    if !rock_i.is_empty() {
-        let rock_asset = geometry.assets.len() as u32;
-        geometry.append_mesh(&rock_v, &rock_i);
-        seeds.push(OrbitSeed {
-            orbit_params: [0.0, 0.0, 0.0, 0.0],
-            transform_params: [0.0, 1.0, 0.0, 0.0],
-            tint_roughness: [1.0, 1.0, 1.0, 1.0],
-            // Material 0 = real 1K Poly Haven tri-planar rock PBR!
-            material_mesh: [0.0, rock_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
-        });
     }
 
     // Glossy spherical ocean shell at OCTREE_PLANET_RADIUS (120.0 world units!)

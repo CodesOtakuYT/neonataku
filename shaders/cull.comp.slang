@@ -23,6 +23,26 @@ float4x4 build_trs(float3 pos, float rx, float ry, float s)
     );
 }
 
+/// Builds a surface-aligned TRS matrix on a spherical planet where local +Y = normalize(pos).
+float4x4 build_surface_trs(float3 pos, float yaw, float s)
+{
+    float3 up = normalize(pos);
+    float3 ref_v = (abs(up.y) < 0.9) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 r0 = normalize(cross(ref_v, up));
+    float3 f0 = cross(r0, up);
+    float cy = cos(yaw), sy = sin(yaw);
+    float3 right = (r0 * cy + f0 * sy) * s;
+    float3 fwd   = (-r0 * sy + f0 * cy) * s;
+    float3 u_s   = up * s;
+
+    return float4x4(
+        right.x, u_s.x, fwd.x, pos.x,
+        right.y, u_s.y, fwd.y, pos.y,
+        right.z, u_s.z, fwd.z, pos.z,
+        0.0,     0.0,   0.0,   1.0
+    );
+}
+
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void main(uint gid : SV_DispatchThreadID)
@@ -40,18 +60,43 @@ void main(uint gid : SV_DispatchThreadID)
     {
         seed = g.seeds[gid];
         float t = g.camera_pos_time.w;
-
-        float radius = seed.orbit_params.x;
-        float angle = seed.orbit_params.z + t * seed.orbit_params.y;
-        float y = seed.transform_params.x + sin(angle * 2.0 + t * 0.55) * seed.orbit_params.w;
-        float3 pos = float3(cos(angle) * radius, y, sin(angle) * radius);
-
         float scale = seed.transform_params.y;
-        float ry = t * seed.transform_params.z + seed.orbit_params.z;
-        float rx = (seed.transform_params.w != 0.0)
-            ? (0.35 + t * seed.transform_params.w + seed.orbit_params.z * 0.7)
-            : 0.0;
-        model = build_trs(pos, rx, ry, scale);
+        bool distance_culled = false;
+
+        if (seed.orbit_params.w < -0.5)
+        {
+            // GPU-Driven Surface-Aligned Instanced Scatter (trees, boulders, flora)
+            float3 pos = seed.orbit_params.xyz;
+            float yaw = seed.transform_params.x;
+            float max_dist = seed.transform_params.z;
+            float d = length(pos - g.camera_pos_time.xyz);
+            if (max_dist > 0.0 && d >= max_dist)
+            {
+                distance_culled = true;
+            }
+            else
+            {
+                // Smooth scale fade-out over the last 18% of draw distance (zero harsh popping!)
+                float fade = (max_dist > 0.0)
+                    ? saturate((max_dist - d) / (max_dist * 0.18))
+                    : 1.0;
+                scale *= fade;
+                model = build_surface_trs(pos, yaw, scale);
+            }
+        }
+        else
+        {
+            float radius = seed.orbit_params.x;
+            float angle = seed.orbit_params.z + t * seed.orbit_params.y;
+            float y = seed.transform_params.x + sin(angle * 2.0 + t * 0.55) * seed.orbit_params.w;
+            float3 pos = float3(cos(angle) * radius, y, sin(angle) * radius);
+
+            float ry = t * seed.transform_params.z + seed.orbit_params.z;
+            float rx = (seed.transform_params.w != 0.0)
+                ? (0.35 + t * seed.transform_params.w + seed.orbit_params.z * 0.7)
+                : 0.0;
+            model = build_trs(pos, rx, ry, scale);
+        }
 
         material_id = uint(seed.material_mesh.x + 0.5);
         uint lod0_idx = uint(seed.material_mesh.y + 0.5);
@@ -61,7 +106,7 @@ void main(uint gid : SV_DispatchThreadID)
         float3 world_center = mul(model, float4(lod0.bound_center_radius.xyz, 1.0)).xyz;
         float world_radius = lod0.bound_center_radius.w * scale;
 
-        visible = true;
+        visible = !distance_culled;
         [unroll]
         for (int p = 0; p < 6; ++p)
         {
