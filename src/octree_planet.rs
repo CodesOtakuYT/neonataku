@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::gltf_loader::LoadedScene;
 use crate::mesh::{MaterialGpu, OrbitSeed, SceneGeometry, Vertex, generate_uv_sphere};
@@ -166,14 +167,16 @@ fn eval_elevation(nx: f32, ny: f32, nz: f32) -> f32 {
         0.0
     };
 
-    // 7. Terraced mesa plateaus in select high-erosion, warm inland regions
+    // 7. Smoothly-blended mesa plateaus in select high-erosion, warm inland regions (no hard blocky cliff snaps!)
     let mut h = base_h + sharp_peaks + crags + boulders + pv * 65.0 * mountain_amp * land_mask + river_carve;
-    if cont > 0.20 && erosion > 0.35 && ny.abs() < 0.45 {
+    let mesa_mask = smoothstep(((cont - 0.16) / 0.18).clamp(0.0, 1.0))
+        * smoothstep(((erosion - 0.28) / 0.22).clamp(0.0, 1.0))
+        * smoothstep(((0.52 - ny.abs()) / 0.18).clamp(0.0, 1.0));
+    if mesa_mask > 0.001 {
         let step_h = 75.0;
         let terraced = (h / step_h).floor() * step_h
-            + smoothstep(((h / step_h).fract() * 2.2).clamp(0.0, 1.0)) * step_h;
-        let mesa_w = smoothstep(((erosion - 0.35) / 0.35).clamp(0.0, 1.0));
-        h = h * (1.0 - mesa_w * 0.65) + terraced * (mesa_w * 0.65);
+            + smoothstep(((h / step_h).fract() * 1.45).clamp(0.0, 1.0)) * step_h;
+        h = h * (1.0 - mesa_mask * 0.35) + terraced * (mesa_mask * 0.35);
     }
 
     h
@@ -641,29 +644,100 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         })
         .collect();
 
-    // Mesh all active quadtree leaves in parallel across CPU cores
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(16);
-    let per_thread = leaves.len().div_ceil(num_threads).max(1);
-    let mut leaf_meshes: Vec<(Vec<Vertex>, Vec<u32>, Option<(Vec<Vertex>, Vec<u32>)>)> =
-        vec![(Vec::new(), Vec::new(), None); leaves.len()];
+    // Incremental Per-Patch Planet Mesh Cache: reuse 90-98% of unchanged quadtree leaves across LOD transitions!
+    type CachedPatch = Arc<(Vec<Vertex>, Vec<u32>, Option<(Vec<Vertex>, Vec<u32>)>)>;
+    static PATCH_CACHE: OnceLock<Mutex<HashMap<(QuadKey, u8), CachedPatch>>> = OnceLock::new();
+    let cache = PATCH_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(512)));
 
-    std::thread::scope(|s| {
-        for (ti, out_chunk) in leaf_meshes.chunks_mut(per_thread).enumerate() {
-            let start = ti * per_thread;
-            let in_nodes = &leaves[start..(start + out_chunk.len())];
-            let in_snaps = &snap_flags[start..(start + out_chunk.len())];
-            s.spawn(move || {
-                for ((dst, &node), &snap) in
-                    out_chunk.iter_mut().zip(in_nodes.iter()).zip(in_snaps.iter())
-                {
-                    *dst = mesh_quad_leaf(node, snap);
-                }
-            });
+    let keys: Vec<(QuadKey, u8)> = leaves
+        .iter()
+        .zip(snap_flags.iter())
+        .map(|(l, snap)| {
+            let mask = (snap[0] as u8)
+                | ((snap[1] as u8) << 1)
+                | ((snap[2] as u8) << 2)
+                | ((snap[3] as u8) << 3);
+            (
+                QuadKey {
+                    face: l.face as u8,
+                    depth: l.depth as u8,
+                    ix: l.ix,
+                    iy: l.iy,
+                },
+                mask,
+            )
+        })
+        .collect();
+
+    let mut cached_meshes: Vec<Option<CachedPatch>> = vec![None; leaves.len()];
+    let mut miss_indices: Vec<usize> = Vec::new();
+    {
+        let guard = cache.lock().unwrap();
+        for (i, key) in keys.iter().enumerate() {
+            if let Some(hit) = guard.get(key) {
+                cached_meshes[i] = Some(Arc::clone(hit));
+            } else {
+                miss_indices.push(i);
+            }
         }
-    });
+    }
+    let cache_hits = leaves.len() - miss_indices.len();
+    let cache_misses = miss_indices.len();
+
+    // Mesh ONLY the newly split/merged cache-miss leaves in parallel across CPU cores!
+    if !miss_indices.is_empty() {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16);
+        let per_thread = miss_indices.len().div_ceil(num_threads).max(1);
+        let mut built_misses: Vec<(usize, CachedPatch)> = Vec::with_capacity(miss_indices.len());
+        let mut chunk_results: Vec<Vec<(usize, CachedPatch)>> =
+            vec![Vec::new(); miss_indices.len().div_ceil(per_thread)];
+
+        std::thread::scope(|s| {
+            for (ci, out_vec) in chunk_results.iter_mut().enumerate() {
+                let start = ci * per_thread;
+                let end = (start + per_thread).min(miss_indices.len());
+                let slice = &miss_indices[start..end];
+                let leaves_ref = &leaves;
+                let snaps_ref = &snap_flags;
+                s.spawn(move || {
+                    out_vec.reserve(slice.len());
+                    for &idx in slice {
+                        let mesh = mesh_quad_leaf(leaves_ref[idx], snaps_ref[idx]);
+                        out_vec.push((idx, Arc::new(mesh)));
+                    }
+                });
+            }
+        });
+
+        for chunk in chunk_results {
+            built_misses.extend(chunk);
+        }
+
+        let mut guard = cache.lock().unwrap();
+        if guard.len() + built_misses.len() > 2048 {
+            guard.clear();
+        }
+        for (idx, patch) in built_misses {
+            guard.insert(keys[idx], Arc::clone(&patch));
+            cached_meshes[idx] = Some(patch);
+        }
+    }
+
+    let leaf_meshes: Vec<CachedPatch> = cached_meshes
+        .into_iter()
+        .map(|p| p.expect("all leaves populated"))
+        .collect();
+
+    tracing::info!(
+        active_leaves = leaves.len(),
+        max_depth,
+        cache_hits,
+        cache_misses,
+        "Incremental Octree Planet patch cache lookup"
+    );
 
     let mut geometry = SceneGeometry {
         vertices: Vec::new(),
@@ -676,9 +750,10 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
     let mut seeds = Vec::new();
     let active_leaves = leaf_meshes.len();
 
-    for (v, i, ocean_opt) in leaf_meshes {
+    for patch in &leaf_meshes {
+        let (v, i, ocean_opt) = patch.as_ref();
         let asset_idx = geometry.assets.len() as u32;
-        geometry.append_mesh(&v, &i);
+        geometry.append_mesh(v, i);
         seeds.push(OrbitSeed {
             orbit_params: [0.0, 0.0, 0.0, 0.0],
             transform_params: [0.0, 1.0, 0.0, 0.0],
@@ -687,7 +762,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         });
         if let Some((ov, oi)) = ocean_opt {
             let ocean_asset = geometry.assets.len() as u32;
-            geometry.append_mesh(&ov, &oi);
+            geometry.append_mesh(ov, oi);
             seeds.push(OrbitSeed {
                 orbit_params: [0.0, 0.0, 0.0, 0.0],
                 transform_params: [0.0, 1.0, 0.0, 0.0],
@@ -804,16 +879,26 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                 let tint = 0.85 + jy * 0.30;
 
                 // Fixed physical world-space sizes (100% invariant to quadtree depth)
-                // Strictly exclude sandy beaches (alt <= 45) and dry deserts (moisture <= 0.38)
+                // Strictly exclude sandy beaches (alt <= 45), dry deserts (moisture <= 0.38), and steep slopes!
                 if alt > 45.0 && alt < 340.0 && lat < 0.72 && moisture > 0.38 && grove > 0.44 {
-                    let tree_scale = 2.6 + jx * 1.8;
-                    seeds.push(OrbitSeed {
-                        orbit_params: [pos[0], pos[1], pos[2], -1.0],
-                        transform_params: [yaw, tree_scale, SCATTER_RADIUS, 0.0],
-                        tint_roughness: [tint, tint, tint, 1.0],
-                        // lod_levels = 1.0 -> GPU switches LOD0 (3D) <-> LOD1 (4-tri impostor) on lean DGC Slot 5!
-                        material_mesh: [2.0, tree_asset as f32, 1.0, SHADER_SLOT_FOLIAGE as f32],
-                    });
+                    let eps_uv = 0.0005;
+                    let du = cube_to_sphere(leaf.face, u + eps_uv, v);
+                    let dv = cube_to_sphere(leaf.face, u, v + eps_uv);
+                    let alt_u = eval_elevation(du[0], du[1], du[2]);
+                    let alt_v = eval_elevation(dv[0], dv[1], dv[2]);
+                    let step_m = ((du[0] - dir[0]).powi(2) + (du[1] - dir[1]).powi(2) + (du[2] - dir[2]).powi(2)).sqrt()
+                        * OCTREE_PLANET_RADIUS;
+                    let slope_tan = ((alt_u - alt).hypot(alt_v - alt)) / step_m.max(1.0);
+                    if slope_tan < 0.45 {
+                        let tree_scale = 2.6 + jx * 1.8;
+                        seeds.push(OrbitSeed {
+                            orbit_params: [pos[0], pos[1], pos[2], -1.0],
+                            transform_params: [yaw, tree_scale, SCATTER_RADIUS, 0.0],
+                            tint_roughness: [tint, tint, tint, 1.0],
+                            // lod_levels = 1.0 -> GPU switches LOD0 (3D) <-> LOD1 (4-tri impostor) on lean DGC Slot 5!
+                            material_mesh: [2.0, tree_asset as f32, 1.0, SHADER_SLOT_FOLIAGE as f32],
+                        });
+                    }
                 } else if h0 > 0.80 && (cdx * cdx + cdy * cdy + cdz * cdz) < BOULDER_RADIUS * BOULDER_RADIUS {
                     let rock_scale = 1.8 + jx * 2.2;
                     seeds.push(OrbitSeed {

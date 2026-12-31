@@ -405,7 +405,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
                         cam_pos_time: [cam_pos[0], cam_pos[1], cam_pos[2], 1.5],
                         cloud_params: [
                             crate::octree_planet::OCTREE_PLANET_RADIUS + 380.0,
-                            camera.near,
+                            camera.effective_near(),
                             0.0,
                             0.0,
                         ],

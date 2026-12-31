@@ -992,7 +992,7 @@ impl VulkanRenderer {
                 cam_pos_time: [cam_pos[0], cam_pos[1], cam_pos[2], self.anim_time],
                 cloud_params: [
                     crate::octree_planet::OCTREE_PLANET_RADIUS + 380.0,
-                    self.camera.near,
+                    self.camera.effective_near(),
                     0.0,
                     0.0,
                 ],

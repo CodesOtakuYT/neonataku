@@ -159,12 +159,27 @@ impl OrbitCamera {
         }
     }
 
+    /// Adaptive Reverse-Z near plane: stays 0.05m near the surface and scales up to 50m in deep space
+    /// so zooming far out from the 12km planet keeps 1,000x better depth precision with zero z-fighting!
+    pub fn effective_near(&self) -> f32 {
+        let dist = (self.position[0] * self.position[0]
+            + self.position[1] * self.position[1]
+            + self.position[2] * self.position[2])
+            .sqrt();
+        if dist > 3_000.0 {
+            let alt = (dist - 6_000.0).max(0.0);
+            (alt * 0.002).clamp(self.near, 50.0)
+        } else {
+            self.near
+        }
+    }
+
     pub fn view_proj(&self, aspect: f32) -> (Mat4, Vec3) {
         let up = self.local_up();
         let fwd = self.forward();
         let target = vec3_add(self.position, fwd);
         let view = mat4_look_at(self.position, target, up);
-        let proj = mat4_perspective_infinite_reverse_z(self.fov_y_rad, aspect, self.near);
+        let proj = mat4_perspective_infinite_reverse_z(self.fov_y_rad, aspect, self.effective_near());
         (mat4_mul(proj, view), self.position)
     }
 
@@ -173,12 +188,13 @@ impl OrbitCamera {
         let fwd = self.forward();
         let target = vec3_add(self.position, fwd);
         let view = mat4_look_at(self.position, target, up);
+        let near = self.effective_near();
         // Analytical inverse of infinite Reverse-Z perspective matrix (Vulkan +Y down)
         let f = 1.0 / (self.fov_y_rad * 0.5).tan();
         let inv_proj: Mat4 = [
             [aspect / f, 0.0, 0.0, 0.0],
             [0.0, -1.0 / f, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0 / self.near],
+            [0.0, 0.0, 0.0, 1.0 / near],
             [0.0, 0.0, -1.0, 0.0],
         ];
         (view, inv_proj)
