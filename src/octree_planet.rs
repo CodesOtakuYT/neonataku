@@ -67,14 +67,107 @@ fn fbm3(x: f32, y: f32, z: f32, octaves: u32) -> f32 {
     sum / norm
 }
 
-/// Evaluates planetary terrain elevation (relative to sea level) for unit sphere direction `(nx, ny, nz)`.
+/// Smooth piecewise spline evaluator (Minecraft 1.18+ style control-point shaping)
+fn eval_spline(knots: &[(f32, f32)], x: f32) -> f32 {
+    if x <= knots[0].0 {
+        return knots[0].1;
+    }
+    for w in knots.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if x <= x1 {
+            let t = smoothstep(((x - x0) / (x1 - x0).max(1e-5)).clamp(0.0, 1.0));
+            return y0 + (y1 - y0) * t;
+        }
+    }
+    knots[knots.len() - 1].1
+}
+
+/// Musgrave Ridged Multifractal 3D with octave feedback weighting (knife-edge tectonic spines)
+fn ridged_fbm3(x: f32, y: f32, z: f32, octaves: u32) -> f32 {
+    let mut sum = 0.0;
+    let mut amp = 0.5;
+    let mut freq = 1.0;
+    let mut weight = 1.0;
+    let mut norm = 0.0;
+    for _ in 0..octaves {
+        let n = value_noise_3d(x * freq, y * freq, z * freq) * 2.0 - 1.0;
+        let mut signal = 1.0 - n.abs();
+        signal = signal * signal * weight;
+        weight = (signal * 1.8).clamp(0.2, 1.0);
+        sum += signal * amp;
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.12;
+    }
+    sum / norm
+}
+
+/// Minecraft 1.18+ Multi-Noise Spline + Inigo Quilez Domain Warping + Ridged Multifractal elevation!
 #[inline]
 fn eval_elevation(nx: f32, ny: f32, nz: f32) -> f32 {
-    let continent = fbm3(nx * 2.4 + 3.1, ny * 2.4 - 1.7, nz * 2.4 + 4.9, 5);
-    let ridge_raw = fbm3(nx * 5.8 - 2.3, ny * 5.8 + 4.1, nz * 5.8 - 3.4, 4);
-    let ridge = (1.0 - (ridge_raw * 2.0 - 1.0).abs()).powi(2);
-    let micro = (fbm3(nx * 22.0, ny * 22.0, nz * 22.0, 3) - 0.5) * 2.2;
-    (continent - 0.51) * 28.0 + ridge * 10.5 + micro
+    // 1. Inigo Quilez 3D Domain Warping (creates sweeping tectonic arcs, curved fjords & canyons)
+    let wx = (fbm3(nx * 2.0 + 1.3, ny * 2.0 - 2.7, nz * 2.0 + 4.1, 3) - 0.5) * 0.55;
+    let wy = (fbm3(nx * 2.0 - 3.9, ny * 2.0 + 1.8, nz * 2.0 - 0.6, 3) - 0.5) * 0.55;
+    let wz = (fbm3(nx * 2.0 + 5.2, ny * 2.0 + 3.4, nz * 2.0 - 2.9, 3) - 0.5) * 0.55;
+    let px = nx + wx;
+    let py = ny + wy;
+    let pz = nz + wz;
+
+    // 2. Multi-Noise Channels in [-1, 1]: Continentalness, Erosion, Weirdness (Peaks & Valleys)
+    let cont = fbm3(px * 1.7 + 3.1, py * 1.7 - 1.7, pz * 1.7 + 4.9, 4) * 2.0 - 1.0;
+    let erosion = fbm3(px * 2.4 - 5.3, py * 2.4 + 2.1, pz * 2.4 - 1.4, 3) * 2.0 - 1.0;
+    let weird = fbm3(px * 3.8 + 0.7, py * 3.8 - 4.2, pz * 3.8 + 6.1, 4) * 2.0 - 1.0;
+    // Exact Minecraft 1.18+ Peaks & Valleys folding curve: carves winding river valleys & sharp ridges
+    let pv = 1.0 - (3.0 * weird.abs() - 2.0).abs();
+
+    // 3. Continentalness Spline: deep ocean basins -> coastal shelves -> flat plains -> inland highlands
+    const CONT_SPLINE: [(f32, f32); 7] = [
+        (-1.00, -14.0),
+        (-0.32, -8.5),
+        (-0.08, -1.8),
+        (0.02, 1.4),   // Crisp coastline step
+        (0.28, 3.2),   // Broad flat coastal plains
+        (0.55, 6.8),   // Inland plateaus
+        (1.00, 10.5),
+    ];
+    let base_h = eval_spline(&CONT_SPLINE, cont);
+
+    // 4. Erosion Spline: low erosion = towering jagged alpine ranges; high erosion = flat plains & mesas
+    const EROSION_AMP_SPLINE: [(f32, f32); 5] = [
+        (-1.00, 2.35), // Extreme alpine peaks
+        (-0.35, 1.55), // Rugged highlands
+        (0.05, 0.55),  // Rolling hills
+        (0.45, 0.14),  // Wide flat plains
+        (1.00, 0.08),  // Flat basins / savannas
+    ];
+    let mountain_amp = eval_spline(&EROSION_AMP_SPLINE, erosion);
+
+    // 5. Ridged Multifractal mountain spines masked by continentalness (land only) & erosion
+    let land_mask = smoothstep(((cont + 0.05) / 0.25).clamp(0.0, 1.0));
+    let ridges = ridged_fbm3(px * 4.5 - 2.3, py * 4.5 + 4.1, pz * 4.5 - 3.4, 4);
+    let sharp_peaks = ridges.powf(1.85) * 18.0 * mountain_amp * land_mask;
+
+    // 6. Winding river canyons carved where PV dips low inland
+    let river_carve = if cont > 0.02 && pv < -0.55 {
+        let t = ((-0.55 - pv) / 0.45).clamp(0.0, 1.0);
+        -t * t * 5.2
+    } else {
+        0.0
+    };
+
+    // 7. Terraced mesa plateaus in select high-erosion, warm inland regions
+    let mut h = base_h + sharp_peaks + pv * 2.2 * mountain_amp * land_mask + river_carve;
+    if cont > 0.20 && erosion > 0.35 && ny.abs() < 0.45 {
+        // Subtle step-terracing for dramatic mesas/badlands
+        let step_h = 2.6;
+        let terraced = (h / step_h).floor() * step_h
+            + smoothstep(((h / step_h).fract() * 2.2).clamp(0.0, 1.0)) * step_h;
+        let mesa_w = smoothstep(((erosion - 0.35) / 0.35).clamp(0.0, 1.0));
+        h = h * (1.0 - mesa_w * 0.65) + terraced * (mesa_w * 0.65);
+    }
+
+    h
 }
 
 /// 6 cube face bases: `(normal, u_axis, v_axis)` where `u × v = normal` (strict right-handed outward CCW).
@@ -110,28 +203,38 @@ fn biome_color(dir: [f32; 3], n: [f32; 3], alt: f32) -> [f32; 4] {
     let moisture = value_noise_3d(dir[0] * 4.2 + 7.1, dir[1] * 4.2 - 3.3, dir[2] * 4.2 + 1.9);
     let detail = value_noise_3d(dir[0] * 28.0, dir[1] * 28.0, dir[2] * 28.0);
 
-    let seabed = [0.18, 0.23, 0.22];
-    let sand = [0.80, 0.71, 0.48];
-    let grass = [0.19, 0.47, 0.17];
-    let forest = [0.10, 0.29, 0.12];
-    let rock = [0.28, 0.26, 0.25];
-    let snow = [0.93, 0.96, 1.00];
+    let seabed = [0.16, 0.24, 0.26];
+    let sand = [0.82, 0.72, 0.48];
+    let mesa = [0.68, 0.34, 0.19];
+    let grass = [0.22, 0.50, 0.18];
+    let forest = [0.10, 0.30, 0.13];
+    let taiga = [0.16, 0.28, 0.18];
+    let rock = [0.26, 0.25, 0.24];
+    let snow = [0.94, 0.97, 1.00];
 
-    let mut col = if alt < -0.8 {
+    let mut col = if alt < -0.6 {
         seabed
-    } else if alt < 1.8 {
-        let t = ((alt + 0.8) / 2.6).clamp(0.0, 1.0);
+    } else if alt < 1.3 {
+        let t = ((alt + 0.6) / 1.9).clamp(0.0, 1.0);
         [
             sand[0] * (1.0 - t) + grass[0] * t,
             sand[1] * (1.0 - t) + grass[1] * t,
             sand[2] * (1.0 - t) + grass[2] * t,
         ]
-    } else if lat > 0.76 + (moisture - 0.5) * 0.14 || alt > 10.5 + (detail - 0.5) * 2.5 {
+    } else if lat > 0.74 + (moisture - 0.5) * 0.12 || alt > 13.5 + (detail - 0.5) * 3.0 {
         snow
-    } else if moisture < 0.34 && lat < 0.42 {
-        sand
+    } else if moisture < 0.32 && lat < 0.42 {
+        // Hot dry regions: golden desert lowlands + terracotta mesas on plateaus
+        let mesa_t = smoothstep(((alt - 4.2) / 3.5).clamp(0.0, 1.0));
+        [
+            sand[0] * (1.0 - mesa_t) + mesa[0] * mesa_t,
+            sand[1] * (1.0 - mesa_t) + mesa[1] * mesa_t,
+            sand[2] * (1.0 - mesa_t) + mesa[2] * mesa_t,
+        ]
+    } else if lat > 0.54 {
+        taiga
     } else {
-        let t = ((moisture - 0.34) / 0.45).clamp(0.0, 1.0);
+        let t = ((moisture - 0.32) / 0.46).clamp(0.0, 1.0);
         [
             grass[0] * (1.0 - t) + forest[0] * t,
             grass[1] * (1.0 - t) + forest[1] * t,
@@ -139,7 +242,7 @@ fn biome_color(dir: [f32; 3], n: [f32; 3], alt: f32) -> [f32; 4] {
         ]
     };
 
-    let rock_blend = (1.0 - ((slope - 0.48) / 0.30).clamp(0.0, 1.0)).powf(1.2);
+    let rock_blend = (1.0 - ((slope - 0.54) / 0.28).clamp(0.0, 1.0)).powf(1.15);
     col = [
         col[0] * (1.0 - rock_blend) + rock[0] * rock_blend,
         col[1] * (1.0 - rock_blend) + rock[1] * rock_blend,
