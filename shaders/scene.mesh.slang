@@ -61,7 +61,10 @@ void main(
                 float3 up_ref = (abs(world_n.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
                 float3 T_o = normalize(cross(up_ref, world_n));
                 float3 B_o = cross(world_n, T_o);
-                float2 uv_w = float2(dot(world_pos, T_o), dot(world_pos, B_o));
+                float3 absN = abs(world_n);
+                float2 uv_w = (absN.y >= absN.x && absN.y >= absN.z)
+                    ? world_pos.xz
+                    : ((absN.x >= absN.z) ? world_pos.yz : world_pos.xy);
                 float3 d0 = sample_fft_bilerp(g.ocean_disp, uv_w / 140.0).xyz;
                 float3 d1 = sample_fft_bilerp(g.ocean_disp, uv_w / 38.0 + float2(0.37, 0.61)).xyz * 0.35;
                 float3 disp = (d0 + d1) * disp_w;

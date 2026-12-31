@@ -2540,11 +2540,14 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
         float3 v_dir = to_cam_o / max(ocean_dist, 1e-4);
         float ripple_fade = saturate(1.0 - ocean_dist / 2200.0);
 
-        // Local tangent frame on the spherical ocean
+        // Local tangent frame + dominant-axis planar UVs (zero sphere dot(pos, T) == 0 singularity!)
         float3 up_ref = (abs(N_geom.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 T_o = normalize(cross(up_ref, N_geom));
         float3 B_o = cross(N_geom, T_o);
-        float2 uv_w = float2(dot(vd.positionWorld, T_o), dot(vd.positionWorld, B_o));
+        float3 absN_o = abs(N_geom);
+        float2 uv_w = (absN_o.y >= absN_o.x && absN_o.y >= absN_o.z)
+            ? vd.positionWorld.xz
+            : ((absN_o.x >= absN_o.z) ? vd.positionWorld.yz : vd.positionWorld.xy);
 
         // Sample 3 FFT Cascades (140m swells, 38m medium chop, 11m fine ripples) via BDA bilerp
         float3 n_ts = float3(0.0, 1.0, 0.0);
