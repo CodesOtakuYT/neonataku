@@ -607,8 +607,8 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         if leaf.depth < 4 {
             continue;
         }
-        // Deterministic per-leaf scatter grid (6x6 candidate sites per leaf)
-        let samples = if leaf.depth >= 7 { 6usize } else { 4usize };
+        // Natural sparse forest groves & scattered boulders (3x3 candidates, high threshold)
+        let samples = 3usize;
         let step = leaf.size / samples as f32;
         for sy in 0..samples {
             for sx in 0..samples {
@@ -617,7 +617,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                     (leaf.iy as i32) * 37 + sy as i32,
                     (leaf.face as i32) * 101 + leaf.depth as i32,
                 );
-                if h0 < 0.42 {
+                if h0 < 0.74 {
                     continue;
                 }
                 let jx = hash3(sx as i32 * 13 + leaf.ix as i32, sy as i32 * 7, leaf.face as i32);
@@ -634,16 +634,15 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                 let lat = dir[1].abs();
                 let moisture = value_noise_3d(dir[0] * 4.2 + 7.1, dir[1] * 4.2 - 3.3, dir[2] * 4.2 + 1.9);
 
-                // Scale props proportionally to leaf depth so they're visible from mid-altitude & crisp up close
                 let base_scale = if leaf.depth >= 9 {
-                    2.4 + jx * 2.2
+                    1.1 + jx * 1.1
                 } else if leaf.depth >= 6 {
-                    6.0 + jx * 5.0
+                    3.0 + jx * 2.5
                 } else {
-                    14.0 + jx * 10.0
+                    6.5 + jx * 4.5
                 };
 
-                if alt < 330.0 && lat < 0.72 && moisture > 0.34 && h0 > 0.56 {
+                if alt < 330.0 && lat < 0.72 && moisture > 0.42 && h0 > 0.80 {
                     append_pine_tree(&mut scatter_v, &mut scatter_i, pos, dir, base_scale, jx);
                 } else {
                     append_boulder(&mut scatter_v, &mut scatter_i, pos, dir, base_scale * 0.65, jx);
