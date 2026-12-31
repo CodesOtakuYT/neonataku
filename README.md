@@ -2,6 +2,12 @@
 
 An ultra-modern **Vulkan 1.4 GPU-Driven 3D Renderer & Procedural Solar System** written in Rust (`jay-ash`, `winit`, `taffy`, `cosmic-text`, `gltf`, Slang SPIR-V 1.6).
 
+## Preview
+
+https://github.com/CodesOtakuYT/neonataku/releases/download/v0.1.0/preview.mp4
+
+> *[Download / Watch Full Preview (`preview.mp4`)](https://github.com/CodesOtakuYT/neonataku/releases/download/v0.1.0/preview.mp4)*
+
 ## Highlights
 
 - **Vulkan 1.4 GPU-Driven Pipeline**
