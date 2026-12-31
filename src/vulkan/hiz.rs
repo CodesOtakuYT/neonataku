@@ -14,6 +14,8 @@ pub(super) struct HiZPyramid {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) mip_levels: u32,
+    pub(super) post_image: vk::Image,
+    pub(super) post_memory: vk::DeviceMemory,
 }
 
 #[allow(dead_code)]
@@ -111,7 +113,48 @@ impl HiZPyramid {
             mip_views.push(v);
         }
 
-        tracing::info!(width, height, mip_levels, "Created Reverse-Z Hi-Z Occlusion Pyramid");
+        // Full-res post-processing copy image (for radial corner speed-blur pass)
+        let post_image = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::B8G8R8A8_SRGB)
+                    .extent(vk::Extent3D {
+                        width: extent.width.max(1),
+                        height: extent.height.max(1),
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+        }
+        .map_err(|e| format!("create_image(post_copy) failed: {e:?}"))?;
+        let post_req = unsafe { device.get_image_memory_requirements(post_image) };
+        let post_mem_type = find_memory_type(
+            instance,
+            physical_device,
+            post_req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let post_memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(post_req.size)
+                    .memory_type_index(post_mem_type),
+                None,
+            )
+        }
+        .map_err(|e| format!("allocate_memory(post_copy) failed: {e:?}"))?;
+        unsafe { device.bind_image_memory(post_image, post_memory, 0) }
+            .map_err(|e| format!("bind_image_memory(post_copy) failed: {e:?}"))?;
+
+        tracing::info!(width, height, mip_levels, "Created Reverse-Z Hi-Z Occlusion Pyramid + Post Target");
 
         Ok(Self {
             image,
@@ -121,6 +164,8 @@ impl HiZPyramid {
             width,
             height,
             mip_levels,
+            post_image,
+            post_memory,
         })
     }
 
@@ -130,6 +175,8 @@ impl HiZPyramid {
                 device.destroy_image_view(v, None);
             }
             device.destroy_image_view(self.full_view, None);
+            device.destroy_image(self.post_image, None);
+            device.free_memory(self.post_memory, None);
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
         }

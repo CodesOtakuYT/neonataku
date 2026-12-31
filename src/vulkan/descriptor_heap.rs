@@ -353,6 +353,7 @@ pub(super) struct HiZDescriptors {
     pub(super) hiz_full_sampled_idx: u32,
     pub(super) mip_sampled_base: u32,
     pub(super) mip_storage_base: u32,
+    pub(super) post_copy_sampled_idx: u32,
 }
 
 impl GlobalDescriptorHeaps {
@@ -368,6 +369,7 @@ impl GlobalDescriptorHeaps {
         const DEPTH_SAMPLED_IDX: u32 = 490;
         const HIZ_FULL_SAMPLED_IDX: u32 = 491;
         const MIP_STORAGE_BASE: u32 = 492;
+        const POST_COPY_SAMPLED_IDX: u32 = 507;
 
         let write_img = |slot: u32,
                          desc_ty: vk::DescriptorType,
@@ -456,11 +458,23 @@ impl GlobalDescriptorHeaps {
             )?;
         }
 
+        write_img(
+            POST_COPY_SAMPLED_IDX,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            hiz.post_image,
+            vk::Format::B8G8R8A8_SRGB,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            1,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
+
         Ok(HiZDescriptors {
             depth_sampled_idx: DEPTH_SAMPLED_IDX,
             hiz_full_sampled_idx: HIZ_FULL_SAMPLED_IDX,
             mip_sampled_base: MIP_SAMPLED_BASE,
             mip_storage_base: MIP_STORAGE_BASE,
+            post_copy_sampled_idx: POST_COPY_SAMPLED_IDX,
         })
     }
 }

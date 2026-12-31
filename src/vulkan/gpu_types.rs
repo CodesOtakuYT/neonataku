@@ -156,6 +156,15 @@ pub(super) struct CloudPushConstants {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct SpeedBlurPushConstants {
+    pub(super) src_tex_idx: u32,
+    pub(super) sampler_idx: u32,
+    pub(super) speed_warp: f32,
+    pub(super) aspect: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct HiZPushConstants {
     pub(super) src_tex_idx: u32,
     pub(super) dst_img_idx: u32,

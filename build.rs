@@ -193,4 +193,11 @@ fn main() {
         "compute",
         &[],
     );
+    compile_slang(
+        &slangc,
+        "shaders/speed_blur.frag.slang",
+        "speed_blur.frag.spv",
+        "fragment",
+        &[],
+    );
 }

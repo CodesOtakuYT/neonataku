@@ -7,7 +7,7 @@ use super::dgc::DgcState;
 use super::gpu_types::{
     CloudPushConstants, ClusterPushConstants, CullPushConstants, DgcMeshDrawCommand,
     HiZPushConstants, MAX_POINT_LIGHTS, OceanFftPushConstants, PointLightGpu, SkyPushConstants,
-    UiPushConstants,
+    SpeedBlurPushConstants, UiPushConstants,
 };
 use super::hiz::HiZPyramid;
 use super::render_graph::{Access, RenderGraph};
@@ -44,6 +44,7 @@ pub(super) unsafe fn record_gpu_driven_scene(
     cluster_pass: Option<(ClusterPushConstants, vk::Buffer)>,
     ocean_fft_pass: Option<OceanFftPushConstants>,
     hiz_pass: Option<(&HiZPyramid, HiZDescriptors)>,
+    speed_warp: f32,
 ) {
     let color_range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -572,6 +573,131 @@ pub(super) unsafe fn record_gpu_driven_scene(
                 dst_h = (dst_h / 2).max(1);
             }
             obs.cmd_end_label(cmd);
+
+            // Supersonic Radial Corner Motion-Blur Post-Processing Pass (ONLY runs when boosting: speed_warp > 0.01!)
+            if speed_warp > 0.01 {
+                obs.cmd_begin_label(cmd, c"Pass: Speed Corner Blur", [0.95, 0.35, 0.55, 1.0]);
+                let copy_bars = [
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .image(color_image)
+                        .subresource_range(color_range),
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .image(hiz.post_image)
+                        .subresource_range(color_range),
+                ];
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&copy_bars),
+                );
+
+                let copy_region = [vk::ImageCopy::default()
+                    .src_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .dst_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .extent(vk::Extent3D {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    })];
+                device.cmd_copy_image(
+                    cmd,
+                    color_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    hiz.post_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copy_region,
+                );
+
+                let post_bars = [
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .image(color_image)
+                        .subresource_range(color_range),
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .image(hiz.post_image)
+                        .subresource_range(color_range),
+                ];
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&post_bars),
+                );
+
+                let post_color_att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(color_view)
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                let post_ri = vk::RenderingInfo::default()
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent,
+                    })
+                    .layer_count(1)
+                    .color_attachments(&post_color_att);
+                device.cmd_begin_rendering(cmd, &post_ri);
+                shader_object.cmd_bind_shaders(
+                    cmd,
+                    &[
+                        vk::ShaderStageFlags::TASK_EXT,
+                        vk::ShaderStageFlags::MESH_EXT,
+                        vk::ShaderStageFlags::VERTEX,
+                        vk::ShaderStageFlags::FRAGMENT,
+                    ],
+                    &[
+                        vk::ShaderEXT::null(),
+                        vk::ShaderEXT::null(),
+                        shaders.sky_vert,
+                        shaders.speed_blur,
+                    ],
+                );
+                shader_object.cmd_set_depth_test_enable(cmd, false);
+                shader_object.cmd_set_depth_write_enable(cmd, false);
+                shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::FALSE]);
+                let sb_pc = SpeedBlurPushConstants {
+                    src_tex_idx: hiz_desc.post_copy_sampled_idx,
+                    sampler_idx: heaps.sampler_desc_idx,
+                    speed_warp,
+                    aspect: extent.width as f32 / extent.height.max(1) as f32,
+                };
+                let sb_bytes: &[u8] = bytemuck::bytes_of(&sb_pc);
+                let sb_push = vk::PushDataInfoEXT::default()
+                    .offset(0)
+                    .data(vk::HostAddressRangeConstEXT::default().address(sb_bytes));
+                (descriptor_heap.fp().cmd_push_data_ext)(cmd, &sb_push);
+                device.cmd_draw(cmd, 3, 1, 0, 0);
+                device.cmd_end_rendering(cmd);
+                obs.cmd_end_label(cmd);
+            }
         }
 
         device.cmd_write_timestamp2(
