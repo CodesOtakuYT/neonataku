@@ -4,6 +4,7 @@ use std::ptr;
 use jay_ash::{Device, Instance, ext, vk};
 
 use super::FRAMES_IN_FLIGHT;
+use super::descriptor_heap::GlobalDescriptorHeaps;
 use super::device::{Vulkan14DeviceFn, find_memory_type};
 use super::gpu_types::{
     CLUSTER_COUNT, ClusterCell, MAX_CLUSTER_INDICES, MAX_POINT_LIGHTS, PointLightGpu, SceneGlobals,
@@ -31,8 +32,6 @@ pub(super) struct HostBdaArena {
     pub(super) meshlet_tris: SubBuffer,
     pub(super) mesh_assets: SubBuffer,
     pub(super) materials: SubBuffer,
-    pub(super) resource_heap: SubBuffer,
-    pub(super) sampler_heap: SubBuffer,
     pub(super) scene_globals: SubBuffer,
     pub(super) seeds: SubBuffer,
     pub(super) draw_count_readback: SubBuffer,
@@ -420,56 +419,18 @@ pub(super) unsafe fn destroy_texture_arena(device: &Device, arena: &DeviceTextur
 #[allow(clippy::too_many_arguments)]
 pub(super) fn create_host_bda_arena_and_heaps(
     instance: &Instance,
-    desc_heap_instance: &ext::descriptor_heap::Instance,
     physical_device: vk::PhysicalDevice,
     device: &Device,
     v14_fn: &Vulkan14DeviceFn,
     descriptor_heap: &ext::descriptor_heap::Device,
+    global_heaps: &mut GlobalDescriptorHeaps,
     texture_arena: &DeviceTextureArena,
     tlas_bda: vk::DeviceAddress,
     scene: &LoadedScene,
+    write_images: bool,
     zero_init_memory: bool,
     memory_priority_enabled: bool,
 ) -> Result<(HostBdaArena, DescriptorHeaps), String> {
-    let mut heap_props = vk::PhysicalDeviceDescriptorHeapPropertiesEXT::default();
-    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut heap_props);
-    unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
-
-    let get_desc_size = |ty: vk::DescriptorType| -> u64 {
-        unsafe {
-            (desc_heap_instance.fp().get_physical_device_descriptor_size_ext)(physical_device, ty)
-        }
-    };
-    let img_desc_size = get_desc_size(vk::DescriptorType::SAMPLED_IMAGE);
-    let as_desc_size = get_desc_size(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).max(8);
-    let samp_desc_size = get_desc_size(vk::DescriptorType::SAMPLER);
-
-    let img_align = heap_props.image_descriptor_alignment.max(1);
-    let buf_align = heap_props.buffer_descriptor_alignment.max(1);
-    let res_heap_align = heap_props.resource_heap_alignment.max(1);
-    let samp_heap_align = heap_props.sampler_heap_alignment.max(1);
-
-    // Bindless ResourceHeapEXT: [tex 0 .. tex N-1 | TLAS | driver reserved]
-    let img_stride = img_desc_size.max(img_align);
-    let tex_count = texture_arena.entries.len() as u64;
-    let tlas_offset = align_up(tex_count * img_stride, as_desc_size.max(buf_align));
-    let tlas_desc_idx = (tlas_offset / as_desc_size) as u32;
-    let resource_reserved_offset = align_up(tlas_offset + as_desc_size, res_heap_align);
-    let resource_reserved_size = heap_props.min_resource_heap_reserved_range;
-    let resource_heap_size = align_up(
-        resource_reserved_offset + resource_reserved_size,
-        res_heap_align,
-    );
-
-    let sampler_desc_offset = 0u64;
-    let sampler_reserved_offset = align_up(sampler_desc_offset + samp_desc_size, samp_heap_align);
-    let sampler_reserved_size = heap_props.min_sampler_heap_reserved_range;
-    let sampler_heap_size = align_up(
-        sampler_reserved_offset + sampler_reserved_size,
-        samp_heap_align,
-    );
-    let sampler_desc_idx = (sampler_desc_offset / samp_desc_size.max(1)) as u32;
-
     let vertex_bytes: &[u8] = bytemuck::cast_slice(&scene.geometry.vertices);
     let meshlet_bytes: &[u8] = bytemuck::cast_slice(&scene.geometry.meshlets);
     let meshlet_vert_bytes: &[u8] = bytemuck::cast_slice(&scene.geometry.meshlet_vertices);
@@ -489,8 +450,6 @@ pub(super) fn create_host_bda_arena_and_heaps(
     let bda_storage =
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
     let bda_storage_dst = bda_storage | vk::BufferUsageFlags::TRANSFER_DST;
-    let bda_heap =
-        vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
 
     let buf_specs = [
         (vertex_bytes.len() as vk::DeviceSize, bda_storage),       // 0: vertices
@@ -499,26 +458,24 @@ pub(super) fn create_host_bda_arena_and_heaps(
         (meshlet_tri_bytes.len() as vk::DeviceSize, bda_storage),  // 3: meshlet_tris
         (mesh_asset_bytes.len() as vk::DeviceSize, bda_storage),   // 4: mesh_assets
         (material_bytes.len() as vk::DeviceSize, bda_storage),     // 5: materials
-        (resource_heap_size + res_heap_align, bda_heap),           // 6: resource_heap
-        (sampler_heap_size + samp_heap_align, bda_heap),           // 7: sampler_heap
-        (scene_globals_bytes, bda_storage),                        // 8: scene_globals
-        (seeds_bytes.len() as vk::DeviceSize, bda_storage),        // 9: OrbitSeed[]
+        (scene_globals_bytes, bda_storage),                        // 6: scene_globals
+        (seeds_bytes.len() as vk::DeviceSize, bda_storage),        // 7: OrbitSeed[]
         (
             draw_count_rb_bytes,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-        ), // 10: async draw count readback
-        (ui_quads_bytes, bda_storage),                             // 11: per-frame UiQuad[]
-        (lights_bytes, bda_storage),                               // 12: per-frame PointLightGpu[]
-        (clusters_bytes, bda_storage),                             // 13: per-frame ClusterCell[]
-        (cluster_indices_bytes, bda_storage),                      // 14: per-frame cluster light indices
-        (cluster_counter_bytes, bda_storage_dst),                  // 15: per-frame cluster atomic counter
-        (3 * 256 * 256 * 8, bda_storage),                          // 16: ocean FFT ping (3 * 256^2 * float2)
-        (256 * 256 * 16, bda_storage),                             // 17: ocean FFT disp (256^2 * float4)
-        (256 * 256 * 16, bda_storage),                             // 18: ocean FFT norm+foam (256^2 * float4)
+        ), // 8: async draw count readback
+        (ui_quads_bytes, bda_storage),                             // 9: per-frame UiQuad[]
+        (lights_bytes, bda_storage),                               // 10: per-frame PointLightGpu[]
+        (clusters_bytes, bda_storage),                             // 11: per-frame ClusterCell[]
+        (cluster_indices_bytes, bda_storage),                      // 12: per-frame cluster light indices
+        (cluster_counter_bytes, bda_storage_dst),                  // 13: per-frame cluster atomic counter
+        (3 * 256 * 256 * 8, bda_storage),                          // 14: ocean FFT ping (3 * 256^2 * float2)
+        (256 * 256 * 16, bda_storage),                             // 15: ocean FFT disp (256^2 * float4)
+        (256 * 256 * 16, bda_storage),                             // 16: ocean FFT norm+foam (256^2 * float4)
     ];
 
-    let mut buffers = [vk::Buffer::null(); 19];
-    let mut mem_offsets = [0u64; 19];
+    let mut buffers = [vk::Buffer::null(); 17];
+    let mut mem_offsets = [0u64; 17];
     let mut total_size = 0u64;
     let mut common_type_bits = u32::MAX;
 
@@ -575,7 +532,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }
         .map_err(|e| format!("allocate_memory(host_bda_arena) failed: {e:?}"))?;
 
-    let mut bdas = [0u64; 19];
+    let mut bdas = [0u64; 17];
     for i in 0..buffers.len() {
         unsafe { device.bind_buffer_memory(buffers[i], memory, mem_offsets[i]) }
             .map_err(|e| format!("bind_buffer_memory(host_arena[{i}]) failed: {e:?}"))?;
@@ -583,17 +540,6 @@ pub(super) fn create_host_bda_arena_and_heaps(
             device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffers[i]))
         };
     }
-
-    let res_base_pad = align_up(bdas[6], res_heap_align) - bdas[6];
-    let samp_base_pad = align_up(bdas[7], samp_heap_align) - bdas[7];
-    let resource_bind_range = vk::DeviceAddressRangeEXT {
-        address: bdas[6] + res_base_pad,
-        size: resource_heap_size,
-    };
-    let sampler_bind_range = vk::DeviceAddressRangeEXT {
-        address: bdas[7] + samp_base_pad,
-        size: sampler_heap_size,
-    };
 
     let (scene_globals_mapped, draw_count_readback_mapped, ui_quads_mapped, point_lights_mapped) = unsafe {
         let arena_ptr = v14_fn.map_memory2(device, memory, 0, total_size)? as *mut u8;
@@ -630,115 +576,25 @@ pub(super) fn create_host_bda_arena_and_heaps(
         );
         ptr::copy_nonoverlapping(
             seeds_bytes.as_ptr(),
-            arena_ptr.add(mem_offsets[9] as usize),
+            arena_ptr.add(mem_offsets[7] as usize),
             seeds_bytes.len(),
         );
 
-        let res_ptr = arena_ptr.add((mem_offsets[6] + res_base_pad) as usize);
-        let samp_ptr = arena_ptr.add((mem_offsets[7] + samp_base_pad) as usize);
-
-        let view_infos: Vec<vk::ImageViewCreateInfo<'_>> = texture_arena
-            .entries
-            .iter()
-            .map(|tex| {
-                vk::ImageViewCreateInfo::default()
-                    .image(tex.image)
-                    .view_type(tex.view_type)
-                    .format(tex.format)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: tex.mip_levels,
-                        base_array_layer: 0,
-                        layer_count: tex.layer_count,
-                    })
-            })
-            .collect();
-        let img_descs: Vec<vk::ImageDescriptorInfoEXT<'_>> = view_infos
-            .iter()
-            .map(|vi| {
-                vk::ImageDescriptorInfoEXT::default()
-                    .view(vi)
-                    .layout(vk::ImageLayout::GENERAL)
-            })
-            .collect();
-        let tlas_addr_range = vk::DeviceAddressRangeEXT::default()
-            .address(tlas_bda)
-            .size(0);
-        let mut resources: Vec<vk::ResourceDescriptorInfoEXT<'_>> = img_descs
-            .iter()
-            .map(|id| {
-                vk::ResourceDescriptorInfoEXT::default()
-                    .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .data(vk::ResourceDescriptorDataEXT { p_image: id })
-            })
-            .collect();
-        resources.push(
-            vk::ResourceDescriptorInfoEXT::default()
-                .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .data(vk::ResourceDescriptorDataEXT {
-                    p_address_range: &tlas_addr_range,
-                }),
-        );
-        let mut res_dst_ranges: Vec<vk::HostAddressRangeEXT<'_>> = (0..texture_arena.entries.len())
-            .map(|i| vk::HostAddressRangeEXT {
-                address: res_ptr.add((i as u64 * img_stride) as usize).cast(),
-                size: img_desc_size as usize,
-                ..Default::default()
-            })
-            .collect();
-        res_dst_ranges.push(vk::HostAddressRangeEXT {
-            address: res_ptr.add(tlas_offset as usize).cast(),
-            size: as_desc_size as usize,
-            ..Default::default()
-        });
-
-        let r_res = (descriptor_heap.fp().write_resource_descriptors_ext)(
-            device.handle(),
-            resources.len() as u32,
-            resources.as_ptr(),
-            res_dst_ranges.as_ptr(),
-        );
-
-        let sampler_info = [vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
-            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-            .address_mode_u(vk::SamplerAddressMode::REPEAT)
-            .address_mode_v(vk::SamplerAddressMode::REPEAT)
-            .address_mode_w(vk::SamplerAddressMode::REPEAT)
-            .anisotropy_enable(true)
-            .max_anisotropy(16.0)
-            .min_lod(0.0)
-            .max_lod(vk::LOD_CLAMP_NONE)];
-        let samp_dst_range = [vk::HostAddressRangeEXT {
-            address: samp_ptr.add(sampler_desc_offset as usize).cast(),
-            size: samp_desc_size as usize,
-            ..Default::default()
-        }];
-        let s_res = (descriptor_heap.fp().write_sampler_descriptors_ext)(
-            device.handle(),
-            sampler_info.len() as u32,
-            sampler_info.as_ptr(),
-            samp_dst_range.as_ptr(),
-        );
-
-        if r_res != vk::Result::SUCCESS {
-            let _ = v14_fn.unmap_memory2(device, memory);
-            return Err(format!("vkWriteResourceDescriptorsEXT failed: {r_res:?}"));
-        }
-        if s_res != vk::Result::SUCCESS {
-            let _ = v14_fn.unmap_memory2(device, memory);
-            return Err(format!("vkWriteSamplerDescriptorsEXT failed: {s_res:?}"));
-        }
-
         (
-            arena_ptr.add(mem_offsets[8] as usize).cast::<SceneGlobals>(),
-            arena_ptr.add(mem_offsets[10] as usize).cast::<u32>(),
-            arena_ptr.add(mem_offsets[11] as usize).cast::<UiQuad>(),
-            arena_ptr.add(mem_offsets[12] as usize).cast::<PointLightGpu>(),
+            arena_ptr.add(mem_offsets[6] as usize).cast::<SceneGlobals>(),
+            arena_ptr.add(mem_offsets[8] as usize).cast::<u32>(),
+            arena_ptr.add(mem_offsets[9] as usize).cast::<UiQuad>(),
+            arena_ptr.add(mem_offsets[10] as usize).cast::<PointLightGpu>(),
         )
     };
+
+    let heaps = global_heaps.update_scene(
+        device,
+        descriptor_heap,
+        texture_arena,
+        tlas_bda,
+        write_images,
+    )?;
 
     let arena = HostBdaArena {
         memory,
@@ -766,75 +622,54 @@ pub(super) fn create_host_bda_arena_and_heaps(
             buffer: buffers[5],
             device_address: bdas[5],
         },
-        resource_heap: SubBuffer {
+        scene_globals: SubBuffer {
             buffer: buffers[6],
             device_address: bdas[6],
         },
-        sampler_heap: SubBuffer {
+        seeds: SubBuffer {
             buffer: buffers[7],
             device_address: bdas[7],
         },
-        scene_globals: SubBuffer {
+        draw_count_readback: SubBuffer {
             buffer: buffers[8],
             device_address: bdas[8],
         },
-        seeds: SubBuffer {
+        ui_quads: SubBuffer {
             buffer: buffers[9],
             device_address: bdas[9],
         },
-        draw_count_readback: SubBuffer {
+        point_lights: SubBuffer {
             buffer: buffers[10],
             device_address: bdas[10],
         },
-        ui_quads: SubBuffer {
+        clusters: SubBuffer {
             buffer: buffers[11],
             device_address: bdas[11],
         },
-        point_lights: SubBuffer {
+        cluster_indices: SubBuffer {
             buffer: buffers[12],
             device_address: bdas[12],
         },
-        clusters: SubBuffer {
+        cluster_counter: SubBuffer {
             buffer: buffers[13],
             device_address: bdas[13],
         },
-        cluster_indices: SubBuffer {
+        ocean_ping: SubBuffer {
             buffer: buffers[14],
             device_address: bdas[14],
         },
-        cluster_counter: SubBuffer {
+        ocean_disp: SubBuffer {
             buffer: buffers[15],
             device_address: bdas[15],
         },
-        ocean_ping: SubBuffer {
+        ocean_norm: SubBuffer {
             buffer: buffers[16],
             device_address: bdas[16],
-        },
-        ocean_disp: SubBuffer {
-            buffer: buffers[17],
-            device_address: bdas[17],
-        },
-        ocean_norm: SubBuffer {
-            buffer: buffers[18],
-            device_address: bdas[18],
         },
         scene_globals_mapped,
         draw_count_readback_mapped,
         ui_quads_mapped,
         point_lights_mapped,
-    };
-    let heaps = DescriptorHeaps {
-        resource_bind_range,
-        resource_reserved_offset,
-        resource_reserved_size,
-        sampler_bind_range,
-        sampler_reserved_offset,
-        sampler_reserved_size,
-        sampler_desc_idx,
-        env_cubemap_idx: texture_arena.env_cubemap_idx,
-        brdf_lut_idx: texture_arena.brdf_lut_idx,
-        ui_atlas_idx: texture_arena.ui_atlas_idx,
-        tlas_desc_idx,
     };
     Ok((arena, heaps))
 }
@@ -857,8 +692,6 @@ pub(super) unsafe fn destroy_host_bda_arena(
         device.destroy_buffer(arena.draw_count_readback.buffer, None);
         device.destroy_buffer(arena.seeds.buffer, None);
         device.destroy_buffer(arena.scene_globals.buffer, None);
-        device.destroy_buffer(arena.sampler_heap.buffer, None);
-        device.destroy_buffer(arena.resource_heap.buffer, None);
         device.destroy_buffer(arena.materials.buffer, None);
         device.destroy_buffer(arena.mesh_assets.buffer, None);
         device.destroy_buffer(arena.meshlet_tris.buffer, None);

@@ -4,6 +4,7 @@ use std::ptr;
 
 use jay_ash::{Entry, ext, vk};
 
+use super::descriptor_heap::GlobalDescriptorHeaps;
 use super::device::{
     create_instance, create_logical_device, find_memory_type, pick_physical_device,
 };
@@ -102,16 +103,25 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         &scene.seeds,
     )?;
 
-    let (host_arena, heaps) = create_host_bda_arena_and_heaps(
+    let mut global_heaps = GlobalDescriptorHeaps::new(
         &instance,
         &desc_heap_instance,
         gpu.physical_device,
         &device,
         &v14_fn,
         &descriptor_heap,
+    )?;
+    let (host_arena, heaps) = create_host_bda_arena_and_heaps(
+        &instance,
+        gpu.physical_device,
+        &device,
+        &v14_fn,
+        &descriptor_heap,
+        &mut global_heaps,
         &texture_arena,
         rt_state.tlas_bda,
         &scene,
+        true,
         gpu.zero_init_memory,
         gpu.memory_priority,
     )?;
@@ -566,6 +576,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         destroy_dgc_state(&device, &dgc, &dgc_state);
         destroy_scene_shaders(&shader_object, &shaders);
         destroy_host_bda_arena(&device, &v14_fn, &host_arena);
+        global_heaps.destroy(&device, &v14_fn);
         destroy_ray_tracing_state(&device, &rt_state);
         destroy_texture_arena(&device, &texture_arena);
         destroy_depth_target(&device, &depth);

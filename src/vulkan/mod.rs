@@ -1,3 +1,4 @@
+mod descriptor_heap;
 mod device;
 mod dgc;
 mod gpu_types;
@@ -26,6 +27,7 @@ use crate::observability::{FrameTelemetry, GpuObservability, qpc_frequency, qpc_
 use crate::scene::{discover_scene_catalog, load_scene, render_mode_name};
 use crate::ui::{HudSnapshot, MAX_UI_QUADS, UiQuad, UiSystem};
 
+use self::descriptor_heap::GlobalDescriptorHeaps;
 use self::device::{
     Vulkan14DeviceFn, create_instance, create_logical_device, create_surface, pick_physical_device,
 };
@@ -143,6 +145,7 @@ pub struct VulkanRenderer {
     depth: DepthTarget,
     texture_arena: DeviceTextureArena,
     rt_state: RayTracingState,
+    global_heaps: GlobalDescriptorHeaps,
     host_arena: HostBdaArena,
     heaps: DescriptorHeaps,
     shaders: SceneShaders,
@@ -286,16 +289,25 @@ impl VulkanRenderer {
             &scene.seeds,
         )?;
 
-        let (host_arena, heaps) = create_host_bda_arena_and_heaps(
+        let mut global_heaps = GlobalDescriptorHeaps::new(
             &instance,
             &desc_heap_instance,
             gpu.physical_device,
             &device,
             &v14_fn,
             &descriptor_heap,
+        )?;
+        let (host_arena, heaps) = create_host_bda_arena_and_heaps(
+            &instance,
+            gpu.physical_device,
+            &device,
+            &v14_fn,
+            &descriptor_heap,
+            &mut global_heaps,
             &texture_arena,
             rt_state.tlas_bda,
             &scene,
+            true,
             gpu.zero_init_memory,
             gpu.memory_priority,
         )?;
@@ -305,8 +317,6 @@ impl VulkanRenderer {
         obs.set_object_name(host_arena.meshlet_tris.buffer, c"Meshlet 8-bit Triangles (Raw BDA)");
         obs.set_object_name(host_arena.mesh_assets.buffer, c"MeshAsset Table (Raw BDA)");
         obs.set_object_name(host_arena.materials.buffer, c"Bindless MaterialGpu[] Table (Raw BDA)");
-        obs.set_object_name(host_arena.resource_heap.buffer, c"Image-Only ResourceHeapEXT");
-        obs.set_object_name(host_arena.sampler_heap.buffer, c"SamplerHeapEXT");
         obs.set_object_name(host_arena.scene_globals.buffer, c"Per-Frame SceneGlobals (Raw BDA)");
         obs.set_object_name(host_arena.seeds.buffer, c"Static OrbitSeed[] (GPU Kinematics BDA)");
         obs.set_object_name(host_arena.draw_count_readback.buffer, c"Async 1-Frame-Delayed Draw Count Readback");
@@ -422,6 +432,7 @@ impl VulkanRenderer {
             depth,
             texture_arena,
             rt_state,
+            global_heaps,
             host_arena,
             heaps,
             shaders,
@@ -549,17 +560,17 @@ impl VulkanRenderer {
             &scene.geometry,
             &scene.seeds,
         )?;
-        let desc_heap_instance = ext::descriptor_heap::Instance::new(&self._entry, &self.instance);
         let (host_arena, heaps) = create_host_bda_arena_and_heaps(
             &self.instance,
-            &desc_heap_instance,
             self.physical_device,
             &self.device,
             &self.v14_fn,
             &self.descriptor_heap,
+            &mut self.global_heaps,
             &self.texture_arena,
             rt_state.tlas_bda,
             &scene,
+            !reuse_textures,
             self.zero_init_memory,
             self.memory_priority_enabled,
         )?;
@@ -1375,6 +1386,7 @@ impl Drop for VulkanRenderer {
             destroy_scene_shaders(&self.shader_object, &self.shaders);
 
             destroy_host_bda_arena(&self.device, &self.v14_fn, &self.host_arena);
+            self.global_heaps.destroy(&self.device, &self.v14_fn);
             destroy_ray_tracing_state(&self.device, &self.rt_state);
             destroy_texture_arena(&self.device, &self.texture_arena);
             destroy_depth_target(&self.device, &self.depth);
