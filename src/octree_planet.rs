@@ -365,10 +365,11 @@ fn collect_quadtree_leaves(cam_pos: [f32; 3]) -> Vec<QuadNode> {
 
 /// Meshes a single `16x16` quadtree leaf with exact T-junction snapping on any edge bordering
 /// a coarser neighbor (`depth - 1`), guaranteeing a 100% watertight manifold sphere with ZERO cuts!
+/// Also emits a matching adaptive ocean patch whenever the leaf touches sea level (zero chord sag!).
 fn mesh_quad_leaf(
     node: QuadNode,
     snap_edges: [bool; 4], // [left (-u), right (+u), bottom (-v), top (+v)]
-) -> (Vec<Vertex>, Vec<u32>) {
+) -> (Vec<Vertex>, Vec<u32>, Option<(Vec<Vertex>, Vec<u32>)>) {
     let n_verts = PATCH_RES + 1;
     let step = node.size / PATCH_RES as f32;
     let mut positions = vec![[0.0_f32; 3]; n_verts * n_verts];
@@ -518,7 +519,74 @@ fn mesh_quad_leaf(
         }
     }
 
-    (verts, indices)
+    // If this leaf touches or is below sea level, emit an adaptive quadtree-matched ocean patch
+    // at exact OCTREE_PLANET_RADIUS (zero chord sag + 1m D12 seabed depth precision!).
+    let has_water = alts.iter().any(|&a| a < 6.0);
+    let ocean = if has_water {
+        let mut o_pos = vec![[0.0_f32; 3]; n_verts * n_verts];
+        for i in 0..(n_verts * n_verts) {
+            let d = dirs[i];
+            o_pos[i] = [
+                d[0] * OCTREE_PLANET_RADIUS,
+                d[1] * OCTREE_PLANET_RADIUS,
+                d[2] * OCTREE_PLANET_RADIUS,
+            ];
+        }
+        if snap_edges[0] {
+            for y in (1..PATCH_RES).step_by(2) {
+                let a = o_pos[vidx(0, y - 1)];
+                let b = o_pos[vidx(0, y + 1)];
+                o_pos[vidx(0, y)] = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
+            }
+        }
+        if snap_edges[1] {
+            for y in (1..PATCH_RES).step_by(2) {
+                let a = o_pos[vidx(PATCH_RES, y - 1)];
+                let b = o_pos[vidx(PATCH_RES, y + 1)];
+                o_pos[vidx(PATCH_RES, y)] =
+                    [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
+            }
+        }
+        if snap_edges[2] {
+            for x in (1..PATCH_RES).step_by(2) {
+                let a = o_pos[vidx(x - 1, 0)];
+                let b = o_pos[vidx(x + 1, 0)];
+                o_pos[vidx(x, 0)] = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
+            }
+        }
+        if snap_edges[3] {
+            for x in (1..PATCH_RES).step_by(2) {
+                let a = o_pos[vidx(x - 1, PATCH_RES)];
+                let b = o_pos[vidx(x + 1, PATCH_RES)];
+                o_pos[vidx(x, PATCH_RES)] =
+                    [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
+            }
+        }
+        let mut o_verts = Vec::with_capacity(n_verts * n_verts);
+        for y in 0..n_verts {
+            for x in 0..n_verts {
+                let idx = vidx(x, y);
+                let d = dirs[idx];
+                let depth_norm = ((-alts[idx]).max(0.0) / 220.0).clamp(0.0, 1.0);
+                o_verts.push(Vertex {
+                    position: o_pos[idx],
+                    _pad0: 0.0,
+                    normal: d,
+                    _pad1: 0.0,
+                    tangent: [1.0, 0.0, 0.0],
+                    _pad2: 0.0,
+                    uv: [x as f32 / PATCH_RES as f32, y as f32 / PATCH_RES as f32],
+                    _pad3: [0.0, 0.0],
+                    color: [depth_norm, 0.24, 0.48, 1.0],
+                });
+            }
+        }
+        Some((o_verts, indices.clone()))
+    } else {
+        None
+    };
+
+    (verts, indices, ocean)
 }
 
 pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
@@ -579,7 +647,8 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         .unwrap_or(4)
         .min(16);
     let per_thread = leaves.len().div_ceil(num_threads).max(1);
-    let mut leaf_meshes: Vec<(Vec<Vertex>, Vec<u32>)> = vec![(Vec::new(), Vec::new()); leaves.len()];
+    let mut leaf_meshes: Vec<(Vec<Vertex>, Vec<u32>, Option<(Vec<Vertex>, Vec<u32>)>)> =
+        vec![(Vec::new(), Vec::new(), None); leaves.len()];
 
     std::thread::scope(|s| {
         for (ti, out_chunk) in leaf_meshes.chunks_mut(per_thread).enumerate() {
@@ -607,7 +676,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
     let mut seeds = Vec::new();
     let active_leaves = leaf_meshes.len();
 
-    for (v, i) in leaf_meshes {
+    for (v, i, ocean_opt) in leaf_meshes {
         let asset_idx = geometry.assets.len() as u32;
         geometry.append_mesh(&v, &i);
         seeds.push(OrbitSeed {
@@ -616,6 +685,16 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
             tint_roughness: [1.0, 1.0, 1.0, 1.0],
             material_mesh: [0.0, asset_idx as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
         });
+        if let Some((ov, oi)) = ocean_opt {
+            let ocean_asset = geometry.assets.len() as u32;
+            geometry.append_mesh(&ov, &oi);
+            seeds.push(OrbitSeed {
+                orbit_params: [0.0, 0.0, 0.0, 0.0],
+                transform_params: [0.0, 1.0, 0.0, 0.0],
+                tint_roughness: [1.0, 1.0, 1.0, 1.0],
+                material_mesh: [1.0, ocean_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+            });
+        }
     }
 
     // GPU-Driven Instanced 3D Scatter:
@@ -835,28 +914,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         }
     }
 
-    // Physically-Based Ocean Shell at OCTREE_PLANET_RADIUS with baked seabed depth in color.r
-    // for Beer-Lambert coastal turquoise->navy absorption & animated shoreline foam!
-    let (mut ocean_v, ocean_i) = generate_uv_sphere(OCTREE_PLANET_RADIUS, 128, 96);
-    for v in &mut ocean_v {
-        let len = (v.position[0] * v.position[0]
-            + v.position[1] * v.position[1]
-            + v.position[2] * v.position[2])
-            .sqrt()
-            .max(1e-6);
-        let dir = [v.position[0] / len, v.position[1] / len, v.position[2] / len];
-        let seabed_alt = eval_elevation(dir[0], dir[1], dir[2]);
-        let depth_norm = ((-seabed_alt).max(0.0) / 220.0).clamp(0.0, 1.0);
-        v.color = [depth_norm, 0.24, 0.48, 1.0];
-    }
-    let ocean_asset = geometry.assets.len() as u32;
-    geometry.append_mesh(&ocean_v, &ocean_i);
-    seeds.push(OrbitSeed {
-        orbit_params: [0.0, 0.0, 0.0, 0.0],
-        transform_params: [0.0, 1.0, 0.0, 0.0],
-        tint_roughness: [1.0, 1.0, 1.0, 1.0],
-        material_mesh: [1.0, ocean_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
-    });
+    // (Ocean is now generated per adaptive quadtree leaf above — zero chord sag!)
 
     // Orbiting moon high above the 12km KSP-scale planet
     let (mut moon_v, moon_i) = generate_uv_sphere(650.0, 48, 32);
