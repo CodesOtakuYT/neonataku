@@ -23,7 +23,7 @@ use winit::window::Window;
 
 use crate::camera::OrbitCamera;
 use crate::ibl::{IblAssets, generate_studio_ibl};
-use crate::math::{extract_frustum_planes_reverse_z, vec3_cross, vec3_norm};
+use crate::math::extract_frustum_planes_reverse_z;
 use crate::observability::{FrameTelemetry, GpuObservability, qpc_frequency, qpc_now};
 use crate::scene::{discover_scene_catalog, load_scene, render_mode_name};
 use crate::ui::{HudSnapshot, MAX_UI_QUADS, UiQuad, UiSystem};
@@ -908,9 +908,8 @@ impl VulkanRenderer {
         let slot_draw_count_bda = self.dgc_state.draw_count.device_address + slot_draw_count_offset;
 
         let fwd = self.camera.forward();
-        let local_up = self.camera.local_up();
-        let right = vec3_norm(vec3_cross(fwd, local_up));
-        let up = vec3_norm(vec3_cross(right, fwd));
+        let right = self.camera.right();
+        let up = self.camera.up();
 
         let cluster_near = 0.05_f32;
         let cluster_far = 60.0_f32;
