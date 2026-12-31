@@ -336,20 +336,23 @@ impl OrbitCamera {
             ];
             let old_up = vec3_norm(rel_p);
 
-            // Ship speed is dynamically relative to altitude above the CURRENT nearest planet!
-            // Nimble atmospheric flight near any planet's surface -> supersonic interplanetary warp in deep space!
+            // Ship speed is dynamically relative to altitude above the CURRENT nearest planet,
+            // with an automatic orbital approach brake so interplanetary warp drops you cleanly into high orbit!
             let alt_clamped = alt_now.max(0.0);
-            let alt_scale = (1.0 + alt_clamped * 0.0018).clamp(1.0, 18.0);
+            let alt_scale = (1.0 + alt_clamped * 0.0014).clamp(1.0, 16.0);
             let target_speed = if self.key_shift {
-                (900.0 * alt_scale).min(18_000.0)
+                (alt_clamped * 0.75).clamp(450.0, 15_000.0)
             } else if self.key_w {
-                (260.0 * alt_scale).min(5_000.0)
+                (260.0 * alt_scale).min(3_500.0)
             } else if self.key_s {
-                (35.0 * (1.0 + alt_clamped * 0.0004)).min(400.0)
+                (35.0 * (1.0 + alt_clamped * 0.0003)).min(300.0)
             } else {
-                (105.0 * alt_scale).min(2_200.0)
+                (105.0 * alt_scale).min(1_500.0)
             };
-            self.plane_speed += (target_speed - self.plane_speed) * (dt * 3.0).min(1.0);
+            let max_safe_speed = (alt_clamped * 1.2).max(280.0);
+            let lerp_rate = if target_speed < self.plane_speed { 9.0 } else { 3.0 };
+            self.plane_speed += (target_speed - self.plane_speed) * (dt * lerp_rate).min(1.0);
+            self.plane_speed = self.plane_speed.min(max_safe_speed);
             let target_warp = if self.key_shift {
                 0.95
             } else if self.key_w {
