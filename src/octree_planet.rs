@@ -600,6 +600,68 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         });
     }
 
+    // Procedural 3D Scatter (Pine Trees + Jagged Boulders) on near-camera leaves (depth >= 4)
+    let mut scatter_v = Vec::new();
+    let mut scatter_i = Vec::new();
+    for leaf in &leaves {
+        if leaf.depth < 4 {
+            continue;
+        }
+        // Deterministic per-leaf scatter grid (6x6 candidate sites per leaf)
+        let samples = if leaf.depth >= 7 { 6usize } else { 4usize };
+        let step = leaf.size / samples as f32;
+        for sy in 0..samples {
+            for sx in 0..samples {
+                let h0 = hash3(
+                    (leaf.ix as i32) * 31 + sx as i32,
+                    (leaf.iy as i32) * 37 + sy as i32,
+                    (leaf.face as i32) * 101 + leaf.depth as i32,
+                );
+                if h0 < 0.42 {
+                    continue;
+                }
+                let jx = hash3(sx as i32 * 13 + leaf.ix as i32, sy as i32 * 7, leaf.face as i32);
+                let jy = hash3(sx as i32 * 5, sy as i32 * 19 + leaf.iy as i32, leaf.face as i32 + 9);
+                let u = leaf.u0 + (sx as f32 + 0.15 + jx * 0.70) * step;
+                let v = leaf.v0 + (sy as f32 + 0.15 + jy * 0.70) * step;
+                let dir = cube_to_sphere(leaf.face, u, v);
+                let alt = eval_elevation(dir[0], dir[1], dir[2]);
+                if alt < 20.0 {
+                    continue; // underwater / beach
+                }
+                let r = OCTREE_PLANET_RADIUS + alt;
+                let pos = [dir[0] * r, dir[1] * r, dir[2] * r];
+                let lat = dir[1].abs();
+                let moisture = value_noise_3d(dir[0] * 4.2 + 7.1, dir[1] * 4.2 - 3.3, dir[2] * 4.2 + 1.9);
+
+                // Scale props proportionally to leaf depth so they're visible from mid-altitude & crisp up close
+                let base_scale = if leaf.depth >= 9 {
+                    2.4 + jx * 2.2
+                } else if leaf.depth >= 6 {
+                    6.0 + jx * 5.0
+                } else {
+                    14.0 + jx * 10.0
+                };
+
+                if alt < 330.0 && lat < 0.72 && moisture > 0.34 && h0 > 0.56 {
+                    append_pine_tree(&mut scatter_v, &mut scatter_i, pos, dir, base_scale, jx);
+                } else {
+                    append_boulder(&mut scatter_v, &mut scatter_i, pos, dir, base_scale * 0.65, jx);
+                }
+            }
+        }
+    }
+    if !scatter_i.is_empty() {
+        let scatter_asset = geometry.assets.len() as u32;
+        geometry.append_mesh(&scatter_v, &scatter_i);
+        seeds.push(OrbitSeed {
+            orbit_params: [0.0, 0.0, 0.0, 0.0],
+            transform_params: [0.0, 1.0, 0.0, 0.0],
+            tint_roughness: [1.0, 1.0, 1.0, 1.0],
+            material_mesh: [2.0, scatter_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+        });
+    }
+
     // Glossy spherical ocean shell at OCTREE_PLANET_RADIUS (120.0 world units!)
     let (mut ocean_v, ocean_i) = generate_uv_sphere(OCTREE_PLANET_RADIUS, 96, 64);
     for v in &mut ocean_v {
@@ -647,6 +709,16 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.08],
             metallic_coat_normal_ao: [0.06, 0.0, -2.0, 1.0],
+            albedo_tex_idx: 7,
+            mr_tex_idx: 8,
+            normal_tex_idx: 9,
+            emissive_ao_packed: 6 | (8 << 16),
+        },
+        // 2: 3D Instanced Scatter (Pine Trees & Boulders — fast vertex-colored PBR)
+        MaterialGpu {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            emissive_roughness: [0.0, 0.0, 0.0, 0.86],
+            metallic_coat_normal_ao: [0.0, 0.0, 1.0, 1.0],
             albedo_tex_idx: 7,
             mr_tex_idx: 8,
             normal_tex_idx: 9,
@@ -724,4 +796,150 @@ fn load_cached_terrain_textures() -> Vec<TextureSource> {
     out.push(solid_texture_1x1([128, 128, 255, 255], false));
     out
 }
+
+fn radial_frame(up: [f32; 3], rot: f32) -> ([f32; 3], [f32; 3]) {
+    let ref_v = if up[1].abs() < 0.9 {
+        [0.0_f32, 1.0, 0.0]
+    } else {
+        [1.0_f32, 0.0, 0.0]
+    };
+    let rx = ref_v[1] * up[2] - ref_v[2] * up[1];
+    let ry = ref_v[2] * up[0] - ref_v[0] * up[2];
+    let rz = ref_v[0] * up[1] - ref_v[1] * up[0];
+    let rl = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
+    let r0 = [rx / rl, ry / rl, rz / rl];
+    let f0 = [
+        up[1] * r0[2] - up[2] * r0[1],
+        up[2] * r0[0] - up[0] * r0[2],
+        up[0] * r0[1] - up[1] * r0[0],
+    ];
+    let c = rot.cos();
+    let s = rot.sin();
+    let right = [
+        r0[0] * c + f0[0] * s,
+        r0[1] * c + f0[1] * s,
+        r0[2] * c + f0[2] * s,
+    ];
+    let fwd = [
+        -r0[0] * s + f0[0] * c,
+        -r0[1] * s + f0[1] * c,
+        -r0[2] * s + f0[2] * c,
+    ];
+    (right, fwd)
+}
+
+fn append_cone_tier(
+    verts: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    origin: [f32; 3],
+    up: [f32; 3],
+    right: [f32; 3],
+    fwd: [f32; 3],
+    y0: f32,
+    y1: f32,
+    radius: f32,
+    sides: usize,
+    color: [f32; 4],
+) {
+    let apex = [
+        origin[0] + up[0] * y1,
+        origin[1] + up[1] * y1,
+        origin[2] + up[2] * y1,
+    ];
+    let base_idx = verts.len() as u32;
+    verts.push(Vertex {
+        position: apex,
+        _pad0: 0.0,
+        normal: up,
+        _pad1: 0.0,
+        tangent: right,
+        _pad2: 0.0,
+        uv: [0.5, 1.0],
+        _pad3: [0.0, 0.0],
+        color,
+    });
+    for i in 0..sides {
+        let a = (i as f32 / sides as f32) * std::f32::consts::TAU;
+        let ca = a.cos();
+        let sa = a.sin();
+        let rx = right[0] * ca + fwd[0] * sa;
+        let ry = right[1] * ca + fwd[1] * sa;
+        let rz = right[2] * ca + fwd[2] * sa;
+        let p = [
+            origin[0] + up[0] * y0 + rx * radius,
+            origin[1] + up[1] * y0 + ry * radius,
+            origin[2] + up[2] * y0 + rz * radius,
+        ];
+        let n = [rx * 0.8 + up[0] * 0.6, ry * 0.8 + up[1] * 0.6, rz * 0.8 + up[2] * 0.6];
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-5);
+        verts.push(Vertex {
+            position: p,
+            _pad0: 0.0,
+            normal: [n[0] / nl, n[1] / nl, n[2] / nl],
+            _pad1: 0.0,
+            tangent: right,
+            _pad2: 0.0,
+            uv: [i as f32 / sides as f32, 0.0],
+            _pad3: [0.0, 0.0],
+            color,
+        });
+    }
+    for i in 0..sides {
+        let a = base_idx + 1 + i as u32;
+        let b = base_idx + 1 + ((i + 1) % sides) as u32;
+        indices.extend_from_slice(&[base_idx, a, b]);
+    }
+}
+
+/// Appends a stylized 3D conifer pine tree oriented radially outward on the curved planet.
+fn append_pine_tree(
+    verts: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    pos: [f32; 3],
+    up: [f32; 3],
+    scale: f32,
+    seed: f32,
+) {
+    let (right, fwd) = radial_frame(up, seed * std::f32::consts::TAU);
+    let root = [
+        pos[0] - up[0] * (scale * 0.25),
+        pos[1] - up[1] * (scale * 0.25),
+        pos[2] - up[2] * (scale * 0.25),
+    ];
+    let trunk_col = [0.24, 0.14, 0.08, 1.0];
+    let leaf_dark = [0.07 + seed * 0.04, 0.24 + seed * 0.06, 0.09, 1.0];
+    let leaf_mid = [0.10 + seed * 0.04, 0.30 + seed * 0.07, 0.11, 1.0];
+    let leaf_top = [0.14 + seed * 0.04, 0.36 + seed * 0.07, 0.13, 1.0];
+
+    // Trunk + 3 stacked conifer canopy tiers
+    append_cone_tier(verts, indices, root, up, right, fwd, 0.0, scale * 1.1, scale * 0.18, 5, trunk_col);
+    append_cone_tier(verts, indices, root, up, right, fwd, scale * 0.55, scale * 1.65, scale * 0.68, 6, leaf_dark);
+    append_cone_tier(verts, indices, root, up, right, fwd, scale * 1.15, scale * 2.25, scale * 0.52, 6, leaf_mid);
+    append_cone_tier(verts, indices, root, up, right, fwd, scale * 1.70, scale * 2.75, scale * 0.34, 6, leaf_top);
+}
+
+/// Appends a jagged 3D granite boulder embedded 25% into the terrain surface.
+fn append_boulder(
+    verts: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    pos: [f32; 3],
+    up: [f32; 3],
+    scale: f32,
+    seed: f32,
+) {
+    let (right, fwd) = radial_frame(up, seed * std::f32::consts::TAU);
+    let center = [
+        pos[0] + up[0] * (scale * 0.25),
+        pos[1] + up[1] * (scale * 0.25),
+        pos[2] + up[2] * (scale * 0.25),
+    ];
+    let c = 0.26 + seed * 0.14;
+    let col = [c, c * 0.97, c * 0.94, 1.0];
+    // Faceted 6-sided double-pyramid rock boulder
+    let top_h = scale * (0.65 + seed * 0.35);
+    let bot_h = -scale * 0.55;
+    append_cone_tier(verts, indices, center, up, right, fwd, 0.0, top_h, scale * 0.95, 6, col);
+    append_cone_tier(verts, indices, center, up, right, fwd, 0.0, bot_h, scale * 0.95, 6, col);
+}
+
 
