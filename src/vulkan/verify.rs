@@ -350,6 +350,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
             cam_forward_pad: [fwd[0], fwd[1], fwd[2], 0.0],
             ocean_disp_bda: host_arena.ocean_disp.device_address,
             ocean_norm_bda: host_arena.ocean_norm.device_address,
+            plane_model: [[0.0; 4]; 4],
         };
         unsafe {
             ptr::write(host_arena.scene_globals_mapped.add(slot), globals);

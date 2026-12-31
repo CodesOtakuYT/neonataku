@@ -134,6 +134,11 @@ impl ApplicationHandler for App {
                             event_loop.exit();
                         }
                     }
+                    KeyCode::KeyP if pressed && !repeat => {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.toggle_plane_mode();
+                        }
+                    }
                     KeyCode::KeyV if pressed && !repeat => {
                         if let Some(renderer) = self.renderer.as_mut() {
                             renderer.toggle_present_mode();

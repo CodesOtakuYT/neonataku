@@ -98,13 +98,20 @@ fn quat_look_at(fwd: Vec3, up_hint: Vec3) -> Quat {
     }
 }
 
-/// Quaternion-driven planetary & FPS free-fly camera (zero gimbal lock at planet poles!).
+/// Quaternion-driven planetary & FPS free-fly camera + playable 3D Jet Flight controller!
 pub struct OrbitCamera {
     pub position: Vec3,
     pub orientation: Quat,
     pub move_speed: f32,
     pub fov_y_rad: f32,
     pub near: f32,
+    pub plane_mode: bool,
+    pub plane_pos: Vec3,
+    pub plane_orientation: Quat,
+    pub plane_speed: f32,
+    pub plane_bank: f32,
+    mouse_dx_accum: f32,
+    mouse_dy_accum: f32,
     key_w: bool,
     key_s: bool,
     key_a: bool,
@@ -122,6 +129,13 @@ impl OrbitCamera {
             move_speed: 2.5,
             fov_y_rad: 55.0f32.to_radians(),
             near: 0.05,
+            plane_mode: false,
+            plane_pos: [0.0, 6_500.0, 0.0],
+            plane_orientation: [0.0, 0.0, 0.0, 1.0],
+            plane_speed: 95.0,
+            plane_bank: 0.0,
+            mouse_dx_accum: 0.0,
+            mouse_dy_accum: 0.0,
             key_w: false,
             key_s: false,
             key_a: false,
@@ -132,6 +146,54 @@ impl OrbitCamera {
         };
         cam.reset();
         cam
+    }
+
+    pub fn toggle_plane_mode(&mut self) {
+        self.plane_mode = !self.plane_mode;
+        if self.plane_mode {
+            let up = self.local_up();
+            // Spawn the jet right ahead of the camera, level with the planet's horizon
+            let fwd_raw = self.forward();
+            let mut fwd = vec3_add(fwd_raw, vec3_scale(up, -vec3_dot(fwd_raw, up)));
+            if vec3_dot(fwd, fwd) < 1e-4 {
+                let ref_v = if up[1].abs() < 0.95 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+                fwd = vec3_norm(vec3_cross(ref_v, up));
+            } else {
+                fwd = vec3_norm(fwd);
+            }
+            self.plane_pos = vec3_add(self.position, vec3_scale(fwd, 14.0));
+            self.plane_orientation = quat_look_at(fwd, up);
+            self.plane_speed = 95.0;
+            self.plane_bank = 0.0;
+        } else {
+            self.level_horizon();
+        }
+    }
+
+    /// Re-levels the camera's roll so its `right` vector is strictly perpendicular to `local_up()`.
+    pub fn level_horizon(&mut self) {
+        let up = self.local_up();
+        let fwd = self.forward();
+        if vec3_dot(fwd, up).abs() < 0.995 {
+            self.orientation = quat_look_at(fwd, up);
+        }
+    }
+
+    /// Returns the 4x4 column-major model matrix for the playable 3D jet (or zero-scale when hidden).
+    pub fn plane_model_matrix(&self) -> Mat4 {
+        if !self.plane_mode {
+            return [[0.0; 4]; 4];
+        }
+        let fwd = vec3_norm(quat_rotate_vec3(self.plane_orientation, [0.0, 0.0, -1.0]));
+        let up = vec3_norm(quat_rotate_vec3(self.plane_orientation, [0.0, 1.0, 0.0]));
+        let right = vec3_norm(quat_rotate_vec3(self.plane_orientation, [1.0, 0.0, 0.0]));
+        // Local mesh: +Z = forward nose, +Y = up, +X = right
+        [
+            [right[0], right[1], right[2], 0.0],
+            [up[0], up[1], up[2], 0.0],
+            [fwd[0], fwd[1], fwd[2], 0.0],
+            [self.plane_pos[0], self.plane_pos[1], self.plane_pos[2], 1.0],
+        ]
     }
 
     pub fn reset(&mut self) {
@@ -198,6 +260,11 @@ impl OrbitCamera {
     }
 
     pub fn on_mouse_delta(&mut self, dx: f64, dy: f64) {
+        if self.plane_mode {
+            self.mouse_dx_accum += dx as f32;
+            self.mouse_dy_accum += dy as f32;
+            return;
+        }
         const SENSITIVITY: f32 = 0.0022;
         let up = self.local_up();
         let q_yaw = quat_from_axis_angle(up, -(dx as f32) * SENSITIVITY);
@@ -211,6 +278,7 @@ impl OrbitCamera {
         if vec3_dot(cand_fwd, up).abs() < 0.996 {
             self.orientation = candidate;
         }
+        self.level_horizon();
     }
 
     pub fn on_scroll(&mut self, delta_lines: f32) {
@@ -244,6 +312,90 @@ impl OrbitCamera {
     }
 
     pub fn update(&mut self, dt: f32) {
+        if self.plane_mode {
+            let dt = dt.clamp(0.0001, 0.05);
+            let pr = (self.plane_pos[0] * self.plane_pos[0]
+                + self.plane_pos[1] * self.plane_pos[1]
+                + self.plane_pos[2] * self.plane_pos[2])
+                .sqrt()
+                .max(1.0);
+            let old_up = [self.plane_pos[0] / pr, self.plane_pos[1] / pr, self.plane_pos[2] / pr];
+
+            // Throttle: W = accelerate, S = airbrake, Shift = supersonic afterburner
+            let target_speed = if self.key_shift {
+                950.0
+            } else if self.key_w {
+                260.0
+            } else if self.key_s {
+                35.0
+            } else {
+                105.0
+            };
+            self.plane_speed += (target_speed - self.plane_speed) * (dt * 3.0).min(1.0);
+
+            // Steering input (keys + smooth mouse)
+            let mut turn_in = 0.0_f32;
+            if self.key_a { turn_in -= 1.0; }
+            if self.key_d { turn_in += 1.0; }
+            turn_in = (turn_in + self.mouse_dx_accum * 0.015).clamp(-1.5, 1.5);
+            self.mouse_dx_accum *= (1.0 - dt * 12.0).max(0.0);
+
+            let mut pitch_in = 0.0_f32;
+            if self.key_e { pitch_in += 1.0; }
+            if self.key_q { pitch_in -= 1.0; }
+            pitch_in = (pitch_in - self.mouse_dy_accum * 0.015).clamp(-1.5, 1.5);
+            self.mouse_dy_accum *= (1.0 - dt * 12.0).max(0.0);
+
+            // Smooth bank angle into turns (auto-levels when flying straight!)
+            let target_bank = -turn_in * 0.85;
+            self.plane_bank += (target_bank - self.plane_bank) * (dt * 6.0).min(1.0);
+
+            // Extract level forward direction from plane_orientation
+            let mut fwd = vec3_norm(quat_rotate_vec3(self.plane_orientation, [0.0, 0.0, -1.0]));
+            let yaw_q = quat_from_axis_angle(old_up, -turn_in * 1.15 * dt);
+            fwd = vec3_norm(quat_rotate_vec3(yaw_q, fwd));
+            let level_right = vec3_norm(vec3_cross(fwd, old_up));
+            let pitch_q = quat_from_axis_angle(level_right, pitch_in * 1.15 * dt);
+            let cand_fwd = vec3_norm(quat_rotate_vec3(pitch_q, fwd));
+            if vec3_dot(cand_fwd, old_up).abs() < 0.96 {
+                fwd = cand_fwd;
+            }
+
+            // Advance jet along forward vector
+            self.plane_pos = vec3_add(self.plane_pos, vec3_scale(fwd, self.plane_speed * dt));
+            let nr = (self.plane_pos[0] * self.plane_pos[0]
+                + self.plane_pos[1] * self.plane_pos[1]
+                + self.plane_pos[2] * self.plane_pos[2])
+                .sqrt()
+                .max(1.0);
+            // Keep jet safely above sea level (6008m minimum)
+            if nr < 6_008.0 {
+                let s = 6_008.0 / nr;
+                self.plane_pos = [self.plane_pos[0] * s, self.plane_pos[1] * s, self.plane_pos[2] * s];
+            }
+            let new_up = [self.plane_pos[0] / nr.max(6_008.0), self.plane_pos[1] / nr.max(6_008.0), self.plane_pos[2] / nr.max(6_008.0)];
+            let align = quat_from_to(old_up, new_up);
+            fwd = vec3_norm(quat_rotate_vec3(align, fwd));
+
+            // Build level basis + apply aerodynamic bank roll around forward axis
+            let base_q = quat_look_at(fwd, new_up);
+            let bank_q = quat_from_axis_angle(fwd, self.plane_bank);
+            self.plane_orientation = quat_normalize(quat_mul(bank_q, base_q));
+
+            // 3rd-person chase camera trailing smoothly behind & above the jet
+            let chase_pos = vec3_add(
+                vec3_add(self.plane_pos, vec3_scale(fwd, -15.0)),
+                vec3_scale(new_up, 4.2),
+            );
+            self.position = chase_pos;
+            let look_target = vec3_add(self.plane_pos, vec3_scale(fwd, 25.0));
+            let cam_fwd = vec3_norm(vec3_add(look_target, vec3_scale(chase_pos, -1.0)));
+            let cam_base = quat_look_at(cam_fwd, new_up);
+            let cam_bank = quat_from_axis_angle(cam_fwd, self.plane_bank * 0.25);
+            self.orientation = quat_normalize(quat_mul(cam_bank, cam_base));
+            return;
+        }
+
         let old_up = self.local_up();
         let fwd = self.forward();
         let right = self.right();
@@ -274,10 +426,11 @@ impl OrbitCamera {
             let step = vec3_scale(vec3_norm(dir), speed * dt);
             self.position = vec3_add(self.position, step);
 
-            // Parallel-transport camera orientation along the curved planet surface (zero pole gimbal lock!)
+            // Parallel-transport camera orientation along the curved planet surface + keep horizon level!
             let new_up = self.local_up();
             let align = quat_from_to(old_up, new_up);
             self.orientation = quat_normalize(quat_mul(align, self.orientation));
+            self.level_horizon();
         }
     }
 

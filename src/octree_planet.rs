@@ -1030,6 +1030,17 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
     // (Ocean is now generated per adaptive quadtree leaf above — zero chord sag!)
     // (Swirling orbital cloud deck is rendered in a dedicated analytical ray-sphere transparent pass!)
 
+    // Playable 3D Delta-Wing Jet / Spaceplane (live GPU transform via SceneGlobals.plane_model, toggle with [P]!)
+    let (plane_v, plane_i) = generate_plane_mesh();
+    let plane_asset = geometry.assets.len() as u32;
+    geometry.append_mesh(&plane_v, &plane_i);
+    seeds.push(OrbitSeed {
+        orbit_params: [0.0, 0.0, 0.0, -2.0],
+        transform_params: [0.0, 1.0, 0.0, 0.0],
+        tint_roughness: [1.0, 1.0, 1.0, 1.0],
+        material_mesh: [2.0, plane_asset as f32, 0.0, SHADER_SLOT_FOLIAGE as f32],
+    });
+
     // Orbiting moon high above the 12km KSP-scale planet
     let (mut moon_v, moon_i) = generate_uv_sphere(650.0, 48, 32);
     for v in &mut moon_v {
@@ -1409,3 +1420,123 @@ fn append_pine_impostor(verts: &mut Vec<Vertex>, indices: &mut Vec<u32>) {
 }
 
 
+
+/// Sleek procedural 3D Delta-Wing Jet / Spaceplane mesh (+Z nose, +Y up, +X right, ~9m long, ~8m wingspan).
+fn generate_plane_mesh() -> (Vec<Vertex>, Vec<u32>) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+
+    let mut push_tri = |a: [f32; 3], b: [f32; 3], c: [f32; 3], col: [f32; 4]| {
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+        let n = [n[0] / nl, n[1] / nl, n[2] / nl];
+        let base = verts.len() as u32;
+        for p in [a, b, c] {
+            verts.push(Vertex {
+                position: p,
+                _pad0: 0.0,
+                normal: n,
+                _pad1: 0.0,
+                tangent: [1.0, 0.0, 0.0],
+                _pad2: 0.0,
+                uv: [0.0, 0.0],
+                _pad3: [0.0, 0.0],
+                color: col,
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+    };
+
+    let hull = [0.84, 0.87, 0.92, 1.0];
+    let hull_dark = [0.24, 0.28, 0.34, 1.0];
+    let canopy = [0.08, 0.22, 0.36, 1.0];
+    let wing_accent = [0.92, 0.26, 0.16, 1.0];
+    let thruster = [0.20, 0.85, 1.00, 1.0];
+
+    // Tapered fuselage nose cone (+Z = +5.2) to mid-body (+Z = +1.0) to tail (-Z = -3.8)
+    let nose = [0.0, -0.05, 5.2];
+    let f_top = [0.0, 0.55, 1.2];
+    let f_bot = [0.0, -0.42, 1.2];
+    let f_l = [-0.72, -0.05, 1.2];
+    let f_r = [0.72, -0.05, 1.2];
+    let t_top = [0.0, 0.48, -3.6];
+    let t_bot = [0.0, -0.32, -3.6];
+    let t_l = [-0.88, -0.05, -3.6];
+    let t_r = [0.88, -0.05, -3.6];
+
+    // Nose pyramid
+    push_tri(nose, f_r, f_top, hull);
+    push_tri(nose, f_top, f_l, hull);
+    push_tri(nose, f_l, f_bot, hull_dark);
+    push_tri(nose, f_bot, f_r, hull_dark);
+
+    // Mid-to-tail fuselage quads
+    for &(a, b, c, d, col) in &[
+        (f_top, f_r, t_r, t_top, hull),
+        (f_l, f_top, t_top, t_l, hull),
+        (f_bot, f_l, t_l, t_bot, hull_dark),
+        (f_r, f_bot, t_bot, t_r, hull_dark),
+    ] {
+        push_tri(a, b, c, col);
+        push_tri(a, c, d, col);
+    }
+
+    // Cockpit canopy bubble
+    let c_front = [0.0, 0.48, 2.35];
+    let c_peak = [0.0, 0.92, 0.65];
+    let c_rear = [0.0, 0.52, -0.95];
+    let c_l = [-0.42, 0.44, 0.65];
+    let c_r = [0.42, 0.44, 0.65];
+    push_tri(c_front, c_r, c_peak, canopy);
+    push_tri(c_front, c_peak, c_l, canopy);
+    push_tri(c_peak, c_r, c_rear, canopy);
+    push_tri(c_peak, c_rear, c_l, canopy);
+
+    // Swept delta wings (left & right, double-sided with slight thickness)
+    for &sign in &[-1.0_f32, 1.0_f32] {
+        let w_root_f = [sign * 0.62, -0.04, 1.35];
+        let w_root_b = [sign * 0.80, -0.04, -3.15];
+        let w_tip_f = [sign * 4.45, -0.18, -2.05];
+        let w_tip_b = [sign * 4.45, -0.18, -3.05];
+        if sign > 0.0 {
+            push_tri(w_root_f, w_tip_f, w_root_b, hull);
+            push_tri(w_root_b, w_tip_f, w_tip_b, wing_accent);
+            push_tri(w_root_f, w_root_b, w_tip_f, hull_dark);
+            push_tri(w_root_b, w_tip_b, w_tip_f, hull_dark);
+        } else {
+            push_tri(w_root_f, w_root_b, w_tip_f, hull);
+            push_tri(w_root_b, w_tip_b, w_tip_f, wing_accent);
+            push_tri(w_root_f, w_tip_f, w_root_b, hull_dark);
+            push_tri(w_root_b, w_tip_f, w_tip_b, hull_dark);
+        }
+
+        // Twin canted vertical tail stabilizers
+        let s_f = [sign * 0.55, 0.30, -1.65];
+        let s_b = [sign * 0.65, 0.25, -3.55];
+        let s_top_f = [sign * 1.15, 1.65, -2.75];
+        let s_top_b = [sign * 1.18, 1.60, -3.65];
+        push_tri(s_f, s_b, s_top_f, wing_accent);
+        push_tri(s_b, s_top_b, s_top_f, wing_accent);
+        push_tri(s_f, s_top_f, s_b, hull_dark);
+        push_tri(s_b, s_top_f, s_top_b, hull_dark);
+
+        // Glowing cyan afterburner exhaust cone
+        let ex_c = [sign * 0.36, -0.04, -4.45];
+        let ex_r = 0.28;
+        for k in 0..6 {
+            let a0 = (k as f32) * std::f32::consts::TAU / 6.0;
+            let a1 = ((k + 1) as f32) * std::f32::consts::TAU / 6.0;
+            let p0 = [sign * 0.36 + a0.cos() * ex_r, -0.04 + a0.sin() * ex_r, -3.58];
+            let p1 = [sign * 0.36 + a1.cos() * ex_r, -0.04 + a1.sin() * ex_r, -3.58];
+            push_tri(p0, p1, ex_c, thruster);
+        }
+    }
+
+    (verts, indices)
+}

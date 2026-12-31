@@ -648,6 +648,11 @@ impl VulkanRenderer {
         self.pending_recreate_reason = Some("window_resize");
     }
 
+    pub fn toggle_plane_mode(&mut self) {
+        self.camera.toggle_plane_mode();
+        tracing::info!(plane_mode = self.camera.plane_mode, "Toggled 3D Jet Flight Mode [P]");
+    }
+
     pub fn toggle_present_mode(&mut self) {
         let paced_mode = if self.fifo_latest_ready_supported {
             vk::PresentModeKHR::FIFO_LATEST_READY
@@ -956,6 +961,7 @@ impl VulkanRenderer {
             cam_forward_pad: [fwd[0], fwd[1], fwd[2], 0.0],
             ocean_disp_bda: self.host_arena.ocean_disp.device_address,
             ocean_norm_bda: self.host_arena.ocean_norm.device_address,
+            plane_model: self.camera.plane_model_matrix(),
         };
 
         let cluster_pc = ClusterPushConstants {

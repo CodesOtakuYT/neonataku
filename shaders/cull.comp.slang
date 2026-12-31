@@ -63,7 +63,17 @@ void main(uint gid : SV_DispatchThreadID)
         float scale = seed.transform_params.y;
         bool distance_culled = false;
 
-        if (seed.orbit_params.w < -0.5)
+        if (seed.orbit_params.w < -1.5)
+        {
+            // Live playable 3D Jet/Spaceplane transform updated every frame in SceneGlobals!
+            model = g.plane_model;
+            scale = length(float3(model[0][0], model[1][0], model[2][0]));
+            if (scale < 0.01)
+            {
+                distance_culled = true;
+            }
+        }
+        else if (seed.orbit_params.w < -0.5)
         {
             // GPU-Driven Surface-Aligned Instanced Scatter (trees, boulders, flora)
             float3 pos = seed.orbit_params.xyz;

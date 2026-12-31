@@ -125,6 +125,7 @@ struct SceneGlobals
     float4 cam_forward_pad;
     float4* ocean_disp;
     float4* ocean_norm;
+    column_major float4x4 plane_model;
 };
 
 struct CullPushConstants

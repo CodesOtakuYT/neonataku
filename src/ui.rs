@@ -400,7 +400,7 @@ impl UiSystem {
         );
 
         self.push_text(
-            "[Click] Lock  [WASD/QE] Fly  [Shift] Sprint  [Tab] Scene  [M] Mode  [V] Sync  [Esc] Unlock",
+            "[Click] Lock  [WASD/QE] Fly  [P] Jet  [Shift] Boost  [Tab] Scene  [M] Mode  [V] Sync  [Esc] Unlock",
             footer_l.location.x + ft_l.location.x,
             footer_l.location.y + ft_l.location.y,
             ft_l.size.width,
