@@ -961,7 +961,11 @@ impl VulkanRenderer {
             env_cubemap_idx: self.heaps.env_cubemap_idx,
             brdf_lut_idx: self.heaps.brdf_lut_idx,
             _pad0: self.heaps.tlas_desc_idx,
-            _pad1: 0,
+            _pad1: if self.timeline_counter > 2 {
+                self.hiz_desc.hiz_full_sampled_idx
+            } else {
+                u32::MAX
+            },
             lights_bda: self.host_arena.point_lights.device_address,
             clusters_bda: self.host_arena.clusters.device_address,
             cluster_indices_bda: self.host_arena.cluster_indices.device_address,
@@ -998,8 +1002,9 @@ impl VulkanRenderer {
         } else {
             0.0
         };
+        let tan_half_fov = (self.camera.effective_fov_y_rad() * 0.5).tan();
         let sky_pc = SkyPushConstants {
-            cam_forward: [fwd[0], fwd[1], fwd[2], (self.camera.fov_y_rad * 0.5).tan()],
+            cam_forward: [fwd[0], fwd[1], fwd[2], tan_half_fov],
             cam_right: [right[0], right[1], right[2], aspect],
             cam_up: [up[0], up[1], up[2], 0.0],
             env_cubemap_idx: self.heaps.env_cubemap_idx,
@@ -1010,7 +1015,7 @@ impl VulkanRenderer {
 
         let cloud_pc = if self.scene_name.contains("Octree Planet") {
             Some(CloudPushConstants {
-                cam_forward: [fwd[0], fwd[1], fwd[2], (self.camera.fov_y_rad * 0.5).tan()],
+                cam_forward: [fwd[0], fwd[1], fwd[2], tan_half_fov],
                 cam_right: [right[0], right[1], right[2], aspect],
                 cam_up: [up[0], up[1], up[2], 0.0],
                 cam_pos_time: [cam_pos[0], cam_pos[1], cam_pos[2], self.anim_time],

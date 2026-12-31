@@ -127,6 +127,38 @@ void main(uint gid : SV_DispatchThreadID)
             }
         }
 
+        // Conservative Reverse-Z Hi-Z Occlusion Culling (culls trees/props/rooms behind mountains & walls!)
+        if (visible && g._pad1 != 0xFFFFFFFFu && world_radius < 120.0)
+        {
+            float3 to_obj = world_center - g.camera_pos_time.xyz;
+            float dist_cam = length(to_obj);
+            if (dist_cam > world_radius * 2.5)
+            {
+                float3 near_pt = world_center - (to_obj / dist_cam) * world_radius;
+                float4 clip = mul(g.view_proj, float4(near_pt, 1.0));
+                if (clip.w > 0.001)
+                {
+                    float3 ndc = clip.xyz / clip.w;
+                    float2 uv = ndc.xy * 0.5 + 0.5;
+                    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0)
+                    {
+                        float2 hiz_size = max(g.screen_size_near_far.xy * 0.5, float2(1.0, 1.0));
+                        float px_rad = (world_radius / dist_cam) * hiz_size.y;
+                        float mip = clamp(ceil(log2(max(px_rad * 2.0, 1.0))), 0.0, 8.0);
+                        DescriptorHandle<Texture2D<float>> hizTex =
+                            DescriptorHandle<Texture2D<float>>(uint2(g._pad1, 0));
+                        DescriptorHandle<SamplerState> samp =
+                            DescriptorHandle<SamplerState>(uint2(g.sampler_desc_idx, 0));
+                        float occ_z = hizTex.SampleLevel(*samp, uv, mip);
+                        if (ndc.z < occ_z - 0.0005)
+                        {
+                            visible = false;
+                        }
+                    }
+                }
+            }
+        }
+
         if (visible)
         {
             float cam_dist = length(world_center - g.camera_pos_time.xyz);

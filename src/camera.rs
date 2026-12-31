@@ -104,6 +104,7 @@ pub struct OrbitCamera {
     pub orientation: Quat,
     pub move_speed: f32,
     pub fov_y_rad: f32,
+    pub speed_warp: f32,
     pub near: f32,
     pub plane_mode: bool,
     pub plane_pos: Vec3,
@@ -128,6 +129,7 @@ impl OrbitCamera {
             orientation: [0.0, 0.0, 0.0, 1.0],
             move_speed: 2.5,
             fov_y_rad: 55.0f32.to_radians(),
+            speed_warp: 0.0,
             near: 0.05,
             plane_mode: false,
             plane_pos: [0.0, 6_500.0, 0.0],
@@ -335,6 +337,8 @@ impl OrbitCamera {
                 105.0
             };
             self.plane_speed += (target_speed - self.plane_speed) * (dt * 3.0).min(1.0);
+            let target_warp = ((self.plane_speed - 140.0) / 750.0).clamp(0.0, 1.0);
+            self.speed_warp += (target_warp - self.speed_warp) * (dt * 5.0).min(1.0);
 
             // Steering input (keys + smooth mouse)
             let mut turn_in = 0.0_f32;
@@ -424,6 +428,8 @@ impl OrbitCamera {
         }
 
         let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        let target_warp = if len_sq > 1e-6 && self.key_shift { 0.85 } else { 0.0 };
+        self.speed_warp += (target_warp - self.speed_warp) * (dt * 5.0).min(1.0);
         if len_sq > 1e-6 {
             let speed = self.move_speed * if self.key_shift { 3.0 } else { 1.0 };
             let step = vec3_scale(vec3_norm(dir), speed * dt);
@@ -466,9 +472,18 @@ impl OrbitCamera {
         ]
     }
 
+    /// Dynamic FOV that smoothly widens from 55 deg to ~77 deg when boosting / flying supersonic!
+    pub fn effective_fov_y_rad(&self) -> f32 {
+        self.fov_y_rad + self.speed_warp * 22.0f32.to_radians()
+    }
+
     pub fn view_proj(&self, aspect: f32) -> (Mat4, Vec3) {
         let view = self.view_matrix();
-        let proj = mat4_perspective_infinite_reverse_z(self.fov_y_rad, aspect, self.effective_near());
+        let proj = mat4_perspective_infinite_reverse_z(
+            self.effective_fov_y_rad(),
+            aspect,
+            self.effective_near(),
+        );
         (mat4_mul(proj, view), self.position)
     }
 
@@ -476,7 +491,7 @@ impl OrbitCamera {
         let view = self.view_matrix();
         let near = self.effective_near();
         // Analytical inverse of infinite Reverse-Z perspective matrix (Vulkan +Y down)
-        let f = 1.0 / (self.fov_y_rad * 0.5).tan();
+        let f = 1.0 / (self.effective_fov_y_rad() * 0.5).tan();
         let inv_proj: Mat4 = [
             [aspect / f, 0.0, 0.0, 0.0],
             [0.0, -1.0 / f, 0.0, 0.0],
