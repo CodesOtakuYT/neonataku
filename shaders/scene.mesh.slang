@@ -65,24 +65,6 @@ void main(
                 float2 uv_w = (absN.y >= absN.x && absN.y >= absN.z)
                     ? world_pos.xz
                     : ((absN.x >= absN.z) ? world_pos.yz : world_pos.xy);
-                // Snell's Law shallow-water refraction: rotate FFT wave travel direction toward the coast!
-                float depth_m = v.color.r * 220.0;
-                float refract_w = 1.0 - smoothstep(0.0, 45.0, depth_m);
-                if (refract_w > 0.01)
-                {
-                    float3 s_dir = normalize(mul(normal_mat, v.tangent));
-                    float2 s_2d = float2(dot(s_dir, T_o), dot(s_dir, B_o));
-                    float s_len = length(s_2d);
-                    if (s_len > 1e-4)
-                    {
-                        s_2d /= s_len;
-                        float2 wind_2d = normalize(float2(0.82, 0.57));
-                        float2 target_2d = normalize(lerp(wind_2d, s_2d, refract_w));
-                        float ca = dot(wind_2d, target_2d);
-                        float sa = wind_2d.x * target_2d.y - wind_2d.y * target_2d.x;
-                        uv_w = float2(uv_w.x * ca + uv_w.y * sa, -uv_w.x * sa + uv_w.y * ca);
-                    }
-                }
                 float3 d0 = sample_fft_bilerp(g.ocean_disp, uv_w / 140.0).xyz;
                 float3 d1 = sample_fft_bilerp(g.ocean_disp, uv_w / 38.0 + float2(0.37, 0.61)).xyz * 0.35;
                 float3 disp = (d0 + d1) * disp_w;

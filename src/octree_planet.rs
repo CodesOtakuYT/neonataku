@@ -568,42 +568,12 @@ fn mesh_quad_leaf(
                 let idx = vidx(x, y);
                 let d = dirs[idx];
                 let depth_norm = ((-alts[idx]).max(0.0) / 220.0).clamp(0.0, 1.0);
-
-                // Compute exact world-space shore direction (gradient of elevation -> points toward beach!)
-                let xm = x.saturating_sub(1);
-                let xp = (x + 1).min(PATCH_RES);
-                let ym = y.saturating_sub(1);
-                let yp = (y + 1).min(PATCH_RES);
-                let da_x = alts[vidx(xp, y)] - alts[vidx(xm, y)];
-                let da_y = alts[vidx(x, yp)] - alts[vidx(x, ym)];
-                let p_dx = [
-                    o_pos[vidx(xp, y)][0] - o_pos[vidx(xm, y)][0],
-                    o_pos[vidx(xp, y)][1] - o_pos[vidx(xm, y)][1],
-                    o_pos[vidx(xp, y)][2] - o_pos[vidx(xm, y)][2],
-                ];
-                let p_dy = [
-                    o_pos[vidx(x, yp)][0] - o_pos[vidx(x, ym)][0],
-                    o_pos[vidx(x, yp)][1] - o_pos[vidx(x, ym)][1],
-                    o_pos[vidx(x, yp)][2] - o_pos[vidx(x, ym)][2],
-                ];
-                let p_dx_l = (p_dx[0] * p_dx[0] + p_dx[1] * p_dx[1] + p_dx[2] * p_dx[2]).sqrt().max(1e-5);
-                let p_dy_l = (p_dy[0] * p_dy[0] + p_dy[1] * p_dy[1] + p_dy[2] * p_dy[2]).sqrt().max(1e-5);
-                let gx = (p_dx[0] / p_dx_l) * da_x + (p_dy[0] / p_dy_l) * da_y;
-                let gy = (p_dx[1] / p_dx_l) * da_x + (p_dy[1] / p_dy_l) * da_y;
-                let gz = (p_dx[2] / p_dx_l) * da_x + (p_dy[2] / p_dy_l) * da_y;
-                let gl = (gx * gx + gy * gy + gz * gz).sqrt();
-                let shore_dir = if gl > 1e-4 {
-                    [gx / gl, gy / gl, gz / gl]
-                } else {
-                    [1.0, 0.0, 0.0]
-                };
-
                 o_verts.push(Vertex {
                     position: o_pos[idx],
                     _pad0: 0.0,
                     normal: d,
                     _pad1: 0.0,
-                    tangent: shore_dir, // World-space unit vector pointing straight toward the nearest beach!
+                    tangent: [1.0, 0.0, 0.0],
                     _pad2: 0.0,
                     uv: [x as f32 / PATCH_RES as f32, y as f32 / PATCH_RES as f32],
                     _pad3: [0.0, 0.0],
