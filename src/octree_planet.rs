@@ -121,15 +121,15 @@ fn eval_elevation(nx: f32, ny: f32, nz: f32) -> f32 {
     // Exact Minecraft 1.18+ Peaks & Valleys folding curve: carves winding river valleys & sharp ridges
     let pv = 1.0 - (3.0 * weird.abs() - 2.0).abs();
 
-    // 3. Continentalness Spline: deep ocean basins -> coastal shelves -> flat plains -> inland highlands
+    // 3. Continentalness Spline: ~35% deep oceans & seas, ~65% sweeping continents, plains & highlands
     const CONT_SPLINE: [(f32, f32); 7] = [
         (-1.00, -14.0),
-        (-0.32, -8.5),
-        (-0.08, -1.8),
-        (0.02, 1.4),   // Crisp coastline step
-        (0.28, 3.2),   // Broad flat coastal plains
-        (0.55, 6.8),   // Inland plateaus
-        (1.00, 10.5),
+        (-0.42, -7.5),
+        (-0.24, -1.6),
+        (-0.14, 1.5),  // Crisp coastline step
+        (0.12, 3.6),   // Broad flat coastal plains
+        (0.42, 7.2),   // Inland plateaus & mesas
+        (1.00, 11.5),
     ];
     let base_h = eval_spline(&CONT_SPLINE, cont);
 
@@ -144,12 +144,12 @@ fn eval_elevation(nx: f32, ny: f32, nz: f32) -> f32 {
     let mountain_amp = eval_spline(&EROSION_AMP_SPLINE, erosion);
 
     // 5. Ridged Multifractal mountain spines masked by continentalness (land only) & erosion
-    let land_mask = smoothstep(((cont + 0.05) / 0.25).clamp(0.0, 1.0));
+    let land_mask = smoothstep(((cont + 0.18) / 0.25).clamp(0.0, 1.0));
     let ridges = ridged_fbm3(px * 4.5 - 2.3, py * 4.5 + 4.1, pz * 4.5 - 3.4, 4);
     let sharp_peaks = ridges.powf(1.85) * 18.0 * mountain_amp * land_mask;
 
     // 6. Winding river canyons carved where PV dips low inland
-    let river_carve = if cont > 0.02 && pv < -0.55 {
+    let river_carve = if cont > -0.14 && pv < -0.55 {
         let t = ((-0.55 - pv) / 0.45).clamp(0.0, 1.0);
         -t * t * 5.2
     } else {
