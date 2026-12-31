@@ -86,7 +86,7 @@ impl OrbitCamera {
 
     pub fn on_mouse_delta(&mut self, dx: f64, dy: f64) {
         const SENSITIVITY: f32 = 0.0022;
-        self.yaw -= dx as f32 * SENSITIVITY;
+        self.yaw += dx as f32 * SENSITIVITY;
         self.pitch = (self.pitch - dy as f32 * SENSITIVITY).clamp(-1.52, 1.52);
     }
 
