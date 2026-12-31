@@ -300,33 +300,72 @@ fn mesh_quad_leaf(
         }
     }
 
-    // Compute smooth finite-difference normals directly from the continuous spherical heightfield
-    // (identical across shared edges so there are ZERO shading seams either!)
-    let eps = step * 0.5;
+    // Compute depth-independent, face-independent spherical normals directly from unit direction `dir`
+    // so shared vertices across D2<->D3 and across all 6 cube-face seams have IDENTICAL normals!
+    const SPHERE_EPS: f32 = 0.0035;
     let mut verts = Vec::with_capacity(n_verts * n_verts);
     for y in 0..n_verts {
-        let v = node.v0 + y as f32 * step;
         for x in 0..n_verts {
-            let u = node.u0 + x as f32 * step;
-            let pu_p = surface_point(cube_to_sphere(node.face, u + eps, v));
-            let pu_m = surface_point(cube_to_sphere(node.face, u - eps, v));
-            let pv_p = surface_point(cube_to_sphere(node.face, u, v + eps));
-            let pv_m = surface_point(cube_to_sphere(node.face, u, v - eps));
+            let idx = vidx(x, y);
+            let d = dirs[idx];
+            // Continuous orthonormal tangent basis on the unit sphere (depends ONLY on `d`)
+            let ref_up = if d[1].abs() < 0.92 {
+                [0.0_f32, 1.0, 0.0]
+            } else {
+                [1.0_f32, 0.0, 0.0]
+            };
+            let t1x = ref_up[1] * d[2] - ref_up[2] * d[1];
+            let t1y = ref_up[2] * d[0] - ref_up[0] * d[2];
+            let t1z = ref_up[0] * d[1] - ref_up[1] * d[0];
+            let t1l = (t1x * t1x + t1y * t1y + t1z * t1z).sqrt().max(1e-6);
+            let t1 = [t1x / t1l, t1y / t1l, t1z / t1l];
+            let t2 = [
+                d[1] * t1[2] - d[2] * t1[1],
+                d[2] * t1[0] - d[0] * t1[2],
+                d[0] * t1[1] - d[1] * t1[0],
+            ];
 
-            let tu = [pu_p[0] - pu_m[0], pu_p[1] - pu_m[1], pu_p[2] - pu_m[2]];
-            let tv = [pv_p[0] - pv_m[0], pv_p[1] - pv_m[1], pv_p[2] - pv_m[2]];
-            // Outward normal = tu × tv
-            let nx = tu[1] * tv[2] - tu[2] * tv[1];
-            let ny = tu[2] * tv[0] - tu[0] * tv[2];
-            let nz = tu[0] * tv[1] - tu[1] * tv[0];
+            let norm3 = |v: [f32; 3]| -> [f32; 3] {
+                let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+                [v[0] / l, v[1] / l, v[2] / l]
+            };
+            let p1p = surface_point(norm3([
+                d[0] + t1[0] * SPHERE_EPS,
+                d[1] + t1[1] * SPHERE_EPS,
+                d[2] + t1[2] * SPHERE_EPS,
+            ]));
+            let p1m = surface_point(norm3([
+                d[0] - t1[0] * SPHERE_EPS,
+                d[1] - t1[1] * SPHERE_EPS,
+                d[2] - t1[2] * SPHERE_EPS,
+            ]));
+            let p2p = surface_point(norm3([
+                d[0] + t2[0] * SPHERE_EPS,
+                d[1] + t2[1] * SPHERE_EPS,
+                d[2] + t2[2] * SPHERE_EPS,
+            ]));
+            let p2m = surface_point(norm3([
+                d[0] - t2[0] * SPHERE_EPS,
+                d[1] - t2[1] * SPHERE_EPS,
+                d[2] - t2[2] * SPHERE_EPS,
+            ]));
+
+            let tu = [p1p[0] - p1m[0], p1p[1] - p1m[1], p1p[2] - p1m[2]];
+            let tv = [p2p[0] - p2m[0], p2p[1] - p2m[1], p2p[2] - p2m[2]];
+            let mut nx = tu[1] * tv[2] - tu[2] * tv[1];
+            let mut ny = tu[2] * tv[0] - tu[0] * tv[2];
+            let mut nz = tu[0] * tv[1] - tu[1] * tv[0];
+            // Ensure outward orientation matching radial direction `d`
+            if nx * d[0] + ny * d[1] + nz * d[2] < 0.0 {
+                nx = -nx;
+                ny = -ny;
+                nz = -nz;
+            }
             let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
             let normal = [nx / nlen, ny / nlen, nz / nlen];
+            let tangent = t1;
 
-            let tlen = (tu[0] * tu[0] + tu[1] * tu[1] + tu[2] * tu[2]).sqrt().max(1e-6);
-            let tangent = [tu[0] / tlen, tu[1] / tlen, tu[2] / tlen];
-
-            let idx = vidx(x, y);
-            let color = biome_color(dirs[idx], normal, alts[idx]);
+            let color = biome_color(d, normal, alts[idx]);
             verts.push(Vertex {
                 position: positions[idx],
                 _pad0: 0.0,

@@ -79,6 +79,13 @@ pub(crate) const SHADER_SLOT_HOLO: u32 = 3;
 const SHADER_SLOT_DEBUG: u32 = 4;
 const EXEC_SET_MAX_SHADERS: u32 = 5;
 
+struct PendingSceneLoad {
+    scene: crate::gltf_loader::LoadedScene,
+    next_idx: Option<usize>,
+    cam_focus: Option<[f32; 3]>,
+    reuse_textures: bool,
+}
+
 struct FrameSlot {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
@@ -150,6 +157,7 @@ pub struct VulkanRenderer {
     last_frame_instant: Instant,
     octree_focus: [f32; 3],
     last_octree_rebuild: Instant,
+    pending_scene_rx: Option<std::sync::mpsc::Receiver<PendingSceneLoad>>,
 
     timeline_semaphore: vk::Semaphore,
     timeline_counter: u64,
@@ -427,6 +435,7 @@ impl VulkanRenderer {
             last_frame_instant: Instant::now(),
             octree_focus: [86.0, 73.0, 189.0],
             last_octree_rebuild: Instant::now(),
+            pending_scene_rx: None,
             timeline_semaphore,
             timeline_counter: 0,
             retire_queue: RetireQueue::new(),
@@ -472,123 +481,62 @@ impl VulkanRenderer {
     }
 
     pub fn switch_scene(&mut self, delta: isize) -> Result<(), String> {
-        if self.scene_catalog.len() <= 1 {
+        if self.scene_catalog.len() <= 1 || self.pending_scene_rx.is_some() {
             return Ok(());
         }
         let len = self.scene_catalog.len() as isize;
         let next_idx = ((self.active_scene_idx as isize + delta).rem_euclid(len)) as usize;
-        let target_path = self.scene_catalog[next_idx].as_deref();
-
+        let target = self.scene_catalog[next_idx].clone();
         tracing::info!(
             index = next_idx,
             total = self.scene_catalog.len(),
-            path = ?target_path,
-            "Switching live scene..."
+            path = ?target,
+            "Async loading scene in background thread..."
         );
-
-        let scene = load_scene(target_path)?;
-
-        unsafe {
-            let _ = self.device.device_wait_idle();
-            destroy_dgc_state(&self.device, &self.dgc, &self.dgc_state);
-            destroy_host_bda_arena(&self.device, &self.v14_fn, &self.host_arena);
-            destroy_ray_tracing_state(&self.device, &self.rt_state);
-            destroy_texture_arena(&self.device, &self.texture_arena);
-        }
-
-        let texture_arena = create_texture_arena(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            &self.v14_fn,
-            &scene.textures,
-            &self.ibl,
-            self.memory_priority_enabled,
-        )?;
-        let rt_state = build_scene_acceleration_structures(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            &self.v14_fn,
-            self.queue,
-            self.queue_family_index,
-            &scene.geometry,
-            &scene.seeds,
-        )?;
-        let desc_heap_instance = ext::descriptor_heap::Instance::new(&self._entry, &self.instance);
-        let (host_arena, heaps) = create_host_bda_arena_and_heaps(
-            &self.instance,
-            &desc_heap_instance,
-            self.physical_device,
-            &self.device,
-            &self.v14_fn,
-            &self.descriptor_heap,
-            &texture_arena,
-            rt_state.tlas_bda,
-            &scene,
-            self.zero_init_memory,
-            self.memory_priority_enabled,
-        )?;
-        let dgc_state = create_dgc_state(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            &self.shader_object,
-            &self.dgc,
-            self.queue_family_index,
-            &self.shaders,
-            self.memory_priority_enabled,
-        )?;
-
-        self.texture_arena = texture_arena;
-        self.rt_state = rt_state;
-        self.host_arena = host_arena;
-        self.heaps = heaps;
-        self.dgc_state = dgc_state;
-        self.active_scene_idx = next_idx;
-        self.scene_name = scene.name;
-        self.octree_focus = self.camera.position;
-        self.last_octree_rebuild = Instant::now();
-        self.active_instances = scene.default_instances;
-        self.preset_counts = scene.preset_counts;
-        self.last_gpu_visible_draws = 0;
-        self.ui.mark_atlas_dirty();
-
-        self.camera.clear_keys();
-        if self.scene_name.contains("Sponza") {
-            self.camera.position = [-0.55, 0.15, 0.0];
-            self.camera.yaw = std::f32::consts::FRAC_PI_2;
-            self.camera.pitch = 0.08;
-        } else {
-            self.camera.set_initial_distance(scene.camera_distance);
-        }
-
-        tracing::info!(
-            scene = %self.scene_name,
-            active_instances = self.active_instances,
-            "Switched live scene successfully"
-        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_scene_rx = Some(rx);
+        std::thread::spawn(move || {
+            if let Ok(scene) = load_scene(target.as_deref()) {
+                let _ = tx.send(PendingSceneLoad {
+                    scene,
+                    next_idx: Some(next_idx),
+                    cam_focus: None,
+                    reuse_textures: false,
+                });
+            }
+        });
         Ok(())
     }
 
-    fn rebuild_octree_for_camera(&mut self, cam_pos: [f32; 3]) -> Result<(), String> {
-        let scene = crate::octree_planet::build_octree_planet_scene(cam_pos);
+    fn apply_loaded_scene(&mut self, loaded: PendingSceneLoad) -> Result<(), String> {
+        let PendingSceneLoad {
+            scene,
+            next_idx,
+            cam_focus,
+            reuse_textures,
+        } = loaded;
+
         unsafe {
             let _ = self.device.device_wait_idle();
             destroy_dgc_state(&self.device, &self.dgc, &self.dgc_state);
             destroy_host_bda_arena(&self.device, &self.v14_fn, &self.host_arena);
             destroy_ray_tracing_state(&self.device, &self.rt_state);
-            destroy_texture_arena(&self.device, &self.texture_arena);
+            if !reuse_textures {
+                destroy_texture_arena(&self.device, &self.texture_arena);
+            }
         }
-        let texture_arena = create_texture_arena(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            &self.v14_fn,
-            &scene.textures,
-            &self.ibl,
-            self.memory_priority_enabled,
-        )?;
+
+        if !reuse_textures {
+            self.texture_arena = create_texture_arena(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                &self.v14_fn,
+                &scene.textures,
+                &self.ibl,
+                self.memory_priority_enabled,
+            )?;
+        }
         let rt_state = build_scene_acceleration_structures(
             &self.instance,
             self.physical_device,
@@ -607,7 +555,7 @@ impl VulkanRenderer {
             &self.device,
             &self.v14_fn,
             &self.descriptor_heap,
-            &texture_arena,
+            &self.texture_arena,
             rt_state.tlas_bda,
             &scene,
             self.zero_init_memory,
@@ -624,7 +572,6 @@ impl VulkanRenderer {
             self.memory_priority_enabled,
         )?;
 
-        self.texture_arena = texture_arena;
         self.rt_state = rt_state;
         self.host_arena = host_arena;
         self.heaps = heaps;
@@ -632,8 +579,23 @@ impl VulkanRenderer {
         self.scene_name = scene.name;
         self.preset_counts = scene.preset_counts;
         self.active_instances = scene.default_instances;
+        self.last_gpu_visible_draws = 0;
         self.ui.mark_atlas_dirty();
-        self.octree_focus = cam_pos;
+
+        if let Some(idx) = next_idx {
+            self.active_scene_idx = idx;
+            self.camera.clear_keys();
+            if self.scene_name.contains("Sponza") {
+                self.camera.position = [-0.55, 0.15, 0.0];
+                self.camera.yaw = std::f32::consts::FRAC_PI_2;
+                self.camera.pitch = 0.08;
+            } else {
+                self.camera.set_initial_distance(scene.camera_distance);
+            }
+            self.octree_focus = self.camera.position;
+        } else if let Some(focus) = cam_focus {
+            self.octree_focus = focus;
+        }
         self.last_octree_rebuild = Instant::now();
         Ok(())
     }
@@ -858,8 +820,17 @@ impl VulkanRenderer {
         }
         self.camera.update(dt);
 
-        // Live adaptive Octree Planet re-subdivision as camera flies from orbit down to surface!
+        // Poll async background scene / octree load completion (zero main-thread stall while building!)
+        if let Some(rx) = self.pending_scene_rx.as_ref()
+            && let Ok(loaded) = rx.try_recv()
+        {
+            self.pending_scene_rx = None;
+            let _ = self.apply_loaded_scene(loaded);
+        }
+
+        // Live async adaptive Octree Planet re-subdivision in background thread!
         if self.scene_name.starts_with("Octree Planet")
+            && self.pending_scene_rx.is_none()
             && now.duration_since(self.last_octree_rebuild).as_secs_f32() > 0.65
         {
             let cp = self.camera.position;
@@ -870,7 +841,17 @@ impl VulkanRenderer {
             let cam_r = (cp[0] * cp[0] + cp[1] * cp[1] + cp[2] * cp[2]).sqrt();
             let altitude = (cam_r - crate::octree_planet::OCTREE_PLANET_RADIUS).abs();
             if moved > (altitude * 0.35).max(10.0) {
-                let _ = self.rebuild_octree_for_camera(cp);
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.pending_scene_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let scene = crate::octree_planet::build_octree_planet_scene(cp);
+                    let _ = tx.send(PendingSceneLoad {
+                        scene,
+                        next_idx: None,
+                        cam_focus: Some(cp),
+                        reuse_textures: true,
+                    });
+                });
             }
         }
 
