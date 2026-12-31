@@ -885,7 +885,8 @@ impl VulkanRenderer {
         let slot_draw_count_bda = self.dgc_state.draw_count.device_address + slot_draw_count_offset;
 
         let fwd = self.camera.forward();
-        let right = vec3_norm(vec3_cross(fwd, [0.0, 1.0, 0.0]));
+        let local_up = self.camera.local_up();
+        let right = vec3_norm(vec3_cross(fwd, local_up));
         let up = vec3_norm(vec3_cross(right, fwd));
 
         let cluster_near = 0.05_f32;

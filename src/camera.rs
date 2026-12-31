@@ -49,9 +49,15 @@ impl OrbitCamera {
     pub fn set_initial_distance(&mut self, distance: f32) {
         let dir = vec3_norm([0.39, 0.33, 0.86]);
         self.position = vec3_scale(dir, distance);
-        let to_origin = vec3_scale(dir, -1.0);
-        self.yaw = to_origin[0].atan2(to_origin[2]);
-        self.pitch = to_origin[1].clamp(-1.0, 1.0).asin();
+        if distance > 3_000.0 {
+            // Planet-aligned local horizon: pitch = -1.48 looks down toward the planet center!
+            self.yaw = 0.0;
+            self.pitch = -1.48;
+        } else {
+            let to_origin = vec3_scale(dir, -1.0);
+            self.yaw = to_origin[0].atan2(to_origin[2]);
+            self.pitch = to_origin[1].clamp(-1.0, 1.0).asin();
+        }
         self.move_speed = (distance * 0.28).clamp(1.2, 40.0);
     }
 
@@ -89,16 +95,41 @@ impl OrbitCamera {
         self.move_speed = (self.move_speed * factor).clamp(0.25, 25.0);
     }
 
+    /// Returns the local "up" vector: radial outward on the 12km planet, world +Y on flat scenes.
+    pub fn local_up(&self) -> Vec3 {
+        let r = (self.position[0] * self.position[0]
+            + self.position[1] * self.position[1]
+            + self.position[2] * self.position[2])
+            .sqrt();
+        if r > 3_000.0 {
+            [self.position[0] / r, self.position[1] / r, self.position[2] / r]
+        } else {
+            [0.0, 1.0, 0.0]
+        }
+    }
+
     pub fn forward(&self) -> Vec3 {
+        let up = self.local_up();
+        let ref_v = if up[1].abs() < 0.95 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let east = vec3_norm(vec3_cross(ref_v, up));
+        let north = vec3_cross(up, east);
         let (sin_p, cos_p) = self.pitch.sin_cos();
         let (sin_y, cos_y) = self.yaw.sin_cos();
-        [cos_p * sin_y, sin_p, cos_p * cos_y]
+        vec3_norm([
+            (east[0] * sin_y + north[0] * cos_y) * cos_p + up[0] * sin_p,
+            (east[1] * sin_y + north[1] * cos_y) * cos_p + up[1] * sin_p,
+            (east[2] * sin_y + north[2] * cos_y) * cos_p + up[2] * sin_p,
+        ])
     }
 
     pub fn update(&mut self, dt: f32) {
+        let up = self.local_up();
         let fwd = self.forward();
-        let right = vec3_norm(vec3_cross(fwd, [0.0, 1.0, 0.0]));
-        let up = [0.0, 1.0, 0.0];
+        let right = vec3_norm(vec3_cross(fwd, up));
 
         let mut dir = [0.0f32; 3];
         if self.key_w {
@@ -129,17 +160,19 @@ impl OrbitCamera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> (Mat4, Vec3) {
+        let up = self.local_up();
         let fwd = self.forward();
         let target = vec3_add(self.position, fwd);
-        let view = mat4_look_at(self.position, target, [0.0, 1.0, 0.0]);
+        let view = mat4_look_at(self.position, target, up);
         let proj = mat4_perspective_infinite_reverse_z(self.fov_y_rad, aspect, self.near);
         (mat4_mul(proj, view), self.position)
     }
 
     pub fn view_and_inv_proj(&self, aspect: f32) -> (Mat4, Mat4) {
+        let up = self.local_up();
         let fwd = self.forward();
         let target = vec3_add(self.position, fwd);
-        let view = mat4_look_at(self.position, target, [0.0, 1.0, 0.0]);
+        let view = mat4_look_at(self.position, target, up);
         // Analytical inverse of infinite Reverse-Z perspective matrix (Vulkan +Y down)
         let f = 1.0 / (self.fov_y_rad * 0.5).tan();
         let inv_proj: Mat4 = [
