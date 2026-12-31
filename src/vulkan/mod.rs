@@ -108,6 +108,7 @@ struct PendingSceneLoad {
     next_idx: Option<usize>,
     cam_focus: Option<[f32; 3]>,
     reuse_textures: bool,
+    terrain_hash: u64,
 }
 
 struct FrameSlot {
@@ -183,6 +184,7 @@ pub struct VulkanRenderer {
     anim_time: f32,
     last_frame_instant: Instant,
     octree_focus: [f32; 3],
+    last_terrain_hash: u64,
     last_octree_rebuild: Instant,
     pending_scene_rx: Option<std::sync::mpsc::Receiver<PendingSceneLoad>>,
 
@@ -473,6 +475,7 @@ impl VulkanRenderer {
             anim_time: 0.0,
             last_frame_instant: Instant::now(),
             octree_focus: [86.0, 73.0, 189.0],
+            last_terrain_hash: 0,
             last_octree_rebuild: Instant::now(),
             pending_scene_rx: None,
             timeline_semaphore,
@@ -541,6 +544,7 @@ impl VulkanRenderer {
                     next_idx: Some(next_idx),
                     cam_focus: None,
                     reuse_textures: false,
+                    terrain_hash: 0,
                 });
             }
         });
@@ -553,13 +557,18 @@ impl VulkanRenderer {
             next_idx,
             cam_focus,
             reuse_textures,
+            terrain_hash,
         } = loaded;
+
+        let reuse_rt = reuse_textures && terrain_hash != 0 && terrain_hash == self.last_terrain_hash;
 
         unsafe {
             let _ = self.device.device_wait_idle();
             destroy_dgc_state(&self.device, &self.dgc, &self.dgc_state);
             destroy_host_bda_arena(&self.device, &self.v14_fn, &self.host_arena);
-            destroy_ray_tracing_state(&self.device, &self.rt_state);
+            if !reuse_rt {
+                destroy_ray_tracing_state(&self.device, &self.rt_state);
+            }
             if !reuse_textures {
                 destroy_texture_arena(&self.device, &self.texture_arena);
             }
@@ -576,16 +585,24 @@ impl VulkanRenderer {
                 self.memory_priority_enabled,
             )?;
         }
-        let rt_state = build_scene_acceleration_structures(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            &self.v14_fn,
-            self.queue,
-            self.queue_family_index,
-            &scene.geometry,
-            &scene.seeds,
-        )?;
+        if !reuse_rt {
+            self.rt_state = build_scene_acceleration_structures(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                &self.v14_fn,
+                self.queue,
+                self.queue_family_index,
+                &scene.geometry,
+                &scene.seeds,
+            )?;
+            self.last_terrain_hash = terrain_hash;
+        } else {
+            tracing::info!(
+                terrain_hash = format_args!("{terrain_hash:016x}"),
+                "Reused resident hardware RT BLAS + TLAS (0.00 ms rebuild)"
+            );
+        }
         let (host_arena, heaps) = create_host_bda_arena_and_heaps(
             &self.instance,
             self.physical_device,
@@ -594,7 +611,7 @@ impl VulkanRenderer {
             &self.descriptor_heap,
             &mut self.global_heaps,
             &self.texture_arena,
-            rt_state.tlas_bda,
+            self.rt_state.tlas_bda,
             &scene,
             !reuse_textures,
             self.zero_init_memory,
@@ -611,7 +628,6 @@ impl VulkanRenderer {
             self.memory_priority_enabled,
         )?;
 
-        self.rt_state = rt_state;
         self.host_arena = host_arena;
         self.heaps = heaps;
         self.dgc_state = dgc_state;
@@ -894,12 +910,14 @@ impl VulkanRenderer {
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.pending_scene_rx = Some(rx);
                     std::thread::spawn(move || {
+                        let terrain_hash = crate::octree_planet::terrain_leaf_hash(cp);
                         let scene = crate::octree_planet::build_octree_planet_scene(cp);
                         let _ = tx.send(PendingSceneLoad {
                             scene,
                             next_idx: None,
                             cam_focus: Some(cp),
                             reuse_textures: true,
+                            terrain_hash,
                         });
                     });
                 }

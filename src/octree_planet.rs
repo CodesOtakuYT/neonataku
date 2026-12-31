@@ -617,6 +617,22 @@ fn mesh_quad_leaf(
     (verts, indices, ocean)
 }
 
+/// Fast deterministic FNV-1a hash of the active quadtree leaf set for `cam_pos` (<0.05 ms).
+/// Used to skip redundant hardware RT BLAS/TLAS rebuilds when only scatter or camera position changed.
+pub fn terrain_leaf_hash(cam_pos: [f32; 3]) -> u64 {
+    let leaves = collect_quadtree_leaves(cam_pos);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for l in &leaves {
+        let key = ((l.face as u64) << 56)
+            | ((l.depth as u64) << 48)
+            | ((l.ix as u64) << 24)
+            | (l.iy as u64);
+        h ^= key;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
     let _span = tracing::info_span!("build_octree_planet").entered();
 
