@@ -600,54 +600,95 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         });
     }
 
-    // Procedural 3D Scatter: Pine Trees (mat 2) + Textured Tri-Planar Granite Boulders (mat 0)
+    // Procedural 3D Scatter: Coherent Fixed-Grid Pine Trees (mat 2) + Granite Boulders (mat 0)
+    // Anchored to canonical (face, gx, gy) world-space cells so props NEVER move, resize, or pop
+    // when the underlying terrain quadtree subdivides across depth levels!
     let mut tree_v = Vec::new();
     let mut tree_i = Vec::new();
     let mut rock_v = Vec::new();
     let mut rock_i = Vec::new();
+    const SCATTER_GRID_RES: i32 = 512; // ~23m physical cell spacing on 6,000-unit planet
+    const SCATTER_RADIUS: f32 = 1_100.0;
+    const SCATTER_RADIUS_SQ: f32 = SCATTER_RADIUS * SCATTER_RADIUS;
+    let cell_uv = 2.0 / SCATTER_GRID_RES as f32;
+    let mut visited_cells: std::collections::HashSet<(u8, i32, i32)> =
+        std::collections::HashSet::with_capacity(2048);
+
     for leaf in &leaves {
-        if leaf.depth < 4 {
+        let cw = leaf.center_world();
+        let ldx = cw[0] - cam_pos[0];
+        let ldy = cw[1] - cam_pos[1];
+        let ldz = cw[2] - cam_pos[2];
+        let max_leaf_dist = SCATTER_RADIUS + leaf.world_size() * 1.25;
+        if ldx * ldx + ldy * ldy + ldz * ldz > max_leaf_dist * max_leaf_dist {
             continue;
         }
-        let samples = 4usize;
-        let step = leaf.size / samples as f32;
-        for sy in 0..samples {
-            for sx in 0..samples {
-                let h0 = hash3(
-                    (leaf.ix as i32) * 31 + sx as i32,
-                    (leaf.iy as i32) * 37 + sy as i32,
-                    (leaf.face as i32) * 101 + leaf.depth as i32,
-                );
-                if h0 < 0.64 {
+
+        let gx0 = (((leaf.u0 + 1.0) * 0.5 * SCATTER_GRID_RES as f32).floor() as i32)
+            .clamp(0, SCATTER_GRID_RES - 1);
+        let gx1 = (((leaf.u0 + leaf.size + 1.0) * 0.5 * SCATTER_GRID_RES as f32).ceil() as i32 - 1)
+            .clamp(0, SCATTER_GRID_RES - 1);
+        let gy0 = (((leaf.v0 + 1.0) * 0.5 * SCATTER_GRID_RES as f32).floor() as i32)
+            .clamp(0, SCATTER_GRID_RES - 1);
+        let gy1 = (((leaf.v0 + leaf.size + 1.0) * 0.5 * SCATTER_GRID_RES as f32).ceil() as i32 - 1)
+            .clamp(0, SCATTER_GRID_RES - 1);
+
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                // Hash strictly from canonical (face, gx, gy) — zero dependence on leaf.depth!
+                let h0 = hash3(gx * 31 + 7, gy * 37 + 13, (leaf.face as i32) * 101 + 5);
+                if h0 < 0.68 {
                     continue;
                 }
-                let jx = hash3(sx as i32 * 13 + leaf.ix as i32, sy as i32 * 7, leaf.face as i32);
-                let jy = hash3(sx as i32 * 5, sy as i32 * 19 + leaf.iy as i32, leaf.face as i32 + 9);
-                let u = leaf.u0 + (sx as f32 + 0.15 + jx * 0.70) * step;
-                let v = leaf.v0 + (sy as f32 + 0.15 + jy * 0.70) * step;
+                if !visited_cells.insert((leaf.face as u8, gx, gy)) {
+                    continue;
+                }
+
+                let jx = hash3(gx * 13 + 3, gy * 7 + 19, (leaf.face as i32) * 17);
+                let jy = hash3(gx * 5 + 23, gy * 19 + 11, (leaf.face as i32) * 29 + 9);
+                let u = -1.0 + (gx as f32 + 0.15 + jx * 0.70) * cell_uv;
+                let v = -1.0 + (gy as f32 + 0.15 + jy * 0.70) * cell_uv;
                 let dir = cube_to_sphere(leaf.face, u, v);
+
+                // Fast sphere-surface distance reject before expensive elevation/biome noise
+                let approx_p = [
+                    dir[0] * OCTREE_PLANET_RADIUS,
+                    dir[1] * OCTREE_PLANET_RADIUS,
+                    dir[2] * OCTREE_PLANET_RADIUS,
+                ];
+                let pdx = approx_p[0] - cam_pos[0];
+                let pdy = approx_p[1] - cam_pos[1];
+                let pdz = approx_p[2] - cam_pos[2];
+                if pdx * pdx + pdy * pdy + pdz * pdz > (SCATTER_RADIUS + 450.0) * (SCATTER_RADIUS + 450.0) {
+                    continue;
+                }
+
                 let alt = eval_elevation(dir[0], dir[1], dir[2]);
                 if alt < 18.0 {
                     continue; // underwater / beach
                 }
                 let r = OCTREE_PLANET_RADIUS + alt;
                 let pos = [dir[0] * r, dir[1] * r, dir[2] * r];
+                let cdx = pos[0] - cam_pos[0];
+                let cdy = pos[1] - cam_pos[1];
+                let cdz = pos[2] - cam_pos[2];
+                if cdx * cdx + cdy * cdy + cdz * cdz > SCATTER_RADIUS_SQ {
+                    continue;
+                }
+
                 let lat = dir[1].abs();
-                let moisture = value_noise_3d(dir[0] * 4.2 + 7.1, dir[1] * 4.2 - 3.3, dir[2] * 4.2 + 1.9);
-                let grove = value_noise_3d(dir[0] * 18.0 + 2.3, dir[1] * 18.0 - 1.1, dir[2] * 18.0 + 5.7);
+                let moisture =
+                    value_noise_3d(dir[0] * 4.2 + 7.1, dir[1] * 4.2 - 3.3, dir[2] * 4.2 + 1.9);
+                let grove =
+                    value_noise_3d(dir[0] * 18.0 + 2.3, dir[1] * 18.0 - 1.1, dir[2] * 18.0 + 5.7);
 
-                let base_scale = if leaf.depth >= 9 {
-                    1.4 + jx * 1.3
-                } else if leaf.depth >= 6 {
-                    3.8 + jx * 2.8
-                } else {
-                    8.0 + jx * 4.5
-                };
-
+                // Fixed physical world-space sizes (100% invariant to quadtree depth)
                 if alt < 340.0 && lat < 0.72 && moisture > 0.32 && grove > 0.44 {
-                    append_pine_tree(&mut tree_v, &mut tree_i, pos, dir, base_scale, jx);
-                } else if h0 > 0.78 {
-                    append_boulder(&mut rock_v, &mut rock_i, pos, dir, base_scale * 0.70, jx);
+                    let tree_scale = 2.6 + jx * 1.8;
+                    append_pine_tree(&mut tree_v, &mut tree_i, pos, dir, tree_scale, jx);
+                } else if h0 > 0.80 {
+                    let rock_scale = 1.8 + jx * 2.2;
+                    append_boulder(&mut rock_v, &mut rock_i, pos, dir, rock_scale, jx);
                 }
             }
         }
