@@ -9,7 +9,7 @@ use super::memory::SubBuffer;
 use super::shaders::SceneShaders;
 use super::{
     EXEC_SET_MAX_SHADERS, FRAMES_IN_FLIGHT, MAX_INSTANCES, SHADER_SLOT_DEBUG, SHADER_SLOT_FOLIAGE,
-    SHADER_SLOT_HOLO,
+    SHADER_SLOT_HOLO, SHADER_SLOT_OCEAN,
 };
 
 pub(super) struct DgcState {
@@ -71,6 +71,9 @@ pub(super) fn create_dgc_state(
         vk::WriteIndirectExecutionSetShaderEXT::default()
             .index(SHADER_SLOT_FOLIAGE)
             .shader(shaders.frag_foliage),
+        vk::WriteIndirectExecutionSetShaderEXT::default()
+            .index(SHADER_SLOT_OCEAN)
+            .shader(shaders.frag_ocean),
     ];
     unsafe {
         (dgc.fp().update_indirect_execution_set_shader_ext)(

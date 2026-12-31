@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::gltf_loader::LoadedScene;
 use crate::mesh::{MaterialGpu, OrbitSeed, SceneGeometry, Vertex, generate_uv_sphere};
 use crate::texture::{MipMode, TextureSource, build_mip_chain, solid_texture_1x1};
-use crate::vulkan::{SHADER_SLOT_FOLIAGE, SHADER_SLOT_OPENPBR};
+use crate::vulkan::{SHADER_SLOT_FOLIAGE, SHADER_SLOT_OCEAN, SHADER_SLOT_OPENPBR};
 
 /// KSP-scale planet: ~12,000 world units (12 km) diameter, 6,000-unit sea-level radius!
 pub const OCTREE_PLANET_RADIUS: f32 = 6_000.0;
@@ -767,7 +767,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                 orbit_params: [0.0, 0.0, 0.0, 0.0],
                 transform_params: [0.0, 1.0, 0.0, 0.0],
                 tint_roughness: [1.0, 1.0, 1.0, 1.0],
-                material_mesh: [1.0, ocean_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+                material_mesh: [1.0, ocean_asset as f32, 0.0, SHADER_SLOT_OCEAN as f32],
             });
         }
     }

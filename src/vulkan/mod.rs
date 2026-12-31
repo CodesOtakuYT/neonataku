@@ -67,6 +67,8 @@ pub(super) const FRAG_FOLIAGE_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/foliage.frag.spv"));
 pub(super) const FRAG_CLOUD_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cloud.frag.spv"));
+pub(super) const FRAG_OCEAN_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/ocean.frag.spv"));
 const UI_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.vert.spv"));
 const UI_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.frag.spv"));
 const SKY_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv"));
@@ -89,7 +91,8 @@ pub(crate) const SHADER_SLOT_OPENPBR: u32 = 2;
 pub(crate) const SHADER_SLOT_HOLO: u32 = 3;
 const SHADER_SLOT_DEBUG: u32 = 4;
 pub(crate) const SHADER_SLOT_FOLIAGE: u32 = 5;
-const EXEC_SET_MAX_SHADERS: u32 = 6;
+pub(crate) const SHADER_SLOT_OCEAN: u32 = 6;
+const EXEC_SET_MAX_SHADERS: u32 = 7;
 
 struct PendingSceneLoad {
     scene: crate::gltf_loader::LoadedScene,
