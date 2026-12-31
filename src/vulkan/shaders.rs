@@ -335,7 +335,7 @@ pub(super) fn create_or_load_scene_shaders(
     .map_err(|(_, e)| format!("vkCreateShadersEXT(UI_VERT+UI_FRAG) failed: {e:?}"))?;
 
     let sky_pair = unsafe {
-        let sky_flags = vk::ShaderCreateFlagsEXT::LINK_STAGE | vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
+        let sky_flags = vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
         shader_object.create_shaders(
             &[
                 vk::ShaderCreateInfoEXT::default()

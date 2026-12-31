@@ -143,6 +143,16 @@ pub(super) struct SkyPushConstants {
     pub(super) _pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct CloudPushConstants {
+    pub(super) cam_forward: [f32; 4],
+    pub(super) cam_right: [f32; 4],
+    pub(super) cam_up: [f32; 4],
+    pub(super) cam_pos_time: [f32; 4],
+    pub(super) cloud_params: [f32; 4],
+}
+
 // Compile-time layout guarantees matching Slang `-fvk-use-scalar-layout` byte-for-byte.
 const _: () = assert!(mem::size_of::<Vertex>() == 80);
 const _: () = assert!(mem::size_of::<Meshlet>() == 64);

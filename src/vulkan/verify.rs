@@ -397,6 +397,22 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
                 } else {
                     None
                 },
+                if render_mode == 0 && tl_val == 1 && scene.name.contains("Octree Planet") {
+                    Some(super::gpu_types::CloudPushConstants {
+                        cam_forward: sky_pc.cam_forward,
+                        cam_right: sky_pc.cam_right,
+                        cam_up: sky_pc.cam_up,
+                        cam_pos_time: [cam_pos[0], cam_pos[1], cam_pos[2], 1.5],
+                        cloud_params: [
+                            crate::octree_planet::OCTREE_PLANET_RADIUS + 380.0,
+                            camera.near,
+                            0.0,
+                            0.0,
+                        ],
+                    })
+                } else {
+                    None
+                },
                 None,
                 Some((cluster_pc, host_arena.cluster_counter.buffer)),
                 if scene.name.contains("Planet") {

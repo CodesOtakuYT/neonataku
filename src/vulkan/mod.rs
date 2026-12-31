@@ -34,8 +34,9 @@ use self::device::{
 };
 use self::dgc::{DgcState, create_dgc_state, destroy_dgc_state};
 use self::gpu_types::{
-    ClusterPushConstants, CullPushConstants, DgcMeshDrawCommand, DrawData, MAX_POINT_LIGHTS,
-    OceanFftPushConstants, PointLightGpu, SceneGlobals, SkyPushConstants, UiPushConstants,
+    CloudPushConstants, ClusterPushConstants, CullPushConstants, DgcMeshDrawCommand, DrawData,
+    MAX_POINT_LIGHTS, OceanFftPushConstants, PointLightGpu, SceneGlobals, SkyPushConstants,
+    UiPushConstants,
 };
 use self::memory::{
     DescriptorHeaps, DeviceTextureArena, HostBdaArena, create_host_bda_arena_and_heaps,
@@ -88,8 +89,7 @@ pub(crate) const SHADER_SLOT_OPENPBR: u32 = 2;
 pub(crate) const SHADER_SLOT_HOLO: u32 = 3;
 const SHADER_SLOT_DEBUG: u32 = 4;
 pub(crate) const SHADER_SLOT_FOLIAGE: u32 = 5;
-pub(crate) const SHADER_SLOT_CLOUD: u32 = 6;
-const EXEC_SET_MAX_SHADERS: u32 = 7;
+const EXEC_SET_MAX_SHADERS: u32 = 6;
 
 struct PendingSceneLoad {
     scene: crate::gltf_loader::LoadedScene,
@@ -984,6 +984,23 @@ impl VulkanRenderer {
             _pad1: 0,
         };
 
+        let cloud_pc = if self.scene_name.contains("Octree Planet") {
+            Some(CloudPushConstants {
+                cam_forward: [fwd[0], fwd[1], fwd[2], (self.camera.fov_y_rad * 0.5).tan()],
+                cam_right: [right[0], right[1], right[2], aspect],
+                cam_up: [up[0], up[1], up[2], 0.0],
+                cam_pos_time: [cam_pos[0], cam_pos[1], cam_pos[2], self.anim_time],
+                cloud_params: [
+                    crate::octree_planet::OCTREE_PLANET_RADIUS + 380.0,
+                    self.camera.near,
+                    0.0,
+                    0.0,
+                ],
+            })
+        } else {
+            None
+        };
+
         unsafe {
             ptr::write(self.host_arena.scene_globals_mapped.add(slot_idx), globals);
         }
@@ -1073,6 +1090,7 @@ impl VulkanRenderer {
                 timestamp_pool,
                 true,
                 Some(sky_pc),
+                cloud_pc,
                 Some((slot_ui_quads_bda, ui_quad_count)),
                 Some((cluster_pc, self.host_arena.cluster_counter.buffer)),
                 if self.scene_name.contains("Planet") {
@@ -1452,6 +1470,7 @@ unsafe fn record_gpu_driven_scene(
     timestamp_pool: vk::QueryPool,
     transition_to_present: bool,
     sky_pass: Option<SkyPushConstants>,
+    cloud_pass: Option<CloudPushConstants>,
     ui_pass: Option<(u64, u32)>,
     cluster_pass: Option<(ClusterPushConstants, vk::Buffer)>,
     ocean_fft_pass: Option<OceanFftPushConstants>,
@@ -1744,18 +1763,8 @@ unsafe fn record_gpu_driven_scene(
         shader_object.cmd_set_depth_compare_op(cmd, vk::CompareOp::GREATER);
         shader_object.cmd_set_depth_bounds_test_enable(cmd, false);
         shader_object.cmd_set_stencil_test_enable(cmd, false);
-        shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::TRUE]);
-        shader_object.cmd_set_color_blend_equation(
-            cmd,
-            0,
-            &[vk::ColorBlendEquationEXT::default()
-                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .alpha_blend_op(vk::BlendOp::ADD)],
-        );
+        shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::FALSE]);
+        shader_object.cmd_set_color_blend_equation(cmd, 0, &[vk::ColorBlendEquationEXT::default()]);
         shader_object.cmd_set_color_write_mask(cmd, 0, &[vk::ColorComponentFlags::RGBA]);
 
         // Execute ALL surviving GPU-culled instances in ONE call (already preprocessed above!).
@@ -1791,6 +1800,52 @@ unsafe fn record_gpu_driven_scene(
             let push_info = vk::PushDataInfoEXT::default()
                 .offset(0)
                 .data(vk::HostAddressRangeConstEXT::default().address(sky_pc_bytes));
+            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_info);
+
+            device.cmd_draw(cmd, 3, 1, 0, 0);
+        }
+
+        // Dedicated Transparent Analytical Orbital Cloud Layer (AFTER opaque DGC + Skybox, depth_write=false!).
+        if let Some(cloud_pc) = cloud_pass {
+            shader_object.cmd_bind_shaders(
+                cmd,
+                &[
+                    vk::ShaderStageFlags::TASK_EXT,
+                    vk::ShaderStageFlags::MESH_EXT,
+                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ],
+                &[
+                    vk::ShaderEXT::null(),
+                    vk::ShaderEXT::null(),
+                    shaders.sky_vert,
+                    shaders.frag_cloud,
+                ],
+            );
+            shader_object.cmd_set_vertex_input(cmd, &[], &[]);
+            shader_object.cmd_set_primitive_topology(cmd, vk::PrimitiveTopology::TRIANGLE_LIST);
+            shader_object.cmd_set_primitive_restart_enable(cmd, false);
+            shader_object.cmd_set_cull_mode(cmd, vk::CullModeFlags::NONE);
+            shader_object.cmd_set_depth_test_enable(cmd, true);
+            shader_object.cmd_set_depth_write_enable(cmd, false);
+            shader_object.cmd_set_depth_compare_op(cmd, vk::CompareOp::GREATER);
+            shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::TRUE]);
+            shader_object.cmd_set_color_blend_equation(
+                cmd,
+                0,
+                &[vk::ColorBlendEquationEXT::default()
+                    .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                    .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                    .color_blend_op(vk::BlendOp::ADD)
+                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                    .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                    .alpha_blend_op(vk::BlendOp::ADD)],
+            );
+
+            let cloud_pc_bytes: &[u8] = bytemuck::bytes_of(&cloud_pc);
+            let push_info = vk::PushDataInfoEXT::default()
+                .offset(0)
+                .data(vk::HostAddressRangeConstEXT::default().address(cloud_pc_bytes));
             (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_info);
 
             device.cmd_draw(cmd, 3, 1, 0, 0);

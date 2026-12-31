@@ -1,11 +1,30 @@
-// Vulkan 1.4 Swirling Orbital Cloud Layer Fragment Shader (DGC Slot 6)
-// Domain-warped 3D FBM jet-stream & cyclone weather bands with sunlit tops, cool undersides,
-// and altitude-adaptive fade so you fly smoothly through the cloud deck from orbit to surface!
+// Vulkan 1.4 Analytical Ray-Sphere Orbital Cloud Layer Fragment Shader
+// Rendered in a dedicated transparent pass AFTER opaque DGC + Skybox (depth_write=false, SV_Depth test),
+// eliminating all DGC draw-order flashing and working seamlessly from orbit AND from the surface looking up!
 
-#include "common.slang"
+struct CloudPushConstants
+{
+    float4 cam_forward;  // xyz = forward, w = tan(fov_y * 0.5)
+    float4 cam_right;    // xyz = right, w = aspect
+    float4 cam_up;       // xyz = up, w = unused
+    float4 cam_pos_time; // xyz = camera world pos, w = elapsed time (s)
+    float4 cloud_params; // x = cloud sphere radius, y = near plane, z/w = unused
+};
 
 [[vk::push_constant]]
-DrawRefPushData pc;
+CloudPushConstants pc;
+
+struct SkyVertOut
+{
+    float4 SV_Position : SV_Position;
+    [[vk::location(0)]] float3 ray_dir : TEXCOORD0;
+};
+
+struct CloudFragOut
+{
+    float4 color : SV_Target0;
+    float depth : SV_Depth;
+};
 
 float hash31(float3 p)
 {
@@ -59,11 +78,38 @@ float3 aces_tonemap(float3 x)
 }
 
 [shader("fragment")]
-float4 main(VertexData vd) : SV_Target0
+CloudFragOut main(SkyVertOut input)
 {
-    SceneGlobals g = *pc.globals;
-    float t = g.camera_pos_time.w;
-    float3 dir = normalize(vd.positionWorld);
+    float3 ro = pc.cam_pos_time.xyz;
+    float3 rd = normalize(input.ray_dir);
+    float R = pc.cloud_params.x;
+
+    // Analytical ray-sphere intersection with planet-centered cloud shell
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - R * R;
+    float disc = b * b - c;
+    if (disc < 0.0)
+    {
+        discard;
+    }
+    float sqrt_disc = sqrt(disc);
+    float t0 = -b - sqrt_disc;
+    float t1 = -b + sqrt_disc;
+    float t_hit = (t0 > 0.0) ? t0 : t1;
+    if (t_hit <= 0.0)
+    {
+        discard;
+    }
+
+    float view_z = t_hit * dot(rd, pc.cam_forward.xyz);
+    if (view_z <= pc.cloud_params.y)
+    {
+        discard;
+    }
+
+    float3 hit_pos = ro + rd * t_hit;
+    float3 dir = normalize(hit_pos);
+    float t = pc.cam_pos_time.w;
 
     // Slow atmospheric wind rotation around planet Y-axis
     float rot = t * 0.008;
@@ -76,16 +122,14 @@ float4 main(VertexData vd) : SV_Target0
         fbm_cloud(rdir * 3.2 + float3(-2.1, 1.5, -0.8)),
         fbm_cloud(rdir * 3.2 + float3(0.5, -1.9, 3.1))
     );
-    // Stretch slightly along latitude for realistic Earth-like trade winds
     float3 band_p = float3(rdir.x * 4.5, rdir.y * 7.2, rdir.z * 4.5) + (q - 0.5) * 1.85;
     float density = fbm_cloud(band_p);
     float cloud = smoothstep(0.50, 0.72, density);
 
-    // Fade clouds out smoothly if camera is very close to the shell so you never clip harshly
-    float cam_d = length(g.camera_pos_time.xyz - vd.positionWorld);
-    float near_fade = smoothstep(80.0, 320.0, cam_d);
+    // Fade clouds out smoothly if camera is very close to the shell
+    float near_fade = smoothstep(80.0, 320.0, t_hit);
     float alpha = cloud * 0.88 * near_fade;
-    if (alpha < 0.03)
+    if (alpha < 0.02)
     {
         discard;
     }
@@ -99,5 +143,8 @@ float4 main(VertexData vd) : SV_Target0
     float3 cloud_night = float3(0.04, 0.06, 0.11);
     float3 col = lerp(cloud_night, cloud_day, sun_lit) + float3(1.0, 0.42, 0.18) * sunset;
 
-    return float4(aces_tonemap(col * 0.90), alpha);
+    CloudFragOut o;
+    o.color = float4(aces_tonemap(col * 0.90), alpha);
+    o.depth = pc.cloud_params.y / view_z; // Exact infinite Reverse-Z depth
+    return o;
 }
