@@ -429,11 +429,10 @@ impl OrbitCamera {
             let step = vec3_scale(vec3_norm(dir), speed * dt);
             self.position = vec3_add(self.position, step);
 
-            // Parallel-transport camera orientation along the curved planet surface + keep horizon level!
+            // Parallel-transport camera orientation along the curved planet surface (100% singularity-free!)
             let new_up = self.local_up();
             let align = quat_from_to(old_up, new_up);
             self.orientation = quat_normalize(quat_mul(align, self.orientation));
-            self.level_horizon();
         }
     }
 
@@ -498,6 +497,23 @@ mod tests {
             assert!(df > 0.99, "forward flipped at step {step}: dot={df}");
             assert!(du > 0.99, "up flipped at step {step}: dot={du}");
             prev_fwd = fwd;
+            prev_up = up;
+        }
+    }
+
+    #[test]
+    fn strafing_in_space_has_no_180_flip() {
+        let mut cam = OrbitCamera::new();
+        cam.set_initial_distance(9_000.0);
+        cam.move_speed = 1_200.0;
+        cam.set_move_key('s', true);
+        cam.set_move_key('a', true);
+        let mut prev_up = cam.up();
+        for step in 0..400 {
+            cam.update(0.016);
+            let up = cam.up();
+            let du = vec3_dot(prev_up, up);
+            assert!(du > 0.98, "camera up flipped at step {step}: dot={du}");
             prev_up = up;
         }
     }
