@@ -2606,17 +2606,21 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
             splat_rough = lerp(splat_rough, 0.42, hb);
         }
 
-        // Procedural Voronoi Cellular Cracks + Sedimentary Rock Strata + Organic Dapple Overlay
+        // Domain-Warped Voronoi Rock Fractures (cliffs only!) + Smooth Continuous FBM Macro Dapple
         float3 absN = abs(N_geom);
         float2 dom_uv = (absN.y >= absN.x && absN.y >= absN.z)
             ? vd.positionWorld.xz
             : ((absN.x >= absN.z) ? vd.positionWorld.yz : vd.positionWorld.xy);
-        float2 vor_p = dom_uv * (tp_scale * 2.6);
+        // Smooth domain warp breaks up straight Voronoi polygon edges into organic rock fractures
+        float2 warp = float2(
+            sin(dom_uv.y * tp_scale * 4.7 + cos(dom_uv.x * tp_scale * 3.1)),
+            cos(dom_uv.x * tp_scale * 4.3 + sin(dom_uv.y * tp_scale * 2.9))
+        ) * 0.42;
+        float2 vor_p = dom_uv * (tp_scale * 2.4) + warp;
         float2 vor_i = floor(vor_p);
         float2 vor_f = frac(vor_p);
         float f1 = 8.0;
         float f2 = 8.0;
-        float cell_id = 0.0;
         [unroll]
         for (int vy = -1; vy <= 1; ++vy)
         {
@@ -2632,7 +2636,6 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
                 {
                     f2 = f1;
                     f1 = d2;
-                    cell_id = h2.x;
                 }
                 else if (d2 < f2)
                 {
@@ -2640,19 +2643,23 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
                 }
             }
         }
-        float vor_edge = smoothstep(0.02, 0.22, sqrt(f2) - sqrt(f1));
-        float rock_mask = 1.0 - max(grass_w, max(sand_w, snow_w));
+        float vor_edge = smoothstep(0.015, 0.14, sqrt(f2) - sqrt(f1));
+        // Restrict Voronoi fractures strictly to exposed rock cliffs (zero polygonal lines on grass/sand/snow!)
+        float rock_mask = smoothstep(0.55, 0.92, 1.0 - max(grass_w, max(sand_w, snow_w)));
+        // Smooth continuous macro dapple (zero piecewise-constant cell borders!)
+        float macro_wave = sin(dom_uv.x * tp_scale * 1.3 + sin(dom_uv.y * tp_scale * 0.9))
+            * cos(dom_uv.y * tp_scale * 1.1 - cos(dom_uv.x * tp_scale * 0.7));
+        float dapple = 1.0 + macro_wave * 0.09;
         // Sedimentary geological strata bands on steep rock cliffs
-        float strata = 0.88 + 0.24 * sin(length(vd.positionWorld) * 0.28 + cell_id * 2.4);
-        float crack_ao = lerp(lerp(0.68, 1.0, vor_edge), 1.0, 1.0 - rock_mask * 0.85);
-        float dapple = lerp(0.88, 1.12, cell_id);
+        float strata = 0.91 + 0.18 * sin(length(vd.positionWorld) * 0.28 + warp.x * 2.5);
+        float crack_ao = lerp(1.0, lerp(0.82, 1.0, vor_edge), rock_mask);
 
         splat_nor = normalize(splat_nor);
         float luma = dot(splat_alb, float3(0.299, 0.587, 0.114));
         float detail_mod = lerp(0.50, 1.50, saturate(luma * 2.0));
         base_color = lerp(vd.color * detail_mod, splat_alb * vd.color * 1.65, 0.62)
-            * lerp(1.0, strata, rock_mask * 0.75) * crack_ao * dapple;
-        roughness = clamp((splat_rough + (1.0 - vor_edge) * 0.18 * rock_mask) * mat.emissive_roughness.w, 0.20, 0.98);
+            * lerp(1.0, strata, rock_mask * 0.70) * crack_ao * dapple;
+        roughness = clamp((splat_rough + (1.0 - vor_edge) * 0.14 * rock_mask) * mat.emissive_roughness.w, 0.20, 0.98);
 
         float3 up_ref = (abs(N_geom.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 T_tp = normalize(cross(up_ref, N_geom));
