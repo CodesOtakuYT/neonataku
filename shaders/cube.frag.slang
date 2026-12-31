@@ -2549,6 +2549,29 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
             ? vd.positionWorld.xz
             : ((absN_o.x >= absN_o.z) ? vd.positionWorld.yz : vd.positionWorld.xy);
 
+        // Beer-Lambert Depth Absorption (exact D12 quadtree seabed depth in vd.color.r -> 0..220m)
+        float depth_m = vd.color.r * 220.0;
+
+        // True Shallow-Water Wave Refraction: physically rotate the FFT wave travel direction
+        // into the local coastline normal (vd.tangentWorld) so wave crests align parallel to the beach!
+        float refract_w = (1.0 - smoothstep(0.0, 45.0, depth_m)) * ripple_fade;
+        float r_cos = 1.0;
+        float r_sin = 0.0;
+        if (refract_w > 0.01)
+        {
+            float2 s_2d = float2(dot(vd.tangentWorld, T_o), dot(vd.tangentWorld, B_o));
+            float s_len = length(s_2d);
+            if (s_len > 1e-4)
+            {
+                s_2d /= s_len;
+                float2 wind_2d = normalize(float2(0.82, 0.57));
+                float2 target_2d = normalize(lerp(wind_2d, s_2d, refract_w));
+                r_cos = dot(wind_2d, target_2d);
+                r_sin = wind_2d.x * target_2d.y - wind_2d.y * target_2d.x;
+                uv_w = float2(uv_w.x * r_cos + uv_w.y * r_sin, -uv_w.x * r_sin + uv_w.y * r_cos);
+            }
+        }
+
         // Sample 3 FFT Cascades (140m swells, 38m medium chop, 11m fine ripples) via BDA bilerp
         float3 n_ts = float3(0.0, 1.0, 0.0);
         float jac_foam = 0.0;
@@ -2581,33 +2604,15 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
                     jac_foam += sample_n.w * c_w[ci];
                 }
             }
-            n_ts = normalize(float3(slope_acc.x * ripple_fade, 1.0, slope_acc.y * ripple_fade));
+            // Rotate normal slopes back into world tangent frame to match refracted UVs!
+            float2 rot_slope = float2(
+                slope_acc.x * r_cos - slope_acc.y * r_sin,
+                slope_acc.x * r_sin + slope_acc.y * r_cos
+            );
+            n_ts = normalize(float3(rot_slope.x * ripple_fade, 1.0, rot_slope.y * ripple_fade));
             jac_foam = saturate(jac_foam * 0.75 * ripple_fade);
         }
         mapped_normal = normalize(T_o * n_ts.x + N_geom * n_ts.y + B_o * n_ts.z);
-
-        // Beer-Lambert Depth Absorption (exact D12 quadtree seabed depth in vd.color.r -> 0..220m)
-        float depth_m = vd.color.r * 220.0;
-
-        // Shallow-Water Snell's Law Wave Refraction: bend wave crests parallel to the coastline!
-        float refract_w = (1.0 - smoothstep(0.0, 22.0, depth_m)) * ripple_fade;
-        if (refract_w > 0.01)
-        {
-            float3 dp_dx = ddx(vd.positionWorld);
-            float3 dp_dy = ddy(vd.positionWorld);
-            float dd_dx = ddx(depth_m);
-            float dd_dy = ddy(depth_m);
-            // World-space gradient of seabed depth (points straight offshore, perpendicular to beach!)
-            float3 shore_grad = dp_dx * dd_dx + dp_dy * dd_dy;
-            float sg_len = length(shore_grad);
-            if (sg_len > 1e-5)
-            {
-                float3 shore_dir = shore_grad / sg_len;
-                float shore_phase = depth_m * 0.95 + t * 2.4;
-                float shore_tilt = cos(shore_phase) * 0.32 * refract_w;
-                mapped_normal = normalize(mapped_normal + shore_dir * shore_tilt);
-            }
-        }
         float3 beer = exp(-float3(0.052, 0.018, 0.007) * depth_m);
         float3 shallow_col = float3(0.04, 0.42, 0.46);
         float3 deep_col = float3(0.005, 0.032, 0.095);
