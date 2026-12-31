@@ -260,18 +260,21 @@ impl OrbitCamera {
     }
 
     pub fn on_mouse_delta(&mut self, dx: f64, dy: f64) {
+        // Guard against OS/winit cursor-grab spikes
+        let dx = (dx as f32).clamp(-120.0, 120.0);
+        let dy = (dy as f32).clamp(-120.0, 120.0);
         if self.plane_mode {
-            self.mouse_dx_accum += dx as f32;
-            self.mouse_dy_accum += dy as f32;
+            self.mouse_dx_accum += dx;
+            self.mouse_dy_accum += dy;
             return;
         }
         const SENSITIVITY: f32 = 0.0022;
         let up = self.local_up();
-        let q_yaw = quat_from_axis_angle(up, -(dx as f32) * SENSITIVITY);
+        let q_yaw = quat_from_axis_angle(up, -dx * SENSITIVITY);
         self.orientation = quat_normalize(quat_mul(q_yaw, self.orientation));
 
         let right = self.right();
-        let q_pitch = quat_from_axis_angle(right, -(dy as f32) * SENSITIVITY);
+        let q_pitch = quat_from_axis_angle(right, -dy * SENSITIVITY);
         let candidate = quat_normalize(quat_mul(q_pitch, self.orientation));
         let cand_fwd = vec3_norm(quat_rotate_vec3(candidate, [0.0, 0.0, -1.0]));
         // Prevent flipping past straight-up/straight-down relative to local horizon
@@ -473,5 +476,29 @@ impl OrbitCamera {
             [0.0, 0.0, -1.0, 0.0],
         ];
         (view, inv_proj)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_yaw_rotation_has_no_flips() {
+        let mut cam = OrbitCamera::new();
+        cam.set_initial_distance(9_000.0);
+        let mut prev_fwd = cam.forward();
+        let mut prev_up = cam.up();
+        for step in 0..600 {
+            cam.on_mouse_delta(10.0, 0.0);
+            let fwd = cam.forward();
+            let up = cam.up();
+            let df = vec3_dot(prev_fwd, fwd);
+            let du = vec3_dot(prev_up, up);
+            assert!(df > 0.99, "forward flipped at step {step}: dot={df}");
+            assert!(du > 0.99, "up flipped at step {step}: dot={du}");
+            prev_fwd = fwd;
+            prev_up = up;
+        }
     }
 }
