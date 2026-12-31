@@ -1069,6 +1069,25 @@ impl VulkanRenderer {
             };
         }
         let mode_str = format!("{:?}", self.swapchain.present_mode);
+        let nav_line = if self.scene_name.contains("Planet") {
+            let (body, alt) = crate::octree_planet::nearest_planet(cam_pos);
+            let spd = if self.camera.plane_mode {
+                self.camera.plane_speed
+            } else {
+                self.camera.move_speed
+            };
+            let mode_tag = if self.camera.plane_mode { "JET" } else { "CAM" };
+            format!(
+                "Nav: {} | Alt {:.0}m | {:.0} m/s [{}] | Near {:.2}m",
+                body.name,
+                alt,
+                spd,
+                mode_tag,
+                self.camera.effective_near()
+            )
+        } else {
+            String::new()
+        };
         let hud = HudSnapshot {
             scene_name: &self.scene_name,
             present_mode: &mode_str,
@@ -1078,6 +1097,7 @@ impl VulkanRenderer {
             gpu_render_us: self.hud_render_us,
             visible_draws: self.last_gpu_visible_draws,
             total_instances: instance_count,
+            nav_line: &nav_line,
         };
         self.ui.build_hud(extent.width, extent.height, &hud);
         if let Some(atlas_pixels) = self.ui.take_dirty_atlas() {

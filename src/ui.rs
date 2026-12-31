@@ -30,6 +30,7 @@ pub struct HudSnapshot<'a> {
     pub gpu_render_us: f64,
     pub visible_draws: u32,
     pub total_instances: u32,
+    pub nav_line: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -389,7 +390,11 @@ impl UiSystem {
             [0.75, 0.82, 0.92, 0.9],
         );
 
-        let line3 = format!("Shading: {}", hud.shading_mode);
+        let line3 = if !hud.nav_line.is_empty() {
+            hud.nav_line.to_string()
+        } else {
+            format!("Shading: {}", hud.shading_mode)
+        };
         self.push_text(
             &line3,
             cx + r3_l.location.x,
