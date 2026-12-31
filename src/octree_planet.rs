@@ -721,7 +721,8 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                 let tint = 0.85 + jy * 0.30;
 
                 // Fixed physical world-space sizes (100% invariant to quadtree depth)
-                if alt < 340.0 && lat < 0.72 && moisture > 0.32 && grove > 0.44 {
+                // Strictly exclude sandy beaches (alt <= 45) and dry deserts (moisture <= 0.38)
+                if alt > 45.0 && alt < 340.0 && lat < 0.72 && moisture > 0.38 && grove > 0.44 {
                     let tree_scale = 2.6 + jx * 1.8;
                     seeds.push(OrbitSeed {
                         orbit_params: [pos[0], pos[1], pos[2], -1.0],
@@ -808,7 +809,8 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                 let yaw = jx * std::f32::consts::TAU;
                 let tint = 0.82 + jy * 0.36;
 
-                if alt < 310.0 && lat < 0.70 && moisture > 0.30 {
+                // Strictly exclude sandy beaches (alt <= 42) and dry deserts (moisture <= 0.38)
+                if alt > 42.0 && alt < 310.0 && lat < 0.70 && moisture > 0.38 {
                     let g_scale = 0.8 + jx * 0.9;
                     seeds.push(OrbitSeed {
                         orbit_params: [pos[0], pos[1], pos[2], -1.0],
@@ -829,10 +831,19 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         }
     }
 
-    // Glossy spherical ocean shell at OCTREE_PLANET_RADIUS (120.0 world units!)
-    let (mut ocean_v, ocean_i) = generate_uv_sphere(OCTREE_PLANET_RADIUS, 96, 64);
+    // Physically-Based Ocean Shell at OCTREE_PLANET_RADIUS with baked seabed depth in color.r
+    // for Beer-Lambert coastal turquoise->navy absorption & animated shoreline foam!
+    let (mut ocean_v, ocean_i) = generate_uv_sphere(OCTREE_PLANET_RADIUS, 128, 96);
     for v in &mut ocean_v {
-        v.color = [0.04, 0.24, 0.48, 1.0];
+        let len = (v.position[0] * v.position[0]
+            + v.position[1] * v.position[1]
+            + v.position[2] * v.position[2])
+            .sqrt()
+            .max(1e-6);
+        let dir = [v.position[0] / len, v.position[1] / len, v.position[2] / len];
+        let seabed_alt = eval_elevation(dir[0], dir[1], dir[2]);
+        let depth_norm = ((-seabed_alt).max(0.0) / 220.0).clamp(0.0, 1.0);
+        v.color = [depth_norm, 0.24, 0.48, 1.0];
     }
     let ocean_asset = geometry.assets.len() as u32;
     geometry.append_mesh(&ocean_v, &ocean_i);

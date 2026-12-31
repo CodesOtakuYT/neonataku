@@ -2528,15 +2528,68 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
     float3 mapped_normal = N_geom;
     if (mat.metallic_coat_normal_ao.z < -1.5)
     {
-        // Physically-based ocean: animated tri-planar ripples + deep-to-turquoise Fresnel reflection
-        float ocean_dist = length(g.camera_pos_time.xyz - vd.positionWorld);
-        float ripple_fade = saturate(1200.0 / max(ocean_dist, 1.0));
-        float3 wave_n = sample_ocean_normal(vd.positionWorld * 0.08, N_geom, g.camera_pos_time.w);
-        mapped_normal = normalize(lerp(N_geom, wave_n, ripple_fade));
-        float3 v_dir = normalize(g.camera_pos_time.xyz - vd.positionWorld);
+        // Production Ocean Shader: Multi-Octave Gerstner Waves + Beer-Lambert Depth Absorption
+        // + Animated Shoreline/Whitecap Foam + Wave-Crest Subsurface Scattering (SSS)!
+        float t = g.camera_pos_time.w;
+        float3 to_cam_o = g.camera_pos_time.xyz - vd.positionWorld;
+        float ocean_dist = length(to_cam_o);
+        float3 v_dir = to_cam_o / max(ocean_dist, 1e-4);
+        float ripple_fade = saturate(1800.0 / max(ocean_dist, 1.0));
+
+        // Local tangent frame on the spherical ocean
+        float3 up_ref = (abs(N_geom.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        float3 T_o = normalize(cross(up_ref, N_geom));
+        float3 B_o = cross(N_geom, T_o);
+        float2 uv_w = float2(dot(vd.positionWorld, T_o), dot(vd.positionWorld, B_o));
+
+        // 4-Octave Gerstner Trochoidal Waves (analytic tangent/binormal normal + crest factor)
+        float2 dirs[4] = {
+            normalize(float2(0.86, 0.51)),
+            normalize(float2(-0.62, 0.78)),
+            normalize(float2(0.31, -0.95)),
+            normalize(float2(-0.91, -0.41))
+        };
+        float freqs[4] = { 0.065, 0.135, 0.28, 0.58 };
+        float amps[4]  = { 0.22,  0.14,  0.08, 0.045 };
+        float speeds[4]= { 1.35,  1.85,  2.40, 3.10 };
+        float2 slope_sum = float2(0.0, 0.0);
+        float crest_sum = 0.0;
+        [unroll]
+        for (int wi = 0; wi < 4; ++wi)
+        {
+            float phase = dot(uv_w, dirs[wi]) * freqs[wi] - t * speeds[wi];
+            float s = sin(phase);
+            float c = cos(phase);
+            // Trochoidal sharpening: steeper crests, broader troughs
+            slope_sum += dirs[wi] * (c * amps[wi] * (1.0 + 0.35 * s));
+            crest_sum += saturate(s) * amps[wi];
+        }
+        float3 wave_n = normalize(N_geom - (T_o * slope_sum.x + B_o * slope_sum.y) * (0.85 * ripple_fade));
+        mapped_normal = wave_n;
+
+        // Beer-Lambert Depth Absorption (baked seabed depth in vd.color.r -> 0..220m)
+        float depth_m = vd.color.r * 220.0;
+        float3 beer = exp(-float3(0.048, 0.016, 0.006) * depth_m);
+        float3 shallow_col = float3(0.05, 0.44, 0.48);
+        float3 deep_col = float3(0.008, 0.045, 0.13);
+        float3 water_body = lerp(deep_col, shallow_col, beer);
+
+        // Fresnel sky-reflection tint + Wave-Crest Subsurface Scattering (SSS)
         float fres = pow(1.0 - max(dot(mapped_normal, v_dir), 0.0), 4.0);
-        base_color = lerp(float3(0.015, 0.09, 0.22), float3(0.05, 0.32, 0.48), fres);
-        roughness = lerp(0.06, 0.14, ripple_fade * 0.5);
+        float3 sun_d = normalize(float3(0.42, 0.82, 0.38));
+        float sss_factor = pow(saturate(dot(-v_dir, sun_d + mapped_normal * 0.45)), 4.0) * saturate(crest_sum * 2.2);
+        float3 sss_glow = float3(0.04, 0.48, 0.44) * sss_factor * 0.65;
+
+        // Animated Shoreline Foam (close/mid-range only, < 1,200m so orbit stays silky smooth!)
+        float shore_fade = saturate(1.0 - ocean_dist / 1200.0);
+        float shore_wave = sin(depth_m * 0.65 - t * 2.2 + crest_sum * 4.0) * 0.5 + 0.5;
+        float shore_foam = saturate(1.0 - depth_m / 12.0) * smoothstep(0.32, 0.80, shore_wave) * shore_fade;
+        float whitecap = smoothstep(0.32, 0.46, crest_sum) * 0.45 * ripple_fade;
+        float foam = saturate(shore_foam * 0.80 + whitecap);
+
+        base_color = lerp(water_body + sss_glow, float3(0.04, 0.24, 0.42), fres * 0.55);
+        base_color = lerp(base_color, float3(0.90, 0.95, 0.98), foam);
+        roughness = lerp(lerp(0.05, 0.14, ripple_fade * 0.5), 0.75, foam);
     }
     else if (mat.metallic_coat_normal_ao.z < -0.5)
     {
