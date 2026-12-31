@@ -159,13 +159,10 @@ fn eval_elevation(nx: f32, ny: f32, nz: f32) -> f32 {
         * land_mask;
     let boulders = (fbm3(nx * 180.0, ny * 180.0, nz * 180.0, 3) - 0.5) * 9.5;
 
-    // 6. Winding river canyons carved where PV dips low inland
-    let river_carve = if cont > -0.14 && pv < -0.55 {
-        let t = ((-0.55 - pv) / 0.45).clamp(0.0, 1.0);
-        -t * t * 160.0
-    } else {
-        0.0
-    };
+    // 6. Winding river valleys carved smoothly where PV dips low inland (smoothstep on cont -> zero 90-deg cliff snaps!)
+    let river_land = smoothstep(((cont + 0.22) / 0.22).clamp(0.0, 1.0));
+    let river_t = smoothstep(((-0.55 - pv) / 0.45).clamp(0.0, 1.0));
+    let river_carve = -river_t * river_t * 140.0 * river_land;
 
     // 7. Smoothly-blended mesa plateaus in select high-erosion, warm inland regions (no hard blocky cliff snaps!)
     let mut h = base_h + sharp_peaks + crags + boulders + pv * 65.0 * mountain_amp * land_mask + river_carve;
