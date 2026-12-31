@@ -2606,9 +2606,16 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
 
         float3 radial_up = normalize(vd.positionWorld);
         float up_slope = saturate(dot(N_geom, radial_up));
-        float is_snow = smoothstep(0.66, 0.86, min(vd.color.r, min(vd.color.g, vd.color.b)));
-        float is_green = saturate((vd.color.g - max(vd.color.r, vd.color.b)) * 4.5) * (1.0 - is_snow);
-        float is_sand = smoothstep(0.10, 0.34, vd.color.r - vd.color.b) * (1.0 - is_green) * (1.0 - is_snow);
+        // Per-pixel fractal perturbation so biome borders (Sand <-> Grass <-> Snow) fractalize up close!
+        float3 absN_b = abs(N_geom);
+        float2 dom_uv_b = (absN_b.y >= absN_b.x && absN_b.y >= absN_b.z)
+            ? vd.positionWorld.xz
+            : ((absN_b.x >= absN_b.z) ? vd.positionWorld.yz : vd.positionWorld.xy);
+        float b_jit = (sin(dom_uv_b.x * 0.08 + cos(dom_uv_b.y * 0.07))
+            + 0.5 * sin(dom_uv_b.x * 0.31 - sin(dom_uv_b.y * 0.29))) * 0.14;
+        float is_snow = smoothstep(0.66, 0.86, min(vd.color.r, min(vd.color.g, vd.color.b)) + b_jit * 0.5);
+        float is_green = saturate((vd.color.g - max(vd.color.r, vd.color.b) + b_jit * 0.35) * 4.5) * (1.0 - is_snow);
+        float is_sand = smoothstep(0.10, 0.34, vd.color.r - vd.color.b + b_jit * 0.4) * (1.0 - is_green) * (1.0 - is_snow);
 
         float3 splat_alb = rock_alb;
         float3 splat_nor = rock_nor;
@@ -2714,6 +2721,26 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
         base_color = lerp(vd.color * detail_mod, splat_alb * vd.color * 1.65, 0.62)
             * lerp(1.0, strata, rock_mask * 0.70) * crack_ao * dapple;
         roughness = clamp((splat_rough + (1.0 - vor_edge) * 0.14 * rock_mask) * mat.emissive_roughness.w, 0.20, 0.98);
+
+        // Exact Millimeter-Precision Shoreline Surf Zone (wet glossy sand + lapping white sea-foam waves!)
+        float alt_m = length(vd.positionWorld) - 6000.0;
+        if (alt_m > -1.5 && alt_m < 6.0 && frag_dist < 1600.0)
+        {
+            float t_surf = g.camera_pos_time.w;
+            float surf_fade = saturate(1.0 - frag_dist / 1600.0);
+            float wet_t = (1.0 - smoothstep(0.0, 4.5, alt_m)) * surf_fade;
+            // Wet sand darkens and becomes glossy
+            base_color *= lerp(1.0, 0.48, wet_t);
+            roughness = lerp(roughness, 0.10, wet_t * 0.85);
+            // Animated lapping white foam waves washing onto the shoreline
+            float wave_edge = 1.6 + 0.85 * sin(t_surf * 2.1 + warp.x * 4.5) + 0.35 * cos(dom_uv.x * 0.18 + t_surf * 1.4);
+            float foam_band = smoothstep(wave_edge + 0.55, wave_edge - 0.15, alt_m)
+                * smoothstep(-0.35, 0.25, alt_m);
+            float foam_lacing = smoothstep(0.25, 0.78, sin(alt_m * 4.2 - t_surf * 3.0 + warp.y * 6.0) * 0.5 + 0.5);
+            float beach_foam = saturate(foam_band * (0.45 + 0.55 * foam_lacing)) * surf_fade;
+            base_color = lerp(base_color, float3(0.92, 0.96, 0.99), beach_foam * 0.88);
+            roughness = lerp(roughness, 0.65, beach_foam);
+        }
 
         float3 up_ref = (abs(N_geom.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 T_tp = normalize(cross(up_ref, N_geom));

@@ -115,7 +115,11 @@ fn eval_elevation(nx: f32, ny: f32, nz: f32) -> f32 {
     let pz = nz + wz;
 
     // 2. Multi-Noise Channels in [-1, 1]: Continentalness, Erosion, Weirdness (Peaks & Valleys)
-    let cont = fbm3(px * 1.7 + 3.1, py * 1.7 - 1.7, pz * 1.7 + 4.9, 4) * 2.0 - 1.0;
+    // Include high-frequency fractal coastline octaves (freq 18 -> 150) so shorelines fractalize
+    // into organic coves, sandbars, and rocky inlets as the quadtree subdivides D2 -> D12!
+    let cont_macro = fbm3(px * 1.7 + 3.1, py * 1.7 - 1.7, pz * 1.7 + 4.9, 4) * 2.0 - 1.0;
+    let cont_fractal = (fbm3(px * 18.0 + 4.1, py * 18.0 - 2.3, pz * 18.0 + 1.7, 4) - 0.5) * 0.14;
+    let cont = (cont_macro + cont_fractal).clamp(-1.0, 1.0);
     let erosion = fbm3(px * 2.4 - 5.3, py * 2.4 + 2.1, pz * 2.4 - 1.4, 3) * 2.0 - 1.0;
     let weird = fbm3(px * 3.8 + 0.7, py * 3.8 - 4.2, pz * 3.8 + 6.1, 4) * 2.0 - 1.0;
     // Exact Minecraft 1.18+ Peaks & Valleys folding curve: carves winding river valleys & sharp ridges
@@ -152,7 +156,7 @@ fn eval_elevation(nx: f32, ny: f32, nz: f32) -> f32 {
         * 55.0
         * (0.35 + mountain_amp * 0.65)
         * land_mask;
-    let boulders = (value_noise_3d(nx * 240.0, ny * 240.0, nz * 240.0) - 0.5) * 8.0 * land_mask;
+    let boulders = (fbm3(nx * 180.0, ny * 180.0, nz * 180.0, 3) - 0.5) * 9.5;
 
     // 6. Winding river canyons carved where PV dips low inland
     let river_carve = if cont > -0.14 && pv < -0.55 {
