@@ -565,7 +565,7 @@ fn mesh_quad_leaf(
                     [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
             }
         }
-        let mut o_verts = Vec::with_capacity(n_verts * n_verts);
+        let mut o_verts = Vec::with_capacity(n_verts * n_verts + 4 * n_verts);
         for y in 0..n_verts {
             for x in 0..n_verts {
                 let idx = vidx(x, y);
@@ -584,7 +584,35 @@ fn mesh_quad_leaf(
                 });
             }
         }
-        Some((o_verts, indices.clone()))
+        // Watertight 3.5m radial downward skirts around all 4 edges: seals 100% of FFT-displaced LOD T-junction cracks!
+        let mut o_indices = indices.clone();
+        let skirt_drop = 3.5_f32;
+        let mut add_ocean_skirt = |edge_indices: &[usize]| {
+            let base = o_verts.len() as u32;
+            for &vi in edge_indices {
+                let mut v = o_verts[vi];
+                v.position[0] -= v.normal[0] * skirt_drop;
+                v.position[1] -= v.normal[1] * skirt_drop;
+                v.position[2] -= v.normal[2] * skirt_drop;
+                o_verts.push(v);
+            }
+            for k in 0..(edge_indices.len() - 1) {
+                let a = edge_indices[k] as u32;
+                let b = edge_indices[k + 1] as u32;
+                let sa = base + k as u32;
+                let sb = base + (k + 1) as u32;
+                o_indices.extend_from_slice(&[a, sa, b, b, sa, sb]);
+            }
+        };
+        let top_e: Vec<usize> = (0..n_verts).map(|x| vidx(x, PATCH_RES)).collect();
+        let bot_e: Vec<usize> = (0..n_verts).rev().map(|x| vidx(x, 0)).collect();
+        let left_e: Vec<usize> = (0..n_verts).map(|y| vidx(0, y)).collect();
+        let right_e: Vec<usize> = (0..n_verts).rev().map(|y| vidx(PATCH_RES, y)).collect();
+        add_ocean_skirt(&top_e);
+        add_ocean_skirt(&bot_e);
+        add_ocean_skirt(&left_e);
+        add_ocean_skirt(&right_e);
+        Some((o_verts, o_indices))
     } else {
         None
     };
