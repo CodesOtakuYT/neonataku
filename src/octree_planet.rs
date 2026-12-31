@@ -861,7 +861,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
 
     let textures = load_cached_terrain_textures();
     let materials = vec![
-        // 0: Height-Blended 1K Poly Haven Rock (+0) & Grass (+3) PBR (normal_scale = -1.0)
+        // 0: 4-Way Height-Blended 1K Poly Haven Rock (+0), Grass (+3), Sand (+6), Snow (+9) PBR
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.92],
@@ -869,27 +869,27 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
             albedo_tex_idx: 0,
             mr_tex_idx: 1,
             normal_tex_idx: 2,
-            emissive_ao_packed: 6 | (1 << 16),
+            emissive_ao_packed: 12 | (1 << 16),
         },
         // 1: Physically-Based Fresnel Animated Ocean (normal_scale = -2.0)
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.08],
             metallic_coat_normal_ao: [0.06, 0.0, -2.0, 1.0],
-            albedo_tex_idx: 7,
-            mr_tex_idx: 8,
-            normal_tex_idx: 9,
-            emissive_ao_packed: 6 | (8 << 16),
+            albedo_tex_idx: 13,
+            mr_tex_idx: 14,
+            normal_tex_idx: 15,
+            emissive_ao_packed: 12 | (14 << 16),
         },
-        // 2: 3D Instanced Scatter (Pine Trees & Boulders — fast vertex-colored PBR)
+        // 2: 3D Instanced Scatter (Pine Trees, Grass & Impostors — fast vertex-colored PBR)
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.86],
             metallic_coat_normal_ao: [0.0, 0.0, 1.0, 1.0],
-            albedo_tex_idx: 7,
-            mr_tex_idx: 8,
-            normal_tex_idx: 9,
-            emissive_ao_packed: 6 | (8 << 16),
+            albedo_tex_idx: 13,
+            mr_tex_idx: 14,
+            normal_tex_idx: 15,
+            emissive_ao_packed: 12 | (14 << 16),
         },
     ];
 
@@ -939,6 +939,14 @@ fn load_cached_terrain_textures() -> Vec<TextureSource> {
             ("assets/terrain/grass_diff.jpg", true, MipMode::Srgb, [255, 255, 255, 255]),
             ("assets/terrain/grass_rough.jpg", false, MipMode::Linear, [230, 230, 230, 255]),
             ("assets/terrain/grass_nor.jpg", false, MipMode::NormalMap, [128, 128, 255, 255]),
+            // 6..9: Sand / Desert PBR
+            ("assets/terrain/sand_diff.jpg", true, MipMode::Srgb, [255, 255, 255, 255]),
+            ("assets/terrain/sand_rough.jpg", false, MipMode::Linear, [215, 215, 215, 255]),
+            ("assets/terrain/sand_nor.jpg", false, MipMode::NormalMap, [128, 128, 255, 255]),
+            // 9..12: Snow / Alpine Ice PBR
+            ("assets/terrain/snow_diff.jpg", true, MipMode::Srgb, [255, 255, 255, 255]),
+            ("assets/terrain/snow_rough.jpg", false, MipMode::Linear, [180, 180, 180, 255]),
+            ("assets/terrain/snow_nor.jpg", false, MipMode::NormalMap, [128, 128, 255, 255]),
         ];
         specs
             .iter()
@@ -949,14 +957,14 @@ fn load_cached_terrain_textures() -> Vec<TextureSource> {
             .collect()
     });
 
-    let mut out = Vec::with_capacity(10);
+    let mut out = Vec::with_capacity(16);
     for (w, h, pixels, srgb, mode) in raw {
         out.push(TextureSource {
             tex: build_mip_chain(*w, *h, pixels.clone(), *mode),
             srgb: *srgb,
         });
     }
-    // 6: black emissive, 7: white albedo (ocean), 8: neutral MR (ocean), 9: flat normal (ocean)
+    // 12: black emissive, 13: white albedo, 14: neutral MR, 15: flat normal
     out.push(solid_texture_1x1([0, 0, 0, 255], false));
     out.push(solid_texture_1x1([255, 255, 255, 255], true));
     out.push(solid_texture_1x1([255, 255, 255, 255], false));

@@ -2540,43 +2540,124 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
     }
     else if (mat.metallic_coat_normal_ao.z < -0.5)
     {
-        // Height-Blended Multi-Material PBR Splatting (Real 1K Rock + Real 1K Grass via Hex-Tile Bombing!)
+        // 4-Way Height-Blended PBR Splatting (Rock + Grass + Sand + Snow) + Voronoi Cracks & Strata!
         float frag_dist = length(g.camera_pos_time.xyz - vd.positionWorld);
         float tp_scale = (frag_dist > 400.0) ? 0.0028 : ((frag_dist > 40.0) ? 0.025 : 0.14);
         float3 tp_pos = vd.positionWorld * tp_scale;
 
-        // Material A: Stratified Cliff Rock (albedo/mr/nor at +0)
+        // Material 0: Stratified Cliff Rock (albedo/mr/nor at +0)
         float3 rock_alb = sample_triplanar_notile(*albedoTex, *linearSamp, tp_pos, N_geom).rgb;
         float rock_rough = sample_triplanar_notile(*mrTex, *linearSamp, tp_pos, N_geom).g;
         float3 rock_nor = sample_triplanar_notile(*normalTex, *linearSamp, tp_pos, N_geom).rgb * 2.0 - 1.0;
 
-        // Material B: Aerial Grass/Moss (albedo/mr/nor at +3 in bindless ResourceHeapEXT)
-        DescriptorHandle<Texture2D> grassAlbTex = DescriptorHandle<Texture2D>(uint2(mat.albedo_tex_idx + 3u, 0));
-        DescriptorHandle<Texture2D> grassNorTex = DescriptorHandle<Texture2D>(uint2(mat.normal_tex_idx + 3u, 0));
-        float3 grass_alb = sample_triplanar_notile(*grassAlbTex, *linearSamp, tp_pos * 1.15, N_geom).rgb;
-        float3 grass_nor = sample_triplanar_notile(*grassNorTex, *linearSamp, tp_pos * 1.15, N_geom).rgb * 2.0 - 1.0;
-
-        // Height-based contrast blend driven by radial slope & biome greenness (noise-perturbed to eliminate vertex sawtooth!)
         float3 radial_up = normalize(vd.positionWorld);
         float up_slope = saturate(dot(N_geom, radial_up));
-        float is_green = saturate((vd.color.g - max(vd.color.r, vd.color.b)) * 4.5);
-        float h_rock = dot(rock_alb, float3(0.3, 0.59, 0.11));
-        float h_grass = dot(grass_alb, float3(0.3, 0.59, 0.11));
-        float grass_w = smoothstep(0.55, 0.82, up_slope) * is_green;
-        // Organic height-based blend: rock pokes through grass along high rock ridges with zero vertex-edge sawtooth
-        float hb = saturate((grass_w + (h_grass - h_rock) * 0.85 - 0.30) * 2.8);
+        float is_snow = smoothstep(0.66, 0.86, min(vd.color.r, min(vd.color.g, vd.color.b)));
+        float is_green = saturate((vd.color.g - max(vd.color.r, vd.color.b)) * 4.5) * (1.0 - is_snow);
+        float is_sand = smoothstep(0.10, 0.34, vd.color.r - vd.color.b) * (1.0 - is_green) * (1.0 - is_snow);
 
-        float3 splat_alb = lerp(rock_alb, grass_alb, hb);
-        float3 splat_nor = normalize(lerp(rock_nor, grass_nor, hb));
+        float3 splat_alb = rock_alb;
+        float3 splat_nor = rock_nor;
+        float splat_rough = rock_rough;
+        float h_rock = dot(rock_alb, float3(0.3, 0.59, 0.11));
+
+        // Material 1: Aerial Grass/Moss (+3)
+        float grass_w = smoothstep(0.54, 0.82, up_slope) * is_green;
+        if (grass_w > 0.02)
+        {
+            DescriptorHandle<Texture2D> grassAlbTex = DescriptorHandle<Texture2D>(uint2(mat.albedo_tex_idx + 3u, 0));
+            DescriptorHandle<Texture2D> grassNorTex = DescriptorHandle<Texture2D>(uint2(mat.normal_tex_idx + 3u, 0));
+            float3 grass_alb = sample_triplanar_notile(*grassAlbTex, *linearSamp, tp_pos * 1.15, N_geom).rgb;
+            float3 grass_nor = sample_triplanar_notile(*grassNorTex, *linearSamp, tp_pos * 1.15, N_geom).rgb * 2.0 - 1.0;
+            float h_grass = dot(grass_alb, float3(0.3, 0.59, 0.11));
+            float hb = saturate((grass_w + (h_grass - h_rock) * 0.85 - 0.30) * 2.8);
+            splat_alb = lerp(splat_alb, grass_alb, hb);
+            splat_nor = lerp(splat_nor, grass_nor, hb);
+            splat_rough = lerp(splat_rough, 0.88, hb);
+        }
+
+        // Material 2: Aerial Beach/Desert Sand (+6)
+        float sand_w = smoothstep(0.50, 0.80, up_slope) * is_sand;
+        if (sand_w > 0.02)
+        {
+            DescriptorHandle<Texture2D> sandAlbTex = DescriptorHandle<Texture2D>(uint2(mat.albedo_tex_idx + 6u, 0));
+            DescriptorHandle<Texture2D> sandNorTex = DescriptorHandle<Texture2D>(uint2(mat.normal_tex_idx + 6u, 0));
+            float3 sand_alb = sample_triplanar_notile(*sandAlbTex, *linearSamp, tp_pos * 1.05, N_geom).rgb;
+            float3 sand_nor = sample_triplanar_notile(*sandNorTex, *linearSamp, tp_pos * 1.05, N_geom).rgb * 2.0 - 1.0;
+            float h_sand = dot(sand_alb, float3(0.3, 0.59, 0.11));
+            float hb = saturate((sand_w + (h_sand - h_rock) * 0.70 - 0.28) * 2.6);
+            splat_alb = lerp(splat_alb, sand_alb, hb);
+            splat_nor = lerp(splat_nor, sand_nor, hb);
+            splat_rough = lerp(splat_rough, 0.82, hb);
+        }
+
+        // Material 3: Alpine Snow & Ice (+9)
+        float snow_w = smoothstep(0.45, 0.76, up_slope) * is_snow;
+        if (snow_w > 0.02)
+        {
+            DescriptorHandle<Texture2D> snowAlbTex = DescriptorHandle<Texture2D>(uint2(mat.albedo_tex_idx + 9u, 0));
+            DescriptorHandle<Texture2D> snowNorTex = DescriptorHandle<Texture2D>(uint2(mat.normal_tex_idx + 9u, 0));
+            float3 snow_alb = sample_triplanar_notile(*snowAlbTex, *linearSamp, tp_pos * 0.95, N_geom).rgb;
+            float3 snow_nor = sample_triplanar_notile(*snowNorTex, *linearSamp, tp_pos * 0.95, N_geom).rgb * 2.0 - 1.0;
+            float h_snow = dot(snow_alb, float3(0.3, 0.59, 0.11));
+            float hb = saturate((snow_w + (h_snow - h_rock) * 0.65 - 0.25) * 2.8);
+            splat_alb = lerp(splat_alb, snow_alb, hb);
+            splat_nor = lerp(splat_nor, snow_nor, hb);
+            splat_rough = lerp(splat_rough, 0.42, hb);
+        }
+
+        // Procedural Voronoi Cellular Cracks + Sedimentary Rock Strata + Organic Dapple Overlay
+        float3 absN = abs(N_geom);
+        float2 dom_uv = (absN.y >= absN.x && absN.y >= absN.z)
+            ? vd.positionWorld.xz
+            : ((absN.x >= absN.z) ? vd.positionWorld.yz : vd.positionWorld.xy);
+        float2 vor_p = dom_uv * (tp_scale * 2.6);
+        float2 vor_i = floor(vor_p);
+        float2 vor_f = frac(vor_p);
+        float f1 = 8.0;
+        float f2 = 8.0;
+        float cell_id = 0.0;
+        [unroll]
+        for (int vy = -1; vy <= 1; ++vy)
+        {
+            [unroll]
+            for (int vx = -1; vx <= 1; ++vx)
+            {
+                float2 nb = float2(vx, vy);
+                float2 cell = vor_i + nb;
+                float2 h2 = frac(sin(float2(dot(cell, float2(127.1, 311.7)), dot(cell, float2(269.5, 183.3)))) * 43758.5453);
+                float2 diff = nb + (0.15 + 0.70 * h2) - vor_f;
+                float d2 = dot(diff, diff);
+                if (d2 < f1)
+                {
+                    f2 = f1;
+                    f1 = d2;
+                    cell_id = h2.x;
+                }
+                else if (d2 < f2)
+                {
+                    f2 = d2;
+                }
+            }
+        }
+        float vor_edge = smoothstep(0.02, 0.22, sqrt(f2) - sqrt(f1));
+        float rock_mask = 1.0 - max(grass_w, max(sand_w, snow_w));
+        // Sedimentary geological strata bands on steep rock cliffs
+        float strata = 0.88 + 0.24 * sin(length(vd.positionWorld) * 0.28 + cell_id * 2.4);
+        float crack_ao = lerp(lerp(0.68, 1.0, vor_edge), 1.0, 1.0 - rock_mask * 0.85);
+        float dapple = lerp(0.88, 1.12, cell_id);
+
+        splat_nor = normalize(splat_nor);
         float luma = dot(splat_alb, float3(0.299, 0.587, 0.114));
-        float detail_mod = lerp(0.52, 1.48, saturate(luma * 2.0));
-        base_color = lerp(vd.color * detail_mod, splat_alb * vd.color * 1.65, 0.58);
-        roughness = clamp(lerp(rock_rough, 0.88, hb) * mat.emissive_roughness.w, 0.20, 0.98);
+        float detail_mod = lerp(0.50, 1.50, saturate(luma * 2.0));
+        base_color = lerp(vd.color * detail_mod, splat_alb * vd.color * 1.65, 0.62)
+            * lerp(1.0, strata, rock_mask * 0.75) * crack_ao * dapple;
+        roughness = clamp((splat_rough + (1.0 - vor_edge) * 0.18 * rock_mask) * mat.emissive_roughness.w, 0.20, 0.98);
 
         float3 up_ref = (abs(N_geom.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 T_tp = normalize(cross(up_ref, N_geom));
         float3 B_tp = cross(N_geom, T_tp);
-        mapped_normal = normalize(T_tp * (splat_nor.x * 0.90) + B_tp * (splat_nor.y * 0.90) + N_geom * max(splat_nor.z, 0.22));
+        mapped_normal = normalize(T_tp * (splat_nor.x * 0.95) + B_tp * (splat_nor.y * 0.95) + N_geom * max(splat_nor.z, 0.20));
     }
     else
     {
