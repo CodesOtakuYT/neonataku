@@ -19,6 +19,7 @@ fn find_slangc() -> PathBuf {
 fn compile_slang(slangc: &Path, src_path: &str, out_name: &str, stage: &str, extra_caps: &[&str]) {
     println!("cargo::rerun-if-changed={src_path}");
     println!("cargo::rerun-if-changed=shaders/common.slang");
+    println!("cargo::rerun-if-changed=shaders/rt_common.slang");
 
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
     let out_path = Path::new(&out_dir).join(out_name);

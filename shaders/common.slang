@@ -157,3 +157,14 @@ struct VertexData
     [[vk::location(6)]] nointerpolation uint meshlet_id : TEXCOORD1;
     [[vk::location(7)]] nointerpolation uint instance_id : TEXCOORD2;
 };
+
+// Shared ACES Filmic Tone Mapping Curve (single source of truth across all fragment shaders)
+float3 aces_tonemap(float3 x)
+{
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}

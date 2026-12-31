@@ -2,35 +2,10 @@
 // 3-Cascade 256x256 JONSWAP Spectral FFT + Depth-SDF Coastal Shoaling Surf + Beer-Lambert + GGX Sun + RT Shadow
 
 #include "common.slang"
+#include "rt_common.slang"
 
 [[vk::push_constant]]
 DrawRefPushData pc;
-
-float3 aces_tonemap(float3 x)
-{
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
-}
-
-float eval_sun_visibility(SceneGlobals g, float3 pos, float3 N_geom, float3 L, float cam_dist)
-{
-    DescriptorHandle<RaytracingAccelerationStructure> tlas =
-        DescriptorHandle<RaytracingAccelerationStructure>(uint2(g._pad0, 0));
-    RayDesc ray;
-    ray.Origin = pos + N_geom * (0.25 + cam_dist * 0.004);
-    ray.Direction = L;
-    ray.TMin = 0.15;
-    ray.TMax = max(250.0, cam_dist * 2.0);
-
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(*tlas, RAY_FLAG_NONE, 0xFF, ray);
-    q.Proceed();
-    return (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.12 : 1.0;
-}
 
 [shader("fragment")]
 float4 main(VertexData vd) : SV_Target0
@@ -139,7 +114,7 @@ float4 main(VertexData vd) : SV_Target0
     float roughness = lerp(lerp(0.14, 0.22, ripple_fade * 0.5), 0.76, foam);
 
     // Lean GGX Sun Specular + Sky Reflection + Inline RT Sun Shadow
-    float shadow = eval_sun_visibility(g, vd.positionWorld, N_geom, L, ocean_dist);
+    float shadow = eval_sun_visibility(g, vd.positionWorld, N_geom, L, ocean_dist, 0.25, 0.004, 0.12);
     float3 H = normalize(L + V);
     float ndoth = max(dot(N, H), 0.0);
     float a2 = roughness * roughness * roughness * roughness;
