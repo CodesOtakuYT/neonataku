@@ -944,13 +944,19 @@ impl VulkanRenderer {
             _pad1: 0,
         };
 
+        let space_blend: f32 = if self.scene_name.contains("Planet") {
+            let r = (cam_pos[0] * cam_pos[0] + cam_pos[1] * cam_pos[1] + cam_pos[2] * cam_pos[2]).sqrt();
+            ((r - 6_250.0) / 1_800.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let sky_pc = SkyPushConstants {
             cam_forward: [fwd[0], fwd[1], fwd[2], (self.camera.fov_y_rad * 0.5).tan()],
             cam_right: [right[0], right[1], right[2], aspect],
             cam_up: [up[0], up[1], up[2], 0.0],
             env_cubemap_idx: self.heaps.env_cubemap_idx,
             sampler_idx: self.heaps.sampler_desc_idx,
-            _pad0: 0,
+            _pad0: space_blend.to_bits(),
             _pad1: 0,
         };
 

@@ -267,13 +267,20 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         let fwd = camera.forward();
         let right = vec3_norm(vec3_cross(fwd, [0.0, 1.0, 0.0]));
         let up = vec3_norm(vec3_cross(right, fwd));
+        let space_blend: f32 = if scene.name.contains("Planet") {
+            let cp = camera.position;
+            let r = (cp[0] * cp[0] + cp[1] * cp[1] + cp[2] * cp[2]).sqrt();
+            ((r - 6_250.0) / 1_800.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let sky_pc = SkyPushConstants {
             cam_forward: [fwd[0], fwd[1], fwd[2], (camera.fov_y_rad * 0.5).tan()],
             cam_right: [right[0], right[1], right[2], WIDTH as f32 / HEIGHT as f32],
             cam_up: [up[0], up[1], up[2], 0.0],
             env_cubemap_idx: heaps.env_cubemap_idx,
             sampler_idx: heaps.sampler_desc_idx,
-            _pad0: 0,
+            _pad0: space_blend.to_bits(),
             _pad1: 0,
         };
         let aspect = WIDTH as f32 / HEIGHT as f32;
