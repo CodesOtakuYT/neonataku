@@ -131,6 +131,13 @@ fn main() {
     );
     compile_slang(
         &slangc,
+        "shaders/cloud.frag.slang",
+        "cloud.frag.spv",
+        "fragment",
+        &[],
+    );
+    compile_slang(
+        &slangc,
         "shaders/ui.vert.slang",
         "ui.vert.spv",
         "vertex",

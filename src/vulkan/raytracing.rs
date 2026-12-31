@@ -79,8 +79,8 @@ pub(super) fn build_scene_acceleration_structures(
             continue; // skip orbiting objects and instanced scatter props
         }
         let mat_id = (seed.material_mesh[0] + 0.5) as u32;
-        if mat_id == 1 {
-            continue; // skip animated FFT-displaced ocean so wave troughs never self-shadow against rest plane!
+        if mat_id == 1 || mat_id == 3 {
+            continue; // skip animated FFT-displaced ocean and orbital cloud shell from static RT BLAS!
         }
         let lod0_idx = (seed.material_mesh[1] + 0.5) as usize;
         if lod0_idx < included_assets.len() {

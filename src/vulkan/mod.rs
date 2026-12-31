@@ -64,6 +64,8 @@ const FRAG_HOLO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/holo.frag
 const FRAG_DEBUG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/debug.frag.spv"));
 pub(super) const FRAG_FOLIAGE_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/foliage.frag.spv"));
+pub(super) const FRAG_CLOUD_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cloud.frag.spv"));
 const UI_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.vert.spv"));
 const UI_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.frag.spv"));
 const SKY_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv"));
@@ -86,7 +88,8 @@ pub(crate) const SHADER_SLOT_OPENPBR: u32 = 2;
 pub(crate) const SHADER_SLOT_HOLO: u32 = 3;
 const SHADER_SLOT_DEBUG: u32 = 4;
 pub(crate) const SHADER_SLOT_FOLIAGE: u32 = 5;
-const EXEC_SET_MAX_SHADERS: u32 = 6;
+pub(crate) const SHADER_SLOT_CLOUD: u32 = 6;
+const EXEC_SET_MAX_SHADERS: u32 = 7;
 
 struct PendingSceneLoad {
     scene: crate::gltf_loader::LoadedScene,
@@ -1741,8 +1744,18 @@ unsafe fn record_gpu_driven_scene(
         shader_object.cmd_set_depth_compare_op(cmd, vk::CompareOp::GREATER);
         shader_object.cmd_set_depth_bounds_test_enable(cmd, false);
         shader_object.cmd_set_stencil_test_enable(cmd, false);
-        shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::FALSE]);
-        shader_object.cmd_set_color_blend_equation(cmd, 0, &[vk::ColorBlendEquationEXT::default()]);
+        shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::TRUE]);
+        shader_object.cmd_set_color_blend_equation(
+            cmd,
+            0,
+            &[vk::ColorBlendEquationEXT::default()
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)],
+        );
         shader_object.cmd_set_color_write_mask(cmd, 0, &[vk::ColorComponentFlags::RGBA]);
 
         // Execute ALL surviving GPU-culled instances in ONE call (already preprocessed above!).

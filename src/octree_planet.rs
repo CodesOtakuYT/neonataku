@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::gltf_loader::LoadedScene;
 use crate::mesh::{MaterialGpu, OrbitSeed, SceneGeometry, Vertex, generate_uv_sphere};
 use crate::texture::{MipMode, TextureSource, build_mip_chain, solid_texture_1x1};
-use crate::vulkan::{SHADER_SLOT_FOLIAGE, SHADER_SLOT_OPENPBR};
+use crate::vulkan::{SHADER_SLOT_CLOUD, SHADER_SLOT_FOLIAGE, SHADER_SLOT_OPENPBR};
 
 /// KSP-scale planet: ~12,000 world units (12 km) diameter, 6,000-unit sea-level radius!
 pub const OCTREE_PLANET_RADIUS: f32 = 6_000.0;
@@ -915,6 +915,17 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
     }
 
     // (Ocean is now generated per adaptive quadtree leaf above — zero chord sag!)
+
+    // Swirling Orbital Cloud Shell at OCTREE_PLANET_RADIUS + 380.0 (DGC Slot 6!)
+    let (cloud_v, cloud_i) = generate_uv_sphere(OCTREE_PLANET_RADIUS + 380.0, 96, 64);
+    let cloud_asset = geometry.assets.len() as u32;
+    geometry.append_mesh(&cloud_v, &cloud_i);
+    seeds.push(OrbitSeed {
+        orbit_params: [0.0, 0.0, 0.0, 0.0],
+        transform_params: [0.0, 1.0, 0.0, 0.0],
+        tint_roughness: [1.0, 1.0, 1.0, 1.0],
+        material_mesh: [3.0, cloud_asset as f32, 0.0, SHADER_SLOT_CLOUD as f32],
+    });
 
     // Orbiting moon high above the 12km KSP-scale planet
     let (mut moon_v, moon_i) = generate_uv_sphere(650.0, 48, 32);
