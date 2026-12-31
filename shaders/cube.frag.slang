@@ -2429,10 +2429,23 @@ float4 sample_voronoi_notile(Texture2D tex, SamplerState samp, float2 uv)
 
     float2 ddx_uv = ddx(uv);
     float2 ddy_uv = ddy(uv);
-    float4 s1 = tex.SampleGrad(samp, uv + hash22(v1) * 3.7, ddx_uv, ddy_uv);
-    float4 s2 = tex.SampleGrad(samp, uv + hash22(v2) * 3.7, ddx_uv, ddy_uv);
-    float4 s3 = tex.SampleGrad(samp, uv + hash22(v3) * 3.7, ddx_uv, ddy_uv);
-    return s1 * w1 + s2 * w2 + s3 * w3;
+
+    float2 h1 = hash22(v1);
+    float2 h2 = hash22(v2);
+    float2 h3 = hash22(v3);
+
+    float a1 = h1.x * 6.2831853; float c1 = cos(a1); float s1 = sin(a1);
+    float a2 = h2.x * 6.2831853; float c2 = cos(a2); float s2 = sin(a2);
+    float a3 = h3.x * 6.2831853; float c3 = cos(a3); float s3 = sin(a3);
+
+    float2 uv1 = float2(c1 * uv.x - s1 * uv.y, s1 * uv.x + c1 * uv.y) + h1 * 3.7;
+    float2 uv2 = float2(c2 * uv.x - s2 * uv.y, s2 * uv.x + c2 * uv.y) + h2 * 3.7;
+    float2 uv3 = float2(c3 * uv.x - s3 * uv.y, s3 * uv.x + c3 * uv.y) + h3 * 3.7;
+
+    float4 s1_t = tex.SampleGrad(samp, uv1, float2(c1 * ddx_uv.x - s1 * ddx_uv.y, s1 * ddx_uv.x + c1 * ddx_uv.y), float2(c1 * ddy_uv.x - s1 * ddy_uv.y, s1 * ddy_uv.x + c1 * ddy_uv.y));
+    float4 s2_t = tex.SampleGrad(samp, uv2, float2(c2 * ddx_uv.x - s2 * ddx_uv.y, s2 * ddx_uv.x + c2 * ddx_uv.y), float2(c2 * ddy_uv.x - s2 * ddy_uv.y, s2 * ddy_uv.x + c2 * ddy_uv.y));
+    float4 s3_t = tex.SampleGrad(samp, uv3, float2(c3 * ddx_uv.x - s3 * ddx_uv.y, s3 * ddx_uv.x + c3 * ddx_uv.y), float2(c3 * ddy_uv.x - s3 * ddy_uv.y, s3 * ddy_uv.x + c3 * ddy_uv.y));
+    return s1_t * w1 + s2_t * w2 + s3_t * w3;
 }
 
 // Tri-planar world-space stochastic sampling, skipping negligible axes (w < 0.05) for 2-3x speedup
@@ -2543,15 +2556,15 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
         float3 grass_alb = sample_triplanar_notile(*grassAlbTex, *linearSamp, tp_pos * 1.15, N_geom).rgb;
         float3 grass_nor = sample_triplanar_notile(*grassNorTex, *linearSamp, tp_pos * 1.15, N_geom).rgb * 2.0 - 1.0;
 
-        // Height-based contrast blend driven by radial slope & biome greenness
+        // Height-based contrast blend driven by radial slope & biome greenness (noise-perturbed to eliminate vertex sawtooth!)
         float3 radial_up = normalize(vd.positionWorld);
         float up_slope = saturate(dot(N_geom, radial_up));
         float is_green = saturate((vd.color.g - max(vd.color.r, vd.color.b)) * 4.5);
         float h_rock = dot(rock_alb, float3(0.3, 0.59, 0.11));
         float h_grass = dot(grass_alb, float3(0.3, 0.59, 0.11));
-        float grass_w = smoothstep(0.58, 0.84, up_slope) * is_green;
-        // Height-based micro-crevice mask: rock pokes through grass along high rock ridges!
-        float hb = saturate((grass_w + (h_grass - h_rock) * 0.45 - 0.35) * 3.5);
+        float grass_w = smoothstep(0.55, 0.82, up_slope) * is_green;
+        // Organic height-based blend: rock pokes through grass along high rock ridges with zero vertex-edge sawtooth
+        float hb = saturate((grass_w + (h_grass - h_rock) * 0.85 - 0.30) * 2.8);
 
         float3 splat_alb = lerp(rock_alb, grass_alb, hb);
         float3 splat_nor = normalize(lerp(rock_nor, grass_nor, hb));

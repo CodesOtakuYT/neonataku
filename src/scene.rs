@@ -170,8 +170,16 @@ pub fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
 
 pub fn load_scene(gltf_path: Option<&Path>) -> Result<LoadedScene, String> {
     if gltf_path == Some(Path::new("builtin:octree-planet")) {
+        let dist = std::env::var("NEONATAKU_CAM_ALT")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|alt| crate::octree_planet::OCTREE_PLANET_RADIUS + alt)
+            .unwrap_or(11_200.0);
+        let d = crate::math::vec3_norm([0.39, 0.33, 0.86]);
         return Ok(crate::octree_planet::build_octree_planet_scene([
-            4_300.0, 3_650.0, 9_500.0,
+            d[0] * dist,
+            d[1] * dist,
+            d[2] * dist,
         ]));
     }
     if gltf_path == Some(Path::new("builtin:smooth-voxel")) {

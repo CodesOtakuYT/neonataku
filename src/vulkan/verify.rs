@@ -239,6 +239,12 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         camera.position = [-0.55, 0.15, 0.0];
         camera.yaw = std::f32::consts::FRAC_PI_2;
         camera.pitch = 0.08;
+    } else if let Ok(alt_str) = std::env::var("NEONATAKU_CAM_ALT")
+        && let Ok(alt) = alt_str.parse::<f32>()
+    {
+        // Position camera at `OCTREE_PLANET_RADIUS + alt` looking down at the terrain at a 35-degree angle
+        camera.set_initial_distance(crate::octree_planet::OCTREE_PLANET_RADIUS + alt);
+        camera.pitch += 0.32;
     } else {
         camera.set_initial_distance(scene.camera_distance);
     }

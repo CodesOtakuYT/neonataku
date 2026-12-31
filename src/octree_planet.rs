@@ -600,15 +600,16 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         });
     }
 
-    // Procedural 3D Scatter (Pine Trees + Jagged Boulders) on near-camera leaves (depth >= 4)
-    let mut scatter_v = Vec::new();
-    let mut scatter_i = Vec::new();
+    // Procedural 3D Scatter: Pine Trees (mat 2) + Textured Tri-Planar Granite Boulders (mat 0)
+    let mut tree_v = Vec::new();
+    let mut tree_i = Vec::new();
+    let mut rock_v = Vec::new();
+    let mut rock_i = Vec::new();
     for leaf in &leaves {
         if leaf.depth < 4 {
             continue;
         }
-        // Natural sparse forest groves & scattered boulders (3x3 candidates, high threshold)
-        let samples = 3usize;
+        let samples = 4usize;
         let step = leaf.size / samples as f32;
         for sy in 0..samples {
             for sx in 0..samples {
@@ -617,7 +618,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                     (leaf.iy as i32) * 37 + sy as i32,
                     (leaf.face as i32) * 101 + leaf.depth as i32,
                 );
-                if h0 < 0.74 {
+                if h0 < 0.64 {
                     continue;
                 }
                 let jx = hash3(sx as i32 * 13 + leaf.ix as i32, sy as i32 * 7, leaf.face as i32);
@@ -626,38 +627,50 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                 let v = leaf.v0 + (sy as f32 + 0.15 + jy * 0.70) * step;
                 let dir = cube_to_sphere(leaf.face, u, v);
                 let alt = eval_elevation(dir[0], dir[1], dir[2]);
-                if alt < 20.0 {
+                if alt < 18.0 {
                     continue; // underwater / beach
                 }
                 let r = OCTREE_PLANET_RADIUS + alt;
                 let pos = [dir[0] * r, dir[1] * r, dir[2] * r];
                 let lat = dir[1].abs();
                 let moisture = value_noise_3d(dir[0] * 4.2 + 7.1, dir[1] * 4.2 - 3.3, dir[2] * 4.2 + 1.9);
+                let grove = value_noise_3d(dir[0] * 18.0 + 2.3, dir[1] * 18.0 - 1.1, dir[2] * 18.0 + 5.7);
 
                 let base_scale = if leaf.depth >= 9 {
-                    1.1 + jx * 1.1
+                    1.4 + jx * 1.3
                 } else if leaf.depth >= 6 {
-                    3.0 + jx * 2.5
+                    3.8 + jx * 2.8
                 } else {
-                    6.5 + jx * 4.5
+                    8.0 + jx * 4.5
                 };
 
-                if alt < 330.0 && lat < 0.72 && moisture > 0.42 && h0 > 0.80 {
-                    append_pine_tree(&mut scatter_v, &mut scatter_i, pos, dir, base_scale, jx);
-                } else {
-                    append_boulder(&mut scatter_v, &mut scatter_i, pos, dir, base_scale * 0.65, jx);
+                if alt < 340.0 && lat < 0.72 && moisture > 0.32 && grove > 0.44 {
+                    append_pine_tree(&mut tree_v, &mut tree_i, pos, dir, base_scale, jx);
+                } else if h0 > 0.78 {
+                    append_boulder(&mut rock_v, &mut rock_i, pos, dir, base_scale * 0.70, jx);
                 }
             }
         }
     }
-    if !scatter_i.is_empty() {
-        let scatter_asset = geometry.assets.len() as u32;
-        geometry.append_mesh(&scatter_v, &scatter_i);
+    if !tree_i.is_empty() {
+        let tree_asset = geometry.assets.len() as u32;
+        geometry.append_mesh(&tree_v, &tree_i);
         seeds.push(OrbitSeed {
             orbit_params: [0.0, 0.0, 0.0, 0.0],
             transform_params: [0.0, 1.0, 0.0, 0.0],
             tint_roughness: [1.0, 1.0, 1.0, 1.0],
-            material_mesh: [2.0, scatter_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+            material_mesh: [2.0, tree_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+        });
+    }
+    if !rock_i.is_empty() {
+        let rock_asset = geometry.assets.len() as u32;
+        geometry.append_mesh(&rock_v, &rock_i);
+        seeds.push(OrbitSeed {
+            orbit_params: [0.0, 0.0, 0.0, 0.0],
+            transform_params: [0.0, 1.0, 0.0, 0.0],
+            tint_roughness: [1.0, 1.0, 1.0, 1.0],
+            // Material 0 = real 1K Poly Haven tri-planar rock PBR!
+            material_mesh: [0.0, rock_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
         });
     }
 
