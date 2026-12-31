@@ -4,6 +4,7 @@ mod dgc;
 mod gpu_types;
 mod memory;
 mod raytracing;
+mod render_graph;
 mod retire;
 mod shaders;
 mod swapchain;
@@ -43,6 +44,7 @@ use self::memory::{
 use self::raytracing::{
     RayTracingState, build_scene_acceleration_structures, destroy_ray_tracing_state,
 };
+use self::render_graph::{Access, RenderGraph};
 use self::retire::RetireQueue;
 use self::shaders::{SceneShaders, create_or_load_scene_shaders, destroy_scene_shaders};
 use self::swapchain::{
@@ -1466,108 +1468,88 @@ unsafe fn record_gpu_driven_scene(
         layer_count: 1,
     };
 
+    let mut graph = RenderGraph::new(device, obs, cmd);
+
     // --- Pass 1: GPU Compute Frustum Culling -> Device-Local DGC Command Stream + Draw Count ---
-    obs.cmd_begin_label(cmd, c"GPU Compute Frustum Cull", [0.95, 0.52, 0.18, 1.0]);
     unsafe {
         device.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::TOP_OF_PIPE, timestamp_pool, 0);
 
-        // Zero this frame slot's GPU-written sequence_count_address on device.
-        device.cmd_fill_buffer(cmd, dgc_state.draw_count.buffer, draw_count_offset, 4, 0);
-
-        let fill_barrier = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
-        device.cmd_pipeline_barrier2(
-            cmd,
-            &vk::DependencyInfo::default().memory_barriers(&fill_barrier),
+        graph.add_pass(
+            c"Zero DGC Draw Count",
+            [0.60, 0.60, 0.60, 1.0],
+            Access::TransferWrite,
+            |c| device.cmd_fill_buffer(c, dgc_state.draw_count.buffer, draw_count_offset, 4, 0),
         );
 
-        shader_object.cmd_bind_shaders(cmd, &[vk::ShaderStageFlags::COMPUTE], &[shaders.cull]);
-        let cull_pc = CullPushConstants {
-            globals_bda,
-            globals_bda_copy: globals_bda,
-        };
-        let push_data_info = vk::PushDataInfoEXT::default()
-            .offset(0)
-            .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&cull_pc)));
-        (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_data_info);
-
-        device.cmd_dispatch(cmd, instance_count.div_ceil(32).max(1), 1, 1);
+        graph.add_pass(
+            c"GPU Compute Frustum Cull",
+            [0.95, 0.52, 0.18, 1.0],
+            Access::ComputeReadWrite,
+            |c| {
+                shader_object.cmd_bind_shaders(c, &[vk::ShaderStageFlags::COMPUTE], &[shaders.cull]);
+                let cull_pc = CullPushConstants {
+                    globals_bda,
+                    globals_bda_copy: globals_bda,
+                };
+                let push_data_info = vk::PushDataInfoEXT::default().offset(0).data(
+                    vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&cull_pc)),
+                );
+                (descriptor_heap.fp().cmd_push_data_ext)(c, &push_data_info);
+                device.cmd_dispatch(c, instance_count.div_ceil(32).max(1), 1, 1);
+            },
+        );
 
         // --- Pass 1b: GPU Clustered Forward+ Light Culling (16x9x24 = 3,456 froxels) ---
         if let Some((cluster_pc, counter_buf)) = cluster_pass {
-            device.cmd_fill_buffer(cmd, counter_buf, 0, 4, 0);
-            let counter_barrier = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(
-                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                )];
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().memory_barriers(&counter_barrier),
+            graph.add_pass(
+                c"Zero Cluster Counter",
+                [0.60, 0.60, 0.60, 1.0],
+                Access::TransferWrite,
+                |c| device.cmd_fill_buffer(c, counter_buf, 0, 4, 0),
             );
-            shader_object.cmd_bind_shaders(
-                cmd,
-                &[vk::ShaderStageFlags::COMPUTE],
-                &[shaders.cluster_cull],
+            graph.add_pass(
+                c"Clustered Forward+ Light Cull",
+                [0.95, 0.80, 0.20, 1.0],
+                Access::ComputeReadWrite,
+                |c| {
+                    shader_object.cmd_bind_shaders(
+                        c,
+                        &[vk::ShaderStageFlags::COMPUTE],
+                        &[shaders.cluster_cull],
+                    );
+                    let cluster_push_info = vk::PushDataInfoEXT::default().offset(0).data(
+                        vk::HostAddressRangeConstEXT::default()
+                            .address(bytemuck::bytes_of(&cluster_pc)),
+                    );
+                    (descriptor_heap.fp().cmd_push_data_ext)(c, &cluster_push_info);
+                    device.cmd_dispatch(c, 54, 1, 1);
+                },
             );
-            let cluster_push_info = vk::PushDataInfoEXT::default()
-                .offset(0)
-                .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&cluster_pc)));
-            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &cluster_push_info);
-            device.cmd_dispatch(cmd, 54, 1, 1);
         }
 
         // --- Pass 1c: 256x256 JONSWAP Spectral FFT Ocean Simulation (3 GPU Compute Passes) ---
         if let Some(mut fft_pc) = ocean_fft_pass {
-            shader_object.cmd_bind_shaders(
-                cmd,
-                &[vk::ShaderStageFlags::COMPUTE],
-                &[shaders.ocean_fft],
-            );
-            let comp_barrier = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
-
-            // Pass 0: JONSWAP h(k,t) + Horizontal 256-pt IFFT (256 rows)
-            fft_pc.pass_idx = 0;
-            let p0 = vk::PushDataInfoEXT::default()
-                .offset(0)
-                .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&fft_pc)));
-            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &p0);
-            device.cmd_dispatch(cmd, 1, 256, 1);
-
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().memory_barriers(&comp_barrier),
-            );
-
-            // Pass 1: Vertical 256-pt IFFT (256 columns) -> Spatial Displacement
-            fft_pc.pass_idx = 1;
-            let p1 = vk::PushDataInfoEXT::default()
-                .offset(0)
-                .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&fft_pc)));
-            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &p1);
-            device.cmd_dispatch(cmd, 256, 1, 1);
-
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().memory_barriers(&comp_barrier),
-            );
-
-            // Pass 2: Spatial Derivatives -> Exact Normals + Jacobian Crest Foam
-            fft_pc.pass_idx = 2;
-            let p2 = vk::PushDataInfoEXT::default()
-                .offset(0)
-                .data(vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&fft_pc)));
-            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &p2);
-            device.cmd_dispatch(cmd, 1, 256, 1);
+            for (pass_idx, name, gx, gy) in [
+                (0u32, c"Ocean FFT Pass 0 (JONSWAP + H-IFFT)", 1u32, 256u32),
+                (1u32, c"Ocean FFT Pass 1 (V-IFFT Disp)", 256u32, 1u32),
+                (2u32, c"Ocean FFT Pass 2 (Normals + Jacobian Foam)", 1u32, 256u32),
+            ] {
+                fft_pc.pass_idx = pass_idx;
+                graph.add_pass(name, [0.15, 0.65, 0.95, 1.0], Access::ComputeReadWrite, |c| {
+                    if pass_idx == 0 {
+                        shader_object.cmd_bind_shaders(
+                            c,
+                            &[vk::ShaderStageFlags::COMPUTE],
+                            &[shaders.ocean_fft],
+                        );
+                    }
+                    let push_info = vk::PushDataInfoEXT::default().offset(0).data(
+                        vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&fft_pc)),
+                    );
+                    (descriptor_heap.fp().cmd_push_data_ext)(c, &push_info);
+                    device.cmd_dispatch(c, gx, gy, 1);
+                });
+            }
         }
 
         device.cmd_write_timestamp2(
@@ -1577,7 +1559,6 @@ unsafe fn record_gpu_driven_scene(
             1,
         );
     }
-    obs.cmd_end_label(cmd);
 
     // --- Pass 2: Explicit DGC Preprocessing (outside render pass) + Single-Call Mesh-Shader Pass ---
     obs.cmd_begin_label(cmd, c"DGC Explicit Preprocess + Render", [0.22, 0.72, 1.0, 1.0]);
