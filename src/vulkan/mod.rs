@@ -869,7 +869,11 @@ impl VulkanRenderer {
             // Smoothly scale flight speed from ~2,400 u/s in orbit down to ~2 u/s on the ground!
             self.camera.move_speed = (altitude * 0.45).clamp(2.0, 2_800.0);
 
-            if self.pending_scene_rx.is_none()
+            // In deep space (>14km altitude) when already at coarsest orbital LOD (D2),
+            // quadtree leaves never change — skip pointless rebuilds/BLAS uploads for silky-smooth flight!
+            let already_coarse_orbit = altitude > 14_000.0 && self.scene_name.contains("D2)");
+            if !already_coarse_orbit
+                && self.pending_scene_rx.is_none()
                 && now.duration_since(self.last_octree_rebuild).as_secs_f32() > 0.30
             {
                 let dx = cp[0] - self.octree_focus[0];
