@@ -2722,24 +2722,23 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
             * lerp(1.0, strata, rock_mask * 0.70) * crack_ao * dapple;
         roughness = clamp((splat_rough + (1.0 - vor_edge) * 0.14 * rock_mask) * mat.emissive_roughness.w, 0.20, 0.98);
 
-        // Exact Millimeter-Precision Shoreline Surf Zone (wet glossy sand + lapping white sea-foam waves!)
+        // Organic Shoreline Surf Zone: subtle wet glossy sand + lacy cellular foam right at waterline!
         float alt_m = length(vd.positionWorld) - 6000.0;
-        if (alt_m > -1.5 && alt_m < 6.0 && frag_dist < 1600.0)
+        if (alt_m > -0.5 && alt_m < 3.5 && frag_dist < 1400.0)
         {
             float t_surf = g.camera_pos_time.w;
-            float surf_fade = saturate(1.0 - frag_dist / 1600.0);
-            float wet_t = (1.0 - smoothstep(0.0, 4.5, alt_m)) * surf_fade;
-            // Wet sand darkens and becomes glossy
-            base_color *= lerp(1.0, 0.48, wet_t);
-            roughness = lerp(roughness, 0.10, wet_t * 0.85);
-            // Animated lapping white foam waves washing onto the shoreline
-            float wave_edge = 1.6 + 0.85 * sin(t_surf * 2.1 + warp.x * 4.5) + 0.35 * cos(dom_uv.x * 0.18 + t_surf * 1.4);
-            float foam_band = smoothstep(wave_edge + 0.55, wave_edge - 0.15, alt_m)
-                * smoothstep(-0.35, 0.25, alt_m);
-            float foam_lacing = smoothstep(0.25, 0.78, sin(alt_m * 4.2 - t_surf * 3.0 + warp.y * 6.0) * 0.5 + 0.5);
-            float beach_foam = saturate(foam_band * (0.45 + 0.55 * foam_lacing)) * surf_fade;
-            base_color = lerp(base_color, float3(0.92, 0.96, 0.99), beach_foam * 0.88);
-            roughness = lerp(roughness, 0.65, beach_foam);
+            float surf_fade = saturate(1.0 - frag_dist / 1400.0);
+            float wet_t = (1.0 - smoothstep(0.0, 2.8, alt_m)) * surf_fade;
+            base_color *= lerp(1.0, 0.56, wet_t);
+            roughness = lerp(roughness, 0.14, wet_t * 0.80);
+
+            // Single thin organic foam edge right at alt_m ~ 0..0.9m, broken up by cellular bubbles (vor_edge)
+            float swash = 0.55 + 0.35 * sin(t_surf * 1.6 + warp.x * 3.5 + warp.y * 2.5);
+            float edge_mask = smoothstep(swash + 0.45, swash - 0.20, alt_m) * smoothstep(-0.25, 0.15, alt_m);
+            float lacy = saturate((1.0 - vor_edge) * 1.6 + (1.0 - smoothstep(0.0, 0.35, alt_m)) * 0.75);
+            float beach_foam = saturate(edge_mask * lacy) * surf_fade;
+            base_color = lerp(base_color, float3(0.90, 0.95, 0.98), beach_foam * 0.82);
+            roughness = lerp(roughness, 0.62, beach_foam);
         }
 
         float3 up_ref = (abs(N_geom.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
