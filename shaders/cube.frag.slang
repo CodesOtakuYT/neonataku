@@ -2404,49 +2404,47 @@ float3 voronoi_2d(float2 x)
     return float3(f1, f2 - f1, cell_id);
 }
 
-// Stochastic Voronoi-tiled multi-scale procedural terrain height (zero grid repetition!)
-float terrain_detail_2d(float2 uv)
+// Inigo Quilez seamless Voronoi Texture Bombing (textureNoTile):
+// Smoothly blends overlapping Voronoi cells with SampleGrad so there are ZERO cell seams
+// AND ZERO grid tiling repetition!
+float4 sample_voronoi_notile(Texture2D tex, SamplerState samp, float2 uv)
 {
-    // Macro Voronoi rock plates / terrain strata
-    float3 v_macro = voronoi_2d(uv * 0.22);
-    // Stochastic per-cell rotated/offset micro-Voronoi (Inigo Quilez texture bombing!)
-    float ang = v_macro.z * 6.2831853;
-    float ca = cos(ang), sa = sin(ang);
-    float2 uv_rot = float2(ca * uv.x - sa * uv.y, sa * uv.x + ca * uv.y) + v_macro.z * 13.7;
-    float3 v_micro = voronoi_2d(uv_rot * 1.45);
-    float3 v_fine = voronoi_2d(uv_rot * 4.2 + float2(5.1, 2.7));
+    float2 iuv = floor(uv);
+    float2 fuv = frac(uv);
+    float2 ddx_uv = ddx(uv);
+    float2 ddy_uv = ddy(uv);
 
-    float crack = smoothstep(0.0, 0.14, v_macro.y);
-    float pebble = (1.0 - v_micro.x) * 0.55 + (1.0 - v_fine.x) * 0.25;
-    return crack * 0.45 + pebble * 0.55;
+    float4 accum = float4(0.0, 0.0, 0.0, 0.0);
+    float wsum = 0.0;
+
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            float2 g = float2(float(x), float(y));
+            float2 o = hash22(iuv + g);
+            float2 r = g - fuv + o;
+            float d = dot(r, r);
+            // Smooth radial bell weight across overlapping Voronoi cells -> zero visible seams!
+            float w = exp(-4.0 * d);
+            float2 sample_uv = uv + o * 3.7;
+            accum += w * tex.SampleGrad(samp, sample_uv, ddx_uv, ddy_uv);
+            wsum += w;
+        }
+    }
+    return accum / max(wsum, 1e-5);
 }
 
-// Tri-planar world-space Voronoi height + analytical bump normal (zero UV seams on spheres!)
-float4 sample_triplanar_voronoi(float3 p, float3 n_geom)
+// Tri-planar world-space seamless Voronoi texture bombing (zero UV seams + zero tiling!)
+float4 sample_triplanar_notile(Texture2D tex, SamplerState samp, float3 p, float3 n_geom)
 {
     float3 w = pow(abs(n_geom), 4.0);
     w /= max(w.x + w.y + w.z, 1e-5);
-
-    float hx = terrain_detail_2d(p.yz);
-    float hy = terrain_detail_2d(p.xz);
-    float hz = terrain_detail_2d(p.xy);
-    float h = hx * w.x + hy * w.y + hz * w.z;
-
-    // Finite-difference world-space bump gradient
-    float e = 0.08;
-    float h_dx = terrain_detail_2d(p.yz) * w.x
-               + terrain_detail_2d(p.xz + float2(e, 0.0)) * w.y
-               + terrain_detail_2d(p.xy + float2(e, 0.0)) * w.z;
-    float h_dy = terrain_detail_2d(p.yz + float2(e, 0.0)) * w.x
-               + terrain_detail_2d(p.xz) * w.y
-               + terrain_detail_2d(p.xy + float2(0.0, e)) * w.z;
-    float h_dz = terrain_detail_2d(p.yz + float2(0.0, e)) * w.x
-               + terrain_detail_2d(p.xz + float2(0.0, e)) * w.y
-               + terrain_detail_2d(p.xy) * w.z;
-    float3 grad = float3(h_dx - h, h_dy - h, h_dz - h) / e;
-    // Project gradient onto surface tangent plane
-    grad -= n_geom * dot(grad, n_geom);
-    return float4(grad, h);
+    return sample_voronoi_notile(tex, samp, p.yz) * w.x
+         + sample_voronoi_notile(tex, samp, p.xz) * w.y
+         + sample_voronoi_notile(tex, samp, p.xy) * w.z;
 }
 
 // Animated dual-layer tri-planar ocean wave normal
@@ -2522,14 +2520,23 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
     }
     else if (mat.metallic_coat_normal_ao.z < -0.5)
     {
-        // Procedural tri-planar stochastic Voronoi rock/grass/sand micro-detail + bump normal
-        float4 vor = sample_triplanar_voronoi(vd.positionWorld * 0.55, N_geom);
-        float h = vor.w;
-        float bump_strength = 0.28;
-        mapped_normal = normalize(N_geom - vor.xyz * bump_strength);
-        // Micro-albedo contrast (crevices darker, ridges crisp) + roughness variation
-        base_color *= lerp(0.76, 1.18, saturate(h));
-        roughness = clamp(roughness * lerp(1.12, 0.72, saturate(h)), 0.15, 0.98);
+        // Seamless Tri-Planar Voronoi Texture Bombing on real 1K PBR textures (zero tiling + zero seams!)
+        float3 tp_pos = vd.positionWorld * 0.085;
+        float3 tp_albedo = sample_triplanar_notile(*albedoTex, *linearSamp, tp_pos, N_geom).rgb;
+        float3 tp_mr = sample_triplanar_notile(*mrTex, *linearSamp, tp_pos, N_geom).rgb;
+        float3 tp_nor = sample_triplanar_notile(*normalTex, *linearSamp, tp_pos, N_geom).rgb * 2.0 - 1.0;
+
+        // Blend photographic surface detail with planetary biome color (snow/desert/grass/cliff)
+        float luma = dot(tp_albedo, float3(0.299, 0.587, 0.114));
+        float detail_mod = lerp(0.55, 1.45, saturate(luma * 2.0));
+        base_color = lerp(vd.color * detail_mod, tp_albedo * vd.color * 1.65, 0.55);
+        roughness = clamp(tp_mr.g * mat.emissive_roughness.w, 0.18, 0.98);
+
+        // Perturb world normal using tri-planar tangent-space normal map
+        float3 up_ref = (abs(N_geom.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        float3 T_tp = normalize(cross(up_ref, N_geom));
+        float3 B_tp = cross(N_geom, T_tp);
+        mapped_normal = normalize(T_tp * (tp_nor.x * 0.85) + B_tp * (tp_nor.y * 0.85) + N_geom * max(tp_nor.z, 0.25));
     }
     else
     {

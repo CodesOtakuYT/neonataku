@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::gltf_loader::LoadedScene;
 use crate::mesh::{MaterialGpu, OrbitSeed, SceneGeometry, Vertex, generate_uv_sphere};
-use crate::texture::solid_texture_1x1;
+use crate::texture::{MipMode, TextureSource, build_mip_chain, solid_texture_1x1};
 use crate::vulkan::SHADER_SLOT_OPENPBR;
 
 /// Planetary scale: ~240 world units diameter (120-unit sea-level radius)!
@@ -482,17 +483,12 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         material_mesh: [0.0, moon_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
     });
 
-    let textures = vec![
-        solid_texture_1x1([255, 255, 255, 255], true),
-        solid_texture_1x1([255, 255, 255, 255], false),
-        solid_texture_1x1([128, 128, 255, 255], false),
-        solid_texture_1x1([0, 0, 0, 255], false),
-    ];
+    let textures = load_cached_terrain_textures();
     let materials = vec![
-        // 0: Procedural Tri-Planar Stochastic Voronoi Terrain (normal_scale = -1.0)
+        // 0: Real 1K Poly Haven Rock/Grass PBR with Seamless Tri-Planar Voronoi Bombing (normal_scale = -1.0)
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
-            emissive_roughness: [0.0, 0.0, 0.0, 0.85],
+            emissive_roughness: [0.0, 0.0, 0.0, 0.92],
             metallic_coat_normal_ao: [0.0, 0.0, -1.0, 1.0],
             albedo_tex_idx: 0,
             mr_tex_idx: 1,
@@ -504,10 +500,10 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.08],
             metallic_coat_normal_ao: [0.06, 0.0, -2.0, 1.0],
-            albedo_tex_idx: 0,
-            mr_tex_idx: 1,
-            normal_tex_idx: 2,
-            emissive_ao_packed: 3 | (1 << 16),
+            albedo_tex_idx: 4,
+            mr_tex_idx: 5,
+            normal_tex_idx: 6,
+            emissive_ao_packed: 3 | (5 << 16),
         },
     ];
 
@@ -532,3 +528,48 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         camera_distance: 220.0,
     }
 }
+
+fn load_image_rgba(path: &str, fallback: [u8; 4]) -> (u32, u32, Vec<u8>) {
+    if Path::new(path).is_file()
+        && let Ok(img) = image::open(path)
+    {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        return (w, h, rgba.into_raw());
+    }
+    (1, 1, fallback.to_vec())
+}
+
+fn load_cached_terrain_textures() -> Vec<TextureSource> {
+    static CACHE: std::sync::OnceLock<Vec<(u32, u32, Vec<u8>, bool, MipMode)>> =
+        std::sync::OnceLock::new();
+    let raw = CACHE.get_or_init(|| {
+        let specs = [
+            ("assets/terrain/rock_diff.jpg", true, MipMode::Srgb, [255, 255, 255, 255]),
+            ("assets/terrain/rock_rough.jpg", false, MipMode::Linear, [220, 220, 220, 255]),
+            ("assets/terrain/rock_nor.jpg", false, MipMode::NormalMap, [128, 128, 255, 255]),
+        ];
+        specs
+            .iter()
+            .map(|&(p, srgb, mode, fb)| {
+                let (w, h, rgba) = load_image_rgba(p, fb);
+                (w, h, rgba, srgb, mode)
+            })
+            .collect()
+    });
+
+    let mut out = Vec::with_capacity(7);
+    for (w, h, pixels, srgb, mode) in raw {
+        out.push(TextureSource {
+            tex: build_mip_chain(*w, *h, pixels.clone(), *mode),
+            srgb: *srgb,
+        });
+    }
+    // 3: black emissive, 4: white albedo (ocean), 5: neutral MR (ocean), 6: flat normal (ocean)
+    out.push(solid_texture_1x1([0, 0, 0, 255], false));
+    out.push(solid_texture_1x1([255, 255, 255, 255], true));
+    out.push(solid_texture_1x1([255, 255, 255, 255], false));
+    out.push(solid_texture_1x1([128, 128, 255, 255], false));
+    out
+}
+
