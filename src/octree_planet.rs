@@ -6,12 +6,12 @@ use crate::mesh::{MaterialGpu, OrbitSeed, SceneGeometry, Vertex, generate_uv_sph
 use crate::texture::{MipMode, TextureSource, build_mip_chain, solid_texture_1x1};
 use crate::vulkan::SHADER_SLOT_OPENPBR;
 
-/// Planetary scale: ~240 world units diameter (120-unit sea-level radius)!
-pub const OCTREE_PLANET_RADIUS: f32 = 120.0;
+/// KSP-scale planet: ~12,000 world units (12 km) diameter, 6,000-unit sea-level radius!
+pub const OCTREE_PLANET_RADIUS: f32 = 6_000.0;
 const MIN_DEPTH: u32 = 2;
-const MAX_DEPTH: u32 = 7;
+const MAX_DEPTH: u32 = 12;
 const PATCH_RES: usize = 16; // 16x16 quads (17x17 verts) per adaptive quadtree leaf
-const MAX_LEAVES: usize = 260;
+const MAX_LEAVES: usize = 280;
 
 #[inline]
 fn hash3(x: i32, y: i32, z: i32) -> f32 {
@@ -121,15 +121,15 @@ fn eval_elevation(nx: f32, ny: f32, nz: f32) -> f32 {
     // Exact Minecraft 1.18+ Peaks & Valleys folding curve: carves winding river valleys & sharp ridges
     let pv = 1.0 - (3.0 * weird.abs() - 2.0).abs();
 
-    // 3. Continentalness Spline: ~35% deep oceans & seas, ~65% sweeping continents, plains & highlands
+    // 3. Continentalness Spline (scaled for 6,000-unit KSP planet: ~65% continents, ~35% oceans)
     const CONT_SPLINE: [(f32, f32); 7] = [
-        (-1.00, -14.0),
-        (-0.42, -7.5),
-        (-0.24, -1.6),
-        (-0.14, 1.5),  // Crisp coastline step
-        (0.12, 3.6),   // Broad flat coastal plains
-        (0.42, 7.2),   // Inland plateaus & mesas
-        (1.00, 11.5),
+        (-1.00, -420.0),
+        (-0.42, -220.0),
+        (-0.24, -45.0),
+        (-0.14, 42.0),  // Crisp coastline step
+        (0.12, 110.0),  // Broad flat coastal plains
+        (0.42, 240.0),  // Inland plateaus & mesas
+        (1.00, 380.0),
     ];
     let base_h = eval_spline(&CONT_SPLINE, cont);
 
@@ -143,24 +143,29 @@ fn eval_elevation(nx: f32, ny: f32, nz: f32) -> f32 {
     ];
     let mountain_amp = eval_spline(&EROSION_AMP_SPLINE, erosion);
 
-    // 5. Ridged Multifractal mountain spines masked by continentalness (land only) & erosion
+    // 5. Ridged Multifractal mountain spines + progressive high-frequency crags & gullies!
     let land_mask = smoothstep(((cont + 0.18) / 0.25).clamp(0.0, 1.0));
     let ridges = ridged_fbm3(px * 4.5 - 2.3, py * 4.5 + 4.1, pz * 4.5 - 3.4, 4);
-    let sharp_peaks = ridges.powf(1.85) * 18.0 * mountain_amp * land_mask;
+    let sharp_peaks = ridges.powf(1.85) * 580.0 * mountain_amp * land_mask;
+    // Progressive fine detail octaves (revealed automatically as quadtree subdivides D5 -> D12!)
+    let crags = (ridged_fbm3(px * 32.0 + 1.1, py * 32.0 - 0.7, pz * 32.0 + 2.3, 3) - 0.35)
+        * 55.0
+        * (0.35 + mountain_amp * 0.65)
+        * land_mask;
+    let boulders = (value_noise_3d(nx * 240.0, ny * 240.0, nz * 240.0) - 0.5) * 8.0 * land_mask;
 
     // 6. Winding river canyons carved where PV dips low inland
     let river_carve = if cont > -0.14 && pv < -0.55 {
         let t = ((-0.55 - pv) / 0.45).clamp(0.0, 1.0);
-        -t * t * 5.2
+        -t * t * 160.0
     } else {
         0.0
     };
 
     // 7. Terraced mesa plateaus in select high-erosion, warm inland regions
-    let mut h = base_h + sharp_peaks + pv * 2.2 * mountain_amp * land_mask + river_carve;
+    let mut h = base_h + sharp_peaks + crags + boulders + pv * 65.0 * mountain_amp * land_mask + river_carve;
     if cont > 0.20 && erosion > 0.35 && ny.abs() < 0.45 {
-        // Subtle step-terracing for dramatic mesas/badlands
-        let step_h = 2.6;
+        let step_h = 75.0;
         let terraced = (h / step_h).floor() * step_h
             + smoothstep(((h / step_h).fract() * 2.2).clamp(0.0, 1.0)) * step_h;
         let mesa_w = smoothstep(((erosion - 0.35) / 0.35).clamp(0.0, 1.0));
@@ -212,20 +217,20 @@ fn biome_color(dir: [f32; 3], n: [f32; 3], alt: f32) -> [f32; 4] {
     let rock = [0.26, 0.25, 0.24];
     let snow = [0.94, 0.97, 1.00];
 
-    let mut col = if alt < -0.6 {
+    let mut col = if alt < -18.0 {
         seabed
-    } else if alt < 1.3 {
-        let t = ((alt + 0.6) / 1.9).clamp(0.0, 1.0);
+    } else if alt < 40.0 {
+        let t = ((alt + 18.0) / 58.0).clamp(0.0, 1.0);
         [
             sand[0] * (1.0 - t) + grass[0] * t,
             sand[1] * (1.0 - t) + grass[1] * t,
             sand[2] * (1.0 - t) + grass[2] * t,
         ]
-    } else if lat > 0.74 + (moisture - 0.5) * 0.12 || alt > 13.5 + (detail - 0.5) * 3.0 {
+    } else if lat > 0.74 + (moisture - 0.5) * 0.12 || alt > 420.0 + (detail - 0.5) * 90.0 {
         snow
     } else if moisture < 0.32 && lat < 0.42 {
         // Hot dry regions: golden desert lowlands + terracotta mesas on plateaus
-        let mesa_t = smoothstep(((alt - 4.2) / 3.5).clamp(0.0, 1.0));
+        let mesa_t = smoothstep(((alt - 130.0) / 110.0).clamp(0.0, 1.0));
         [
             sand[0] * (1.0 - mesa_t) + mesa[0] * mesa_t,
             sand[1] * (1.0 - mesa_t) + mesa[1] * mesa_t,
@@ -609,18 +614,18 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         material_mesh: [1.0, ocean_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
     });
 
-    // Orbiting moon high above the 240-unit planet
-    let (mut moon_v, moon_i) = generate_uv_sphere(16.0, 48, 32);
+    // Orbiting moon high above the 12km KSP-scale planet
+    let (mut moon_v, moon_i) = generate_uv_sphere(650.0, 48, 32);
     for v in &mut moon_v {
-        let n = fbm3(v.position[0] * 0.14, v.position[1] * 0.14, v.position[2] * 0.14, 3);
+        let n = fbm3(v.position[0] * 0.004, v.position[1] * 0.004, v.position[2] * 0.004, 3);
         let c = 0.42 + n * 0.28;
         v.color = [c, c, c * 1.03, 1.0];
     }
     let moon_asset = geometry.assets.len() as u32;
     geometry.append_mesh(&moon_v, &moon_i);
     seeds.push(OrbitSeed {
-        orbit_params: [195.0, 0.08, 0.65, 14.0],
-        transform_params: [20.0, 1.0, 0.14, 0.03],
+        orbit_params: [9_800.0, 0.06, 0.65, 650.0],
+        transform_params: [900.0, 1.0, 0.12, 0.02],
         tint_roughness: [1.0, 1.0, 1.0, 1.0],
         material_mesh: [0.0, moon_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
     });
@@ -667,7 +672,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         seeds,
         default_instances: total_draws,
         preset_counts: [total_draws, total_draws, total_draws, total_draws],
-        camera_distance: 220.0,
+        camera_distance: 11_200.0,
     }
 }
 

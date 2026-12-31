@@ -828,30 +828,34 @@ impl VulkanRenderer {
             let _ = self.apply_loaded_scene(loaded);
         }
 
-        // Live async adaptive Octree Planet re-subdivision in background thread!
-        if self.scene_name.starts_with("Octree Planet")
-            && self.pending_scene_rx.is_none()
-            && now.duration_since(self.last_octree_rebuild).as_secs_f32() > 0.65
-        {
+        // Live async adaptive Octree Planet re-subdivision + altitude-adaptive KSP flight speed!
+        if self.scene_name.starts_with("Octree Planet") {
             let cp = self.camera.position;
-            let dx = cp[0] - self.octree_focus[0];
-            let dy = cp[1] - self.octree_focus[1];
-            let dz = cp[2] - self.octree_focus[2];
-            let moved = (dx * dx + dy * dy + dz * dz).sqrt();
             let cam_r = (cp[0] * cp[0] + cp[1] * cp[1] + cp[2] * cp[2]).sqrt();
             let altitude = (cam_r - crate::octree_planet::OCTREE_PLANET_RADIUS).abs();
-            if moved > (altitude * 0.35).max(10.0) {
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.pending_scene_rx = Some(rx);
-                std::thread::spawn(move || {
-                    let scene = crate::octree_planet::build_octree_planet_scene(cp);
-                    let _ = tx.send(PendingSceneLoad {
-                        scene,
-                        next_idx: None,
-                        cam_focus: Some(cp),
-                        reuse_textures: true,
+            // Smoothly scale flight speed from ~2,400 u/s in orbit down to ~2 u/s on the ground!
+            self.camera.move_speed = (altitude * 0.45).clamp(2.0, 2_800.0);
+
+            if self.pending_scene_rx.is_none()
+                && now.duration_since(self.last_octree_rebuild).as_secs_f32() > 0.30
+            {
+                let dx = cp[0] - self.octree_focus[0];
+                let dy = cp[1] - self.octree_focus[1];
+                let dz = cp[2] - self.octree_focus[2];
+                let moved = (dx * dx + dy * dy + dz * dz).sqrt();
+                if moved > (altitude * 0.22).max(1.5) {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.pending_scene_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let scene = crate::octree_planet::build_octree_planet_scene(cp);
+                        let _ = tx.send(PendingSceneLoad {
+                            scene,
+                            next_idx: None,
+                            cam_focus: Some(cp),
+                            reuse_textures: true,
+                        });
                     });
-                });
+                }
             }
         }
 

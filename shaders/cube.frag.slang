@@ -2515,13 +2515,18 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
     float3 mapped_normal = N_geom;
     if (mat.metallic_coat_normal_ao.z < -1.5)
     {
-        // Procedural animated tri-planar Voronoi ocean ripples
-        mapped_normal = sample_ocean_normal(vd.positionWorld, N_geom, g.camera_pos_time.w);
+        // Procedural animated tri-planar Voronoi ocean ripples (fades smoothly from orbit -> crisp up close!)
+        float ocean_dist = length(g.camera_pos_time.xyz - vd.positionWorld);
+        float ripple_fade = saturate(900.0 / max(ocean_dist, 1.0));
+        float3 wave_n = sample_ocean_normal(vd.positionWorld * 0.08, N_geom, g.camera_pos_time.w);
+        mapped_normal = normalize(lerp(N_geom, wave_n, ripple_fade));
     }
     else if (mat.metallic_coat_normal_ao.z < -0.5)
     {
-        // Seamless Tri-Planar Voronoi Texture Bombing on real 1K PBR textures (zero tiling + zero seams!)
-        float3 tp_pos = vd.positionWorld * 0.085;
+        // Distance-adaptive Tri-Planar Hex-Tile Texture Bombing (crisp from 12km orbit down to 1m ground!)
+        float frag_dist = length(g.camera_pos_time.xyz - vd.positionWorld);
+        float tp_scale = (frag_dist > 400.0) ? 0.0028 : ((frag_dist > 40.0) ? 0.025 : 0.14);
+        float3 tp_pos = vd.positionWorld * tp_scale;
         float3 tp_albedo = sample_triplanar_notile(*albedoTex, *linearSamp, tp_pos, N_geom).rgb;
         float3 tp_mr = sample_triplanar_notile(*mrTex, *linearSamp, tp_pos, N_geom).rgb;
         float3 tp_nor = sample_triplanar_notile(*normalTex, *linearSamp, tp_pos, N_geom).rgb * 2.0 - 1.0;

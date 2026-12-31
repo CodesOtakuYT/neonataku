@@ -171,7 +171,7 @@ pub fn generate_galaxy_seeds(count: usize) -> Vec<OrbitSeed> {
 pub fn load_scene(gltf_path: Option<&Path>) -> Result<LoadedScene, String> {
     if gltf_path == Some(Path::new("builtin:octree-planet")) {
         return Ok(crate::octree_planet::build_octree_planet_scene([
-            86.0, 73.0, 189.0,
+            4_300.0, 3_650.0, 9_500.0,
         ]));
     }
     if gltf_path == Some(Path::new("builtin:smooth-voxel")) {
