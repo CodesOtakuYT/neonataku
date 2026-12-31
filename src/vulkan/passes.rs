@@ -2,11 +2,14 @@
 use jay_ash::{Device, ext, vk};
 use crate::observability::GpuObservability;
 use super::memory::DescriptorHeaps;
+use super::descriptor_heap::HiZDescriptors;
 use super::dgc::DgcState;
 use super::gpu_types::{
     CloudPushConstants, ClusterPushConstants, CullPushConstants, DgcMeshDrawCommand,
-    MAX_POINT_LIGHTS, OceanFftPushConstants, PointLightGpu, SkyPushConstants, UiPushConstants,
+    HiZPushConstants, MAX_POINT_LIGHTS, OceanFftPushConstants, PointLightGpu, SkyPushConstants,
+    UiPushConstants,
 };
+use super::hiz::HiZPyramid;
 use super::render_graph::{Access, RenderGraph};
 use super::shaders::SceneShaders;
 use super::swapchain::DepthTarget;
@@ -40,6 +43,7 @@ pub(super) unsafe fn record_gpu_driven_scene(
     ui_pass: Option<(u64, u32)>,
     cluster_pass: Option<(ClusterPushConstants, vk::Buffer)>,
     ocean_fft_pass: Option<OceanFftPushConstants>,
+    hiz_pass: Option<(&HiZPyramid, HiZDescriptors)>,
 ) {
     let color_range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -472,6 +476,103 @@ pub(super) unsafe fn record_gpu_driven_scene(
         }
 
         device.cmd_end_rendering(cmd);
+
+        // Reverse-Z Hi-Z Occlusion Pyramid Downsample (depth -> mip 0 -> ... -> mip N-1)
+        if let Some((hiz, hiz_desc)) = hiz_pass {
+            obs.cmd_begin_label(cmd, c"Pass: Hi-Z Depth Pyramid", [0.45, 0.35, 0.90, 1.0]);
+            let depth_to_read = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL)
+                .image(depth.image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                        .level_count(1)
+                        .layer_count(1),
+                )];
+            let hiz_to_general = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .image(hiz.image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(hiz.mip_levels)
+                        .layer_count(1),
+                )];
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&depth_to_read),
+            );
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&hiz_to_general),
+            );
+
+            shader_object.cmd_bind_shaders(cmd, &[vk::ShaderStageFlags::COMPUTE], &[shaders.hiz]);
+
+            let mut src_w = extent.width;
+            let mut src_h = extent.height;
+            let mut dst_w = hiz.width;
+            let mut dst_h = hiz.height;
+            let mips = hiz.mip_levels.min(14);
+            for mip in 0..mips {
+                let pc = HiZPushConstants {
+                    src_tex_idx: if mip == 0 {
+                        hiz_desc.depth_sampled_idx
+                    } else {
+                        hiz_desc.mip_sampled_base + (mip - 1)
+                    },
+                    dst_img_idx: hiz_desc.mip_storage_base + mip,
+                    src_width: src_w,
+                    src_height: src_h,
+                    dst_width: dst_w,
+                    dst_height: dst_h,
+                    sampler_idx: heaps.sampler_desc_idx,
+                    _pad0: 0,
+                };
+                let pc_bytes: &[u8] = bytemuck::bytes_of(&pc);
+                let push_info = vk::PushDataInfoEXT::default()
+                    .offset(0)
+                    .data(vk::HostAddressRangeConstEXT::default().address(pc_bytes));
+                (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_info);
+                device.cmd_dispatch(cmd, dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+
+                let mip_bar = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(hiz.image)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_mip_level(mip)
+                            .level_count(1)
+                            .layer_count(1),
+                    )];
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&mip_bar),
+                );
+
+                src_w = dst_w;
+                src_h = dst_h;
+                dst_w = (dst_w / 2).max(1);
+                dst_h = (dst_h / 2).max(1);
+            }
+            obs.cmd_end_label(cmd);
+        }
 
         device.cmd_write_timestamp2(
             cmd,

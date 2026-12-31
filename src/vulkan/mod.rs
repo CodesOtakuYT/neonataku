@@ -31,7 +31,8 @@ use crate::observability::{FrameTelemetry, GpuObservability, qpc_frequency, qpc_
 use crate::scene::{discover_scene_catalog, load_scene, render_mode_name};
 use crate::ui::{HudSnapshot, MAX_UI_QUADS, UiQuad, UiSystem};
 
-use self::descriptor_heap::GlobalDescriptorHeaps;
+use self::descriptor_heap::{GlobalDescriptorHeaps, HiZDescriptors};
+use self::hiz::HiZPyramid;
 use self::device::{
     Vulkan14DeviceFn, create_instance, create_logical_device, create_surface, pick_physical_device,
 };
@@ -160,6 +161,8 @@ pub struct VulkanRenderer {
     present_id_counter: u64,
 
     depth: DepthTarget,
+    hiz: HiZPyramid,
+    hiz_desc: HiZDescriptors,
     texture_arena: DeviceTextureArena,
     rt_state: RayTracingState,
     global_heaps: GlobalDescriptorHeaps,
@@ -407,6 +410,9 @@ impl VulkanRenderer {
             "Neonataku Vulkan 1.4 GPU-Driven Engine initialized [1/2/3/4=Presets | Drag=Orbit | Scroll=Zoom | M=Mode | Space=Pause | V=Sync]"
         );
 
+        let hiz = HiZPyramid::create(&instance, gpu.physical_device, &device, swapchain.extent)?;
+        let hiz_desc = global_heaps.write_hiz_descriptors(&descriptor_heap, depth.image, &hiz)?;
+
         Ok(Self {
             _entry: entry,
             instance,
@@ -446,6 +452,8 @@ impl VulkanRenderer {
             pending_dynamic_present_mode: None,
             present_id_counter: 0,
             depth,
+            hiz,
+            hiz_desc,
             texture_arena,
             rt_state,
             global_heaps,
@@ -1120,6 +1128,7 @@ impl VulkanRenderer {
                 } else {
                     None
                 },
+                Some((&self.hiz, self.hiz_desc)),
             );
 
             self.device
@@ -1389,7 +1398,13 @@ impl VulkanRenderer {
         self.obs
             .set_object_name(new_depth.image, c"Reverse-Z Depth Image (D32_SFLOAT, Dedicated)");
 
+        let new_hiz =
+            HiZPyramid::create(&self.instance, self.physical_device, &self.device, new_swapchain.extent)?;
+        let new_hiz_desc =
+            self.global_heaps
+                .write_hiz_descriptors(&self.descriptor_heap, new_depth.image, &new_hiz)?;
         unsafe {
+            self.hiz.destroy(&self.device);
             destroy_depth_target(&self.device, &self.depth);
 
             for slot in &mut self.frames {
@@ -1404,6 +1419,8 @@ impl VulkanRenderer {
         );
         self.swapchain = new_swapchain;
         self.depth = new_depth;
+        self.hiz = new_hiz;
+        self.hiz_desc = new_hiz_desc;
         self.present_id_counter = 0;
         self.pending_dynamic_present_mode = None;
         Ok(())
@@ -1431,6 +1448,7 @@ impl Drop for VulkanRenderer {
             self.global_heaps.destroy(&self.device, &self.v14_fn);
             destroy_ray_tracing_state(&self.device, &self.rt_state);
             destroy_texture_arena(&self.device, &self.texture_arena);
+            self.hiz.destroy(&self.device);
             destroy_depth_target(&self.device, &self.depth);
 
             for view in self.swapchain.views.iter().flatten() {

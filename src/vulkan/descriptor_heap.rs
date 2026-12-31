@@ -345,3 +345,122 @@ impl GlobalDescriptorHeaps {
         }
     }
 }
+
+/// Reserved high-slot descriptor indices inside `GlobalDescriptorHeaps` for Reverse-Z Hi-Z.
+#[derive(Clone, Copy)]
+pub(super) struct HiZDescriptors {
+    pub(super) depth_sampled_idx: u32,
+    pub(super) hiz_full_sampled_idx: u32,
+    pub(super) mip_sampled_base: u32,
+    pub(super) mip_storage_base: u32,
+}
+
+impl GlobalDescriptorHeaps {
+    /// Writes `SAMPLED_IMAGE` + `STORAGE_IMAGE` descriptors for the depth target and `HiZPyramid`
+    /// into fixed high slots (`476..508`), never colliding with scene textures (`0..256`).
+    pub(super) fn write_hiz_descriptors(
+        &self,
+        descriptor_heap: &ext::descriptor_heap::Device,
+        depth_image: vk::Image,
+        hiz: &super::hiz::HiZPyramid,
+    ) -> Result<HiZDescriptors, String> {
+        const MIP_SAMPLED_BASE: u32 = 476;
+        const DEPTH_SAMPLED_IDX: u32 = 490;
+        const HIZ_FULL_SAMPLED_IDX: u32 = 491;
+        const MIP_STORAGE_BASE: u32 = 492;
+
+        let write_img = |slot: u32,
+                         desc_ty: vk::DescriptorType,
+                         image: vk::Image,
+                         format: vk::Format,
+                         aspect: vk::ImageAspectFlags,
+                         base_mip: u32,
+                         level_count: u32,
+                         layout: vk::ImageLayout|
+         -> Result<(), String> {
+            let sub = vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect)
+                .base_mip_level(base_mip)
+                .level_count(level_count)
+                .base_array_layer(0)
+                .layer_count(1);
+            let view_ci = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(sub);
+            let img_info = vk::ImageDescriptorInfoEXT::default()
+                .view(&view_ci)
+                .layout(layout);
+            let res_info = vk::ResourceDescriptorInfoEXT::default()
+                .ty(desc_ty)
+                .data(vk::ResourceDescriptorDataEXT { p_image: &img_info });
+            let dst_ptr = unsafe { self.res_mapped.add((slot as u64 * self.img_stride) as usize) };
+            let dst_slice = unsafe {
+                std::slice::from_raw_parts_mut(dst_ptr, self.img_desc_size as usize)
+            };
+            let host_dst = vk::HostAddressRangeEXT::default().address(dst_slice);
+            unsafe {
+                (descriptor_heap.fp().write_resource_descriptors_ext)(
+                    descriptor_heap.device(),
+                    1,
+                    &res_info,
+                    &host_dst,
+                )
+            }
+            .result()
+            .map_err(|e| format!("write_resource_descriptors_ext(HiZ slot {slot}) failed: {e:?}"))
+        };
+
+        write_img(
+            DEPTH_SAMPLED_IDX,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            depth_image,
+            vk::Format::D32_SFLOAT,
+            vk::ImageAspectFlags::DEPTH,
+            0,
+            1,
+            vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
+        )?;
+        write_img(
+            HIZ_FULL_SAMPLED_IDX,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            hiz.image,
+            vk::Format::R32_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            hiz.mip_levels,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
+        let mips = hiz.mip_levels.min(14);
+        for m in 0..mips {
+            write_img(
+                MIP_SAMPLED_BASE + m,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                hiz.image,
+                vk::Format::R32_SFLOAT,
+                vk::ImageAspectFlags::COLOR,
+                m,
+                1,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )?;
+            write_img(
+                MIP_STORAGE_BASE + m,
+                vk::DescriptorType::STORAGE_IMAGE,
+                hiz.image,
+                vk::Format::R32_SFLOAT,
+                vk::ImageAspectFlags::COLOR,
+                m,
+                1,
+                vk::ImageLayout::GENERAL,
+            )?;
+        }
+
+        Ok(HiZDescriptors {
+            depth_sampled_idx: DEPTH_SAMPLED_IDX,
+            hiz_full_sampled_idx: HIZ_FULL_SAMPLED_IDX,
+            mip_sampled_base: MIP_SAMPLED_BASE,
+            mip_storage_base: MIP_STORAGE_BASE,
+        })
+    }
+}

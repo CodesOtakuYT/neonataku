@@ -154,6 +154,19 @@ pub(super) struct CloudPushConstants {
     pub(super) cloud_params: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct HiZPushConstants {
+    pub(super) src_tex_idx: u32,
+    pub(super) dst_img_idx: u32,
+    pub(super) src_width: u32,
+    pub(super) src_height: u32,
+    pub(super) dst_width: u32,
+    pub(super) dst_height: u32,
+    pub(super) sampler_idx: u32,
+    pub(super) _pad0: u32,
+}
+
 // Compile-time layout guarantees matching Slang `-fvk-use-scalar-layout` byte-for-byte.
 const _: () = assert!(mem::size_of::<Vertex>() == 80);
 const _: () = assert!(mem::size_of::<Meshlet>() == 64);
