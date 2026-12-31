@@ -614,13 +614,18 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
         });
     }
 
-    // GPU-Driven Instanced 3D Scatter: 1 shared Pine Tree asset + 1 shared Granite Boulder asset!
-    // Every prop is a tiny 64-byte OrbitSeed (orbit_params.w = -1.0) frustum-culled, distance-culled,
-    // and smoothly scale-faded on the GPU in cull.comp.slang — zero CPU vertex buffer merging!
+    // GPU-Driven Instanced 3D Scatter:
+    // - Pine Tree LOD0 (full 3D conifer) + LOD1 (4-tri cross-card impostor, GPU-selected in cull.comp.slang!)
+    // - Granite Boulder (tri-planar 1K Poly Haven PBR)
+    // - 3D Grass Tuft (Tier 2 close-range ground clutter)
     let (mut tree_v, mut tree_i) = (Vec::new(), Vec::new());
     append_pine_tree(&mut tree_v, &mut tree_i, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0, 0.0);
     let tree_asset = geometry.assets.len() as u32;
     geometry.append_mesh(&tree_v, &tree_i);
+
+    let (mut imp_v, mut imp_i) = (Vec::new(), Vec::new());
+    append_pine_impostor(&mut imp_v, &mut imp_i);
+    geometry.append_mesh(&imp_v, &imp_i); // tree_asset + 1 = LOD1 cross-card impostor!
 
     let (mut rock_v, mut rock_i) = (Vec::new(), Vec::new());
     append_boulder(&mut rock_v, &mut rock_i, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0, 0.0);
@@ -633,7 +638,8 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
     geometry.append_mesh(&grass_v, &grass_i);
 
     const SCATTER_GRID_RES: i32 = 512; // ~23m physical cell spacing on 6,000-unit planet
-    const SCATTER_RADIUS: f32 = 1_150.0;
+    const SCATTER_RADIUS: f32 = 1_900.0; // Extended horizon for LOD1 pine impostors!
+    const BOULDER_RADIUS: f32 = 1_150.0;
     const SCATTER_RADIUS_SQ: f32 = SCATTER_RADIUS * SCATTER_RADIUS;
     let cell_uv = 2.0 / SCATTER_GRID_RES as f32;
     let mut visited_cells: std::collections::HashSet<(u8, i32, i32)> =
@@ -669,10 +675,16 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                     continue;
                 }
 
-                let jx = hash3(gx * 13 + 3, gy * 7 + 19, (leaf.face as i32) * 17);
-                let jy = hash3(gx * 5 + 23, gy * 19 + 11, (leaf.face as i32) * 29 + 9);
-                let u = -1.0 + (gx as f32 + 0.15 + jx * 0.70) * cell_uv;
-                let v = -1.0 + (gy as f32 + 0.15 + jy * 0.70) * cell_uv;
+                // 2D R2 Golden-Ratio Blue-Noise sub-cell offset with 0.18..0.82 Poisson-like margin
+                // (prevents overlapping trunks across cell borders and eliminates grid regularity)
+                let idx_f = ((gx as u32).wrapping_mul(73_856_093)
+                    ^ (gy as u32).wrapping_mul(19_349_663)
+                    ^ (leaf.face as u32).wrapping_mul(83_492_791))
+                    as f32;
+                let jx = (0.5 + 0.754_877_7 * idx_f).fract();
+                let jy = (0.5 + 0.569_840_3 * idx_f).fract();
+                let u = -1.0 + (gx as f32 + 0.18 + jx * 0.64) * cell_uv;
+                let v = -1.0 + (gy as f32 + 0.18 + jy * 0.64) * cell_uv;
                 let dir = cube_to_sphere(leaf.face, u, v);
 
                 let approx_p = [
@@ -715,13 +727,14 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
                         orbit_params: [pos[0], pos[1], pos[2], -1.0],
                         transform_params: [yaw, tree_scale, SCATTER_RADIUS, 0.0],
                         tint_roughness: [tint, tint, tint, 1.0],
-                        material_mesh: [2.0, tree_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
+                        // lod_levels = 1.0 -> GPU automatically switches LOD0 (3D) <-> LOD1 (4-tri impostor)!
+                        material_mesh: [2.0, tree_asset as f32, 1.0, SHADER_SLOT_OPENPBR as f32],
                     });
-                } else if h0 > 0.80 {
+                } else if h0 > 0.80 && (cdx * cdx + cdy * cdy + cdz * cdz) < BOULDER_RADIUS * BOULDER_RADIUS {
                     let rock_scale = 1.8 + jx * 2.2;
                     seeds.push(OrbitSeed {
                         orbit_params: [pos[0], pos[1], pos[2], -1.0],
-                        transform_params: [yaw, rock_scale, SCATTER_RADIUS, 0.0],
+                        transform_params: [yaw, rock_scale, BOULDER_RADIUS, 0.0],
                         tint_roughness: [tint, tint, tint, 1.0],
                         // Material 0 = real 1K Poly Haven tri-planar rock PBR!
                         material_mesh: [0.0, rock_asset as f32, 0.0, SHADER_SLOT_OPENPBR as f32],
@@ -1148,6 +1161,54 @@ fn append_grass_tuft(verts: &mut Vec<Vertex>, indices: &mut Vec<u32>) {
             color: tip_col,
         });
         // Double-sided blade (both windings so blades are visible from all angles)
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 1]);
+    }
+}
+
+/// Ultra-lightweight 4-triangle crossed-card pine impostor (LOD1) matching `append_pine_tree` silhouette.
+fn append_pine_impostor(verts: &mut Vec<Vertex>, indices: &mut Vec<u32>) {
+    let base_col = [0.07, 0.24, 0.09, 1.0];
+    let tip_col = [0.16, 0.40, 0.14, 1.0];
+    let w = 0.68;
+    let y0 = 0.20;
+    let y1 = 2.45;
+    for plane in 0..2 {
+        let (dx, dz) = if plane == 0 { (w, 0.0) } else { (0.0, w) };
+        let (nx, nz) = if plane == 0 { (0.0, 1.0) } else { (1.0, 0.0) };
+        let base = verts.len() as u32;
+        verts.push(Vertex {
+            position: [-dx, y0, -dz],
+            _pad0: 0.0,
+            normal: [nx * 0.4, 0.91, nz * 0.4],
+            _pad1: 0.0,
+            tangent: [1.0, 0.0, 0.0],
+            _pad2: 0.0,
+            uv: [0.0, 0.0],
+            _pad3: [0.0, 0.0],
+            color: base_col,
+        });
+        verts.push(Vertex {
+            position: [dx, y0, dz],
+            _pad0: 0.0,
+            normal: [nx * 0.4, 0.91, nz * 0.4],
+            _pad1: 0.0,
+            tangent: [1.0, 0.0, 0.0],
+            _pad2: 0.0,
+            uv: [1.0, 0.0],
+            _pad3: [0.0, 0.0],
+            color: base_col,
+        });
+        verts.push(Vertex {
+            position: [0.0, y1, 0.0],
+            _pad0: 0.0,
+            normal: [0.0, 1.0, 0.0],
+            _pad1: 0.0,
+            tangent: [1.0, 0.0, 0.0],
+            _pad2: 0.0,
+            uv: [0.5, 1.0],
+            _pad3: [0.0, 0.0],
+            color: tip_col,
+        });
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 1]);
     }
 }
