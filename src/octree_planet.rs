@@ -351,9 +351,21 @@ fn mesh_octree_leaf(node: OctreeNode) -> (Vec<Vertex>, Vec<u32>) {
                     continue;
                 }
 
-                let wx = origin[0] + (x as f32 + sum[0] / crossings) * cell_size;
-                let wy = origin[1] + (y as f32 + sum[1] / crossings) * cell_size;
-                let wz = origin[2] + (z as f32 + sum[2] / crossings) * cell_size;
+                let min_b = [
+                    node.center[0] - node.half_size,
+                    node.center[1] - node.half_size,
+                    node.center[2] - node.half_size,
+                ];
+                let max_b = [
+                    node.center[0] + node.half_size,
+                    node.center[1] + node.half_size,
+                    node.center[2] + node.half_size,
+                ];
+                // Clamp outer halo dual vertices onto the exact octree leaf boundary planes so
+                // adjacent leaves at DIFFERENT octree depths (e.g. D3 <-> D4) meet with ZERO gap!
+                let wx = (origin[0] + (x as f32 + sum[0] / crossings) * cell_size).clamp(min_b[0], max_b[0]);
+                let wy = (origin[1] + (y as f32 + sum[1] / crossings) * cell_size).clamp(min_b[1], max_b[1]);
+                let wz = (origin[2] + (z as f32 + sum[2] / crossings) * cell_size).clamp(min_b[2], max_b[2]);
                 let n = sdf_gradient_normal(wx, wy, wz, cell_size * 0.45);
                 let tangent = if n[1].abs() < 0.9 {
                     let tx = -n[2];
@@ -383,7 +395,7 @@ fn mesh_octree_leaf(node: OctreeNode) -> (Vec<Vertex>, Vec<u32>) {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
 
-    let mut emit_quad = |c0: usize, c1: usize, c2: usize, c3: usize, is_border: bool| {
+    let mut emit_quad = |c0: usize, c1: usize, c2: usize, c3: usize, flip: bool| {
         if let (Some(v0), Some(v1), Some(v2), Some(v3)) =
             (cell_vert[c0], cell_vert[c1], cell_vert[c2], cell_vert[c3])
         {
@@ -392,97 +404,46 @@ fn mesh_octree_leaf(node: OctreeNode) -> (Vec<Vertex>, Vec<u32>) {
             verts.push(v1);
             verts.push(v2);
             verts.push(v3);
-            let e1 = [
-                v1.position[0] - v0.position[0],
-                v1.position[1] - v0.position[1],
-                v1.position[2] - v0.position[2],
-            ];
-            let e2 = [
-                v2.position[0] - v0.position[0],
-                v2.position[1] - v0.position[1],
-                v2.position[2] - v0.position[2],
-            ];
-            let cx = e1[1] * e2[2] - e1[2] * e2[1];
-            let cy = e1[2] * e2[0] - e1[0] * e2[2];
-            let cz = e1[0] * e2[1] - e1[1] * e2[0];
-            let flip = (cx * v0.normal[0] + cy * v0.normal[1] + cz * v0.normal[2]) < 0.0;
             if flip {
                 indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
             } else {
                 indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-
-            // Inward skirt ONLY on leaf border quads to seal octree depth transitions cleanly!
-            if is_border {
-                let skirt_depth = cell_size * 0.9;
-                let drop_inward = |mut v: Vertex| -> Vertex {
-                    let len = (v.position[0] * v.position[0]
-                        + v.position[1] * v.position[1]
-                        + v.position[2] * v.position[2])
-                        .sqrt()
-                        .max(1e-4);
-                    v.position[0] -= (v.position[0] / len) * skirt_depth;
-                    v.position[1] -= (v.position[1] / len) * skirt_depth;
-                    v.position[2] -= (v.position[2] / len) * skirt_depth;
-                    v
-                };
-                let sbase = verts.len() as u32;
-                verts.push(drop_inward(v0));
-                verts.push(drop_inward(v1));
-                verts.push(drop_inward(v2));
-                verts.push(drop_inward(v3));
-                for &(a, b) in &[(0u32, 1u32), (1, 2), (2, 3), (3, 0)] {
-                    indices.extend_from_slice(&[
-                        base + a,
-                        base + b,
-                        sbase + b,
-                        base + a,
-                        sbase + b,
-                        sbase + a,
-                    ]);
-                }
-            }
         }
     };
 
-    // Strict half-open interior [1 ..= LEAF_CELLS] so adjacent same-depth leaves share zero duplicate quads
+    // Emit all sign-change edges spanning [min_b, max_b], connecting to clamped boundary vertices
     let start = 1usize;
     let end = LEAF_CELLS + 1;
-    for z in start..end {
-        for y in start..end {
-            for x in start..end {
+    for z in start..=end {
+        for y in start..=end {
+            for x in start..=end {
                 let v0 = field[gidx(x, y, z)] < 0.0;
-                let is_border = x == start
-                    || x + 1 == end
-                    || y == start
-                    || y + 1 == end
-                    || z == start
-                    || z + 1 == end;
-                if v0 != (field[gidx(x + 1, y, z)] < 0.0) {
+                if x < end && v0 != (field[gidx(x + 1, y, z)] < 0.0) {
                     emit_quad(
                         cidx(x, y - 1, z - 1),
                         cidx(x, y, z - 1),
                         cidx(x, y, z),
                         cidx(x, y - 1, z),
-                        is_border,
+                        !v0,
                     );
                 }
-                if v0 != (field[gidx(x, y + 1, z)] < 0.0) {
+                if y < end && v0 != (field[gidx(x, y + 1, z)] < 0.0) {
                     emit_quad(
                         cidx(x - 1, y, z - 1),
                         cidx(x - 1, y, z),
                         cidx(x, y, z),
                         cidx(x, y, z - 1),
-                        is_border,
+                        !v0,
                     );
                 }
-                if v0 != (field[gidx(x, y, z + 1)] < 0.0) {
+                if z < end && v0 != (field[gidx(x, y, z + 1)] < 0.0) {
                     emit_quad(
                         cidx(x - 1, y - 1, z),
                         cidx(x, y - 1, z),
                         cidx(x, y, z),
                         cidx(x - 1, y, z),
-                        is_border,
+                        !v0,
                     );
                 }
             }
