@@ -111,6 +111,7 @@ pub struct OrbitCamera {
     pub plane_orientation: Quat,
     pub plane_speed: f32,
     pub plane_bank: f32,
+    plane_horizon_up: Vec3,
     mouse_dx_accum: f32,
     mouse_dy_accum: f32,
     key_w: bool,
@@ -136,6 +137,7 @@ impl OrbitCamera {
             plane_orientation: [0.0, 0.0, 0.0, 1.0],
             plane_speed: 95.0,
             plane_bank: 0.0,
+            plane_horizon_up: [0.0, 1.0, 0.0],
             mouse_dx_accum: 0.0,
             mouse_dy_accum: 0.0,
             key_w: false,
@@ -167,6 +169,7 @@ impl OrbitCamera {
             self.plane_orientation = quat_look_at(fwd, up);
             self.plane_speed = 95.0;
             self.plane_bank = 0.0;
+            self.plane_horizon_up = up;
         } else {
             self.level_horizon();
         }
@@ -416,18 +419,14 @@ impl OrbitCamera {
                 let align = quat_from_to(old_up, new_up);
                 fwd = vec3_norm(quat_rotate_vec3(align, fwd));
             }
-            // Smoothly blend camera/jet up vector when near a planet; avoid snapping on planet handoff
-            let cur_up = vec3_norm(quat_rotate_vec3(self.plane_orientation, [0.0, 1.0, 0.0]));
-            let blend_up = if new_body.name == body.name {
-                let k = (dt * 4.0).min(1.0);
-                vec3_norm([
-                    cur_up[0] + (new_up[0] - cur_up[0]) * k,
-                    cur_up[1] + (new_up[1] - cur_up[1]) * k,
-                    cur_up[2] + (new_up[2] - cur_up[2]) * k,
-                ])
-            } else {
-                cur_up
-            };
+            // Smoothly blend unbanked horizon-up toward the nearest planet's radial up (zero bank feedback!)
+            let k = (dt * 2.5).min(1.0);
+            self.plane_horizon_up = vec3_norm([
+                self.plane_horizon_up[0] + (new_up[0] - self.plane_horizon_up[0]) * k,
+                self.plane_horizon_up[1] + (new_up[1] - self.plane_horizon_up[1]) * k,
+                self.plane_horizon_up[2] + (new_up[2] - self.plane_horizon_up[2]) * k,
+            ]);
+            let blend_up = self.plane_horizon_up;
 
             // Build level basis + apply aerodynamic bank roll around forward axis
             let base_q = quat_look_at(fwd, blend_up);
