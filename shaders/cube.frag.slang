@@ -2515,33 +2515,55 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
     float3 mapped_normal = N_geom;
     if (mat.metallic_coat_normal_ao.z < -1.5)
     {
-        // Procedural animated tri-planar Voronoi ocean ripples (fades smoothly from orbit -> crisp up close!)
+        // Physically-based ocean: animated tri-planar ripples + deep-to-turquoise Fresnel reflection
         float ocean_dist = length(g.camera_pos_time.xyz - vd.positionWorld);
-        float ripple_fade = saturate(900.0 / max(ocean_dist, 1.0));
+        float ripple_fade = saturate(1200.0 / max(ocean_dist, 1.0));
         float3 wave_n = sample_ocean_normal(vd.positionWorld * 0.08, N_geom, g.camera_pos_time.w);
         mapped_normal = normalize(lerp(N_geom, wave_n, ripple_fade));
+        float3 v_dir = normalize(g.camera_pos_time.xyz - vd.positionWorld);
+        float fres = pow(1.0 - max(dot(mapped_normal, v_dir), 0.0), 4.0);
+        base_color = lerp(float3(0.015, 0.09, 0.22), float3(0.05, 0.32, 0.48), fres);
+        roughness = lerp(0.06, 0.14, ripple_fade * 0.5);
     }
     else if (mat.metallic_coat_normal_ao.z < -0.5)
     {
-        // Distance-adaptive Tri-Planar Hex-Tile Texture Bombing (crisp from 12km orbit down to 1m ground!)
+        // Height-Blended Multi-Material PBR Splatting (Real 1K Rock + Real 1K Grass via Hex-Tile Bombing!)
         float frag_dist = length(g.camera_pos_time.xyz - vd.positionWorld);
         float tp_scale = (frag_dist > 400.0) ? 0.0028 : ((frag_dist > 40.0) ? 0.025 : 0.14);
         float3 tp_pos = vd.positionWorld * tp_scale;
-        float3 tp_albedo = sample_triplanar_notile(*albedoTex, *linearSamp, tp_pos, N_geom).rgb;
-        float3 tp_mr = sample_triplanar_notile(*mrTex, *linearSamp, tp_pos, N_geom).rgb;
-        float3 tp_nor = sample_triplanar_notile(*normalTex, *linearSamp, tp_pos, N_geom).rgb * 2.0 - 1.0;
 
-        // Blend photographic surface detail with planetary biome color (snow/desert/grass/cliff)
-        float luma = dot(tp_albedo, float3(0.299, 0.587, 0.114));
-        float detail_mod = lerp(0.55, 1.45, saturate(luma * 2.0));
-        base_color = lerp(vd.color * detail_mod, tp_albedo * vd.color * 1.65, 0.55);
-        roughness = clamp(tp_mr.g * mat.emissive_roughness.w, 0.18, 0.98);
+        // Material A: Stratified Cliff Rock (albedo/mr/nor at +0)
+        float3 rock_alb = sample_triplanar_notile(*albedoTex, *linearSamp, tp_pos, N_geom).rgb;
+        float rock_rough = sample_triplanar_notile(*mrTex, *linearSamp, tp_pos, N_geom).g;
+        float3 rock_nor = sample_triplanar_notile(*normalTex, *linearSamp, tp_pos, N_geom).rgb * 2.0 - 1.0;
 
-        // Perturb world normal using tri-planar tangent-space normal map
+        // Material B: Aerial Grass/Moss (albedo/mr/nor at +3 in bindless ResourceHeapEXT)
+        DescriptorHandle<Texture2D> grassAlbTex = DescriptorHandle<Texture2D>(uint2(mat.albedo_tex_idx + 3u, 0));
+        DescriptorHandle<Texture2D> grassNorTex = DescriptorHandle<Texture2D>(uint2(mat.normal_tex_idx + 3u, 0));
+        float3 grass_alb = sample_triplanar_notile(*grassAlbTex, *linearSamp, tp_pos * 1.15, N_geom).rgb;
+        float3 grass_nor = sample_triplanar_notile(*grassNorTex, *linearSamp, tp_pos * 1.15, N_geom).rgb * 2.0 - 1.0;
+
+        // Height-based contrast blend driven by radial slope & biome greenness
+        float3 radial_up = normalize(vd.positionWorld);
+        float up_slope = saturate(dot(N_geom, radial_up));
+        float is_green = saturate((vd.color.g - max(vd.color.r, vd.color.b)) * 4.5);
+        float h_rock = dot(rock_alb, float3(0.3, 0.59, 0.11));
+        float h_grass = dot(grass_alb, float3(0.3, 0.59, 0.11));
+        float grass_w = smoothstep(0.58, 0.84, up_slope) * is_green;
+        // Height-based micro-crevice mask: rock pokes through grass along high rock ridges!
+        float hb = saturate((grass_w + (h_grass - h_rock) * 0.45 - 0.35) * 3.5);
+
+        float3 splat_alb = lerp(rock_alb, grass_alb, hb);
+        float3 splat_nor = normalize(lerp(rock_nor, grass_nor, hb));
+        float luma = dot(splat_alb, float3(0.299, 0.587, 0.114));
+        float detail_mod = lerp(0.52, 1.48, saturate(luma * 2.0));
+        base_color = lerp(vd.color * detail_mod, splat_alb * vd.color * 1.65, 0.58);
+        roughness = clamp(lerp(rock_rough, 0.88, hb) * mat.emissive_roughness.w, 0.20, 0.98);
+
         float3 up_ref = (abs(N_geom.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 T_tp = normalize(cross(up_ref, N_geom));
         float3 B_tp = cross(N_geom, T_tp);
-        mapped_normal = normalize(T_tp * (tp_nor.x * 0.85) + B_tp * (tp_nor.y * 0.85) + N_geom * max(tp_nor.z, 0.25));
+        mapped_normal = normalize(T_tp * (splat_nor.x * 0.90) + B_tp * (splat_nor.y * 0.90) + N_geom * max(splat_nor.z, 0.22));
     }
     else
     {
@@ -2730,5 +2752,20 @@ float4 main(VertexData _vd, bool is_front_face : SV_IsFrontFace) : SV_Target0
     float3 ambient = (ibl_diff + ibl_spec) * sky_vis * lerp(0.35, 1.0, ao);
 
     float3 hdr = direct + ambient + emissive * 2.4;
+    // Physically-motivated Rayleigh + Mie Atmospheric Scattering:
+    // - From orbit: crisp continents in center + glowing blue atmospheric limb around the horizon
+    // - Inside atmosphere (canyons/low flight): rich distance aerial perspective haze
+    if (mat.metallic_coat_normal_ao.z < -0.5)
+    {
+        float3 radial_up = normalize(vd.positionWorld);
+        float limb = pow(1.0 - max(dot(radial_up, V), 0.0), 3.2);
+        float cam_alt = max(length(g.camera_pos_time.xyz) - 6000.0, 0.0);
+        float in_atmo = saturate(1.0 - cam_alt / 1200.0);
+        float dist_fog = (1.0 - exp(-cam_dist * 0.00055)) * in_atmo;
+        float fog_w = saturate(limb * 0.55 + dist_fog * 0.65);
+        float sun_glow = pow(max(dot(-V, sun_dir), 0.0), 6.0);
+        float3 scatter_col = lerp(float3(0.28, 0.54, 0.92), float3(1.0, 0.82, 0.58), sun_glow * 0.65);
+        hdr = lerp(hdr, scatter_col * 0.95, fog_w);
+    }
     return float4(aces_filmic(hdr * 0.72), 1.0);
 }

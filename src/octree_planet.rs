@@ -632,7 +632,7 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
 
     let textures = load_cached_terrain_textures();
     let materials = vec![
-        // 0: Real 1K Poly Haven Rock/Grass PBR with Seamless Tri-Planar Voronoi Bombing (normal_scale = -1.0)
+        // 0: Height-Blended 1K Poly Haven Rock (+0) & Grass (+3) PBR (normal_scale = -1.0)
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.92],
@@ -640,17 +640,17 @@ pub fn build_octree_planet_scene(cam_pos: [f32; 3]) -> LoadedScene {
             albedo_tex_idx: 0,
             mr_tex_idx: 1,
             normal_tex_idx: 2,
-            emissive_ao_packed: 3 | (1 << 16),
+            emissive_ao_packed: 6 | (1 << 16),
         },
-        // 1: Procedural Animated Tri-Planar Voronoi Ocean (normal_scale = -2.0)
+        // 1: Physically-Based Fresnel Animated Ocean (normal_scale = -2.0)
         MaterialGpu {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_roughness: [0.0, 0.0, 0.0, 0.08],
             metallic_coat_normal_ao: [0.06, 0.0, -2.0, 1.0],
-            albedo_tex_idx: 4,
-            mr_tex_idx: 5,
-            normal_tex_idx: 6,
-            emissive_ao_packed: 3 | (5 << 16),
+            albedo_tex_idx: 7,
+            mr_tex_idx: 8,
+            normal_tex_idx: 9,
+            emissive_ao_packed: 6 | (8 << 16),
         },
     ];
 
@@ -692,9 +692,14 @@ fn load_cached_terrain_textures() -> Vec<TextureSource> {
         std::sync::OnceLock::new();
     let raw = CACHE.get_or_init(|| {
         let specs = [
+            // 0..3: Rock PBR
             ("assets/terrain/rock_diff.jpg", true, MipMode::Srgb, [255, 255, 255, 255]),
             ("assets/terrain/rock_rough.jpg", false, MipMode::Linear, [220, 220, 220, 255]),
             ("assets/terrain/rock_nor.jpg", false, MipMode::NormalMap, [128, 128, 255, 255]),
+            // 3..6: Grass PBR
+            ("assets/terrain/grass_diff.jpg", true, MipMode::Srgb, [255, 255, 255, 255]),
+            ("assets/terrain/grass_rough.jpg", false, MipMode::Linear, [230, 230, 230, 255]),
+            ("assets/terrain/grass_nor.jpg", false, MipMode::NormalMap, [128, 128, 255, 255]),
         ];
         specs
             .iter()
@@ -705,14 +710,14 @@ fn load_cached_terrain_textures() -> Vec<TextureSource> {
             .collect()
     });
 
-    let mut out = Vec::with_capacity(7);
+    let mut out = Vec::with_capacity(10);
     for (w, h, pixels, srgb, mode) in raw {
         out.push(TextureSource {
             tex: build_mip_chain(*w, *h, pixels.clone(), *mode),
             srgb: *srgb,
         });
     }
-    // 3: black emissive, 4: white albedo (ocean), 5: neutral MR (ocean), 6: flat normal (ocean)
+    // 6: black emissive, 7: white albedo (ocean), 8: neutral MR (ocean), 9: flat normal (ocean)
     out.push(solid_texture_1x1([0, 0, 0, 255], false));
     out.push(solid_texture_1x1([255, 255, 255, 255], true));
     out.push(solid_texture_1x1([255, 255, 255, 255], false));
