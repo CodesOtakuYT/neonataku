@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use cosmic_text::{
+use vk14_ui::cosmic_text::{
     Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
 };
-use taffy::prelude::*;
+use vk14_ui::taffy::prelude::*;
 
 pub const UI_ATLAS_SIZE: u32 = 1024;
 pub const MAX_UI_QUADS: usize = 4096;
@@ -44,9 +44,7 @@ struct AtlasEntry {
 
 struct GlyphAtlas {
     pixels: Vec<u8>, // R8_UNORM, UI_ATLAS_SIZE x UI_ATLAS_SIZE
-    cursor_x: u32,
-    cursor_y: u32,
-    row_height: u32,
+    packer: vk_atlas::ShelfAtlas<CacheKey>,
     entries: HashMap<CacheKey, AtlasEntry>,
     dirty: bool,
 }
@@ -55,9 +53,7 @@ impl GlyphAtlas {
     fn new() -> Self {
         Self {
             pixels: vec![0u8; (UI_ATLAS_SIZE * UI_ATLAS_SIZE) as usize],
-            cursor_x: 1,
-            cursor_y: 1,
-            row_height: 0,
+            packer: vk_atlas::ShelfAtlas::new(UI_ATLAS_SIZE, UI_ATLAS_SIZE, 1),
             entries: HashMap::new(),
             dirty: true,
         }
@@ -88,25 +84,18 @@ impl GlyphAtlas {
             return Some(empty);
         }
 
-        // Shelf-pack with 1px padding to prevent bilinear bleed
-        if self.cursor_x + w + 1 >= UI_ATLAS_SIZE {
-            self.cursor_x = 1;
-            self.cursor_y += self.row_height + 1;
-            self.row_height = 0;
-        }
-        if self.cursor_y + h + 1 >= UI_ATLAS_SIZE {
-            // Atlas full: reset cleanly
-            self.pixels.fill(0);
-            self.entries.clear();
-            self.cursor_x = 1;
-            self.cursor_y = 1;
-            self.row_height = 0;
-        }
-
-        let dst_x = self.cursor_x;
-        let dst_y = self.cursor_y;
-        self.cursor_x += w + 1;
-        self.row_height = self.row_height.max(h);
+        // Shelf-pack via `vk-atlas` with 1px padding + LRU eviction
+        let rect = match self.packer.insert(cache_key, w, h) {
+            Some(r) => r,
+            None => {
+                self.pixels.fill(0);
+                self.entries.clear();
+                self.packer.clear();
+                self.packer.insert(cache_key, w, h)?
+            }
+        };
+        let dst_x = rect.x;
+        let dst_y = rect.y;
 
         match image.content {
             SwashContent::Mask => {
@@ -448,9 +437,8 @@ impl UiSystem {
         buffer.set_text(
             &mut self.font_system,
             text,
-            &Attrs::new().family(Family::SansSerif),
+            Attrs::new().family(Family::SansSerif),
             Shaping::Advanced,
-            None,
         );
         buffer.shape_until_scroll(&mut self.font_system, false);
 

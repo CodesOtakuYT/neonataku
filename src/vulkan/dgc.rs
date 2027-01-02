@@ -1,7 +1,7 @@
 use std::mem;
 use std::ptr;
 
-use jay_ash::{Device, Instance, ext, vk};
+use vk14::ash::{Device, Instance, ext, vk};
 
 use super::device::find_memory_type;
 use super::gpu_types::{DgcMeshDrawCommand, DrawData, align_up};
@@ -13,8 +13,8 @@ use super::{
 };
 
 pub(super) struct DgcState {
-    pub(super) execution_set: vk::IndirectExecutionSetEXT,
-    pub(super) layout: vk::IndirectCommandsLayoutEXT,
+    pub(super) execution_set: vk14::ext::IndirectExecutionSetEXT,
+    pub(super) layout: vk14::ext::IndirectCommandsLayoutEXT,
     pub(super) memory: vk::DeviceMemory,
     pub(super) out_cmds: SubBuffer,
     pub(super) draw_count: SubBuffer,
@@ -31,7 +31,7 @@ pub(super) fn create_dgc_state(
     physical_device: vk::PhysicalDevice,
     device: &Device,
     shader_object: &ext::shader_object::Device,
-    dgc: &ext::device_generated_commands::Device,
+    dgc: &vk14::ext::DgcFn,
     queue_family_index: u32,
     shaders: &SceneShaders,
     memory_priority_enabled: bool,
@@ -39,20 +39,30 @@ pub(super) fn create_dgc_state(
     let initial_shaders = [shaders.task, shaders.mesh, shaders.frag_openpbr];
     // Per VUID-VkIndirectExecutionSetShaderInfoEXT-pInitialShaders-11323:
     // pSetLayoutInfos MUST be NULL when shaders use VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT.
-    let exec_shader_info = vk::IndirectExecutionSetShaderInfoEXT::default()
-        .initial_shaders(&initial_shaders)
-        .max_shader_count(EXEC_SET_MAX_SHADERS);
-    let exec_set_ci = vk::IndirectExecutionSetCreateInfoEXT::default()
-        .ty(vk::IndirectExecutionSetInfoTypeEXT::SHADER_OBJECTS)
-        .info(vk::IndirectExecutionSetInfoEXT {
+    let exec_shader_info = vk14::ext::IndirectExecutionSetShaderInfoEXT {
+        s_type: vk14::ext::STYPE_INDIRECT_EXECUTION_SET_SHADER_INFO_EXT,
+        p_next: ptr::null(),
+        shader_count: initial_shaders.len() as u32,
+        p_initial_shaders: initial_shaders.as_ptr(),
+        p_set_layout_infos: ptr::null(),
+        max_shader_count: EXEC_SET_MAX_SHADERS,
+        push_constant_range_count: 0,
+        p_push_constant_ranges: ptr::null(),
+    };
+    let exec_set_ci = vk14::ext::IndirectExecutionSetCreateInfoEXT {
+        s_type: vk14::ext::STYPE_INDIRECT_EXECUTION_SET_CREATE_INFO_EXT,
+        p_next: ptr::null(),
+        ty: vk14::ext::INDIRECT_EXECUTION_SET_INFO_TYPE_SHADER_OBJECTS_EXT,
+        info: vk14::ext::IndirectExecutionSetInfoEXT {
             p_shader_info: &exec_shader_info,
-        });
+        },
+    };
 
-    let mut execution_set = vk::IndirectExecutionSetEXT::null();
+    let mut execution_set = vk14::ext::IndirectExecutionSetEXT::default();
     let res = unsafe {
-        (dgc.fp().create_indirect_execution_set_ext)(
-            dgc.device(),
-            &exec_set_ci,
+        (dgc.create_indirect_execution_set)(
+            device.handle(),
+            (&exec_set_ci as *const vk14::ext::IndirectExecutionSetCreateInfoEXT).cast(),
             ptr::null(),
             &mut execution_set,
         )
@@ -62,25 +72,40 @@ pub(super) fn create_dgc_state(
     }
 
     let shader_writes = [
-        vk::WriteIndirectExecutionSetShaderEXT::default()
-            .index(SHADER_SLOT_HOLO)
-            .shader(shaders.frag_holo),
-        vk::WriteIndirectExecutionSetShaderEXT::default()
-            .index(SHADER_SLOT_DEBUG)
-            .shader(shaders.frag_debug),
-        vk::WriteIndirectExecutionSetShaderEXT::default()
-            .index(SHADER_SLOT_FOLIAGE)
-            .shader(shaders.frag_foliage),
-        vk::WriteIndirectExecutionSetShaderEXT::default()
-            .index(SHADER_SLOT_OCEAN)
-            .shader(shaders.frag_ocean),
-        vk::WriteIndirectExecutionSetShaderEXT::default()
-            .index(SHADER_SLOT_TERRAIN)
-            .shader(shaders.frag_terrain),
+        vk14::ext::WriteIndirectExecutionSetShaderEXT {
+            s_type: vk14::ext::STYPE_WRITE_INDIRECT_EXECUTION_SET_SHADER_EXT,
+            p_next: ptr::null(),
+            index: SHADER_SLOT_HOLO,
+            shader: shaders.frag_holo,
+        },
+        vk14::ext::WriteIndirectExecutionSetShaderEXT {
+            s_type: vk14::ext::STYPE_WRITE_INDIRECT_EXECUTION_SET_SHADER_EXT,
+            p_next: ptr::null(),
+            index: SHADER_SLOT_DEBUG,
+            shader: shaders.frag_debug,
+        },
+        vk14::ext::WriteIndirectExecutionSetShaderEXT {
+            s_type: vk14::ext::STYPE_WRITE_INDIRECT_EXECUTION_SET_SHADER_EXT,
+            p_next: ptr::null(),
+            index: SHADER_SLOT_FOLIAGE,
+            shader: shaders.frag_foliage,
+        },
+        vk14::ext::WriteIndirectExecutionSetShaderEXT {
+            s_type: vk14::ext::STYPE_WRITE_INDIRECT_EXECUTION_SET_SHADER_EXT,
+            p_next: ptr::null(),
+            index: SHADER_SLOT_OCEAN,
+            shader: shaders.frag_ocean,
+        },
+        vk14::ext::WriteIndirectExecutionSetShaderEXT {
+            s_type: vk14::ext::STYPE_WRITE_INDIRECT_EXECUTION_SET_SHADER_EXT,
+            p_next: ptr::null(),
+            index: SHADER_SLOT_TERRAIN,
+            shader: shaders.frag_terrain,
+        },
     ];
     unsafe {
-        (dgc.fp().update_indirect_execution_set_shader_ext)(
-            dgc.device(),
+        (dgc.update_indirect_execution_set_shader)(
+            device.handle(),
             execution_set,
             shader_writes.len() as u32,
             shader_writes.as_ptr(),
@@ -91,71 +116,89 @@ pub(super) fn create_dgc_state(
         | vk::ShaderStageFlags::MESH_EXT
         | vk::ShaderStageFlags::FRAGMENT;
 
-    let exec_token = vk::IndirectCommandsExecutionSetTokenEXT::default()
-        .ty(vk::IndirectExecutionSetInfoTypeEXT::SHADER_OBJECTS)
-        .shader_stages(draw_stages);
+    let exec_token = vk14::ext::IndirectCommandsExecutionSetTokenEXT {
+        ty: vk14::ext::INDIRECT_EXECUTION_SET_INFO_TYPE_SHADER_OBJECTS_EXT,
+        shader_stages: draw_stages,
+    };
     // Per VUID-VkIndirectCommandsLayoutTokenEXT-type-11333:
     // PUSH_DATA updateRange.stageFlags MUST be VK_SHADER_STAGE_ALL.
     // Ultra-lean 16-byte BDA pair (DrawData*, SceneGlobals*) instead of 240 B inline constants!
-    let push_data_token = vk::IndirectCommandsPushConstantTokenEXT::default().update_range(
-        vk::PushConstantRange {
+    let push_data_token = vk14::ext::IndirectCommandsPushConstantTokenEXT {
+        update_range: vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::ALL,
             offset: 0,
             size: 16,
         },
-    );
+    };
     let tokens = [
-        vk::IndirectCommandsLayoutTokenEXT::default()
-            .ty(vk::IndirectCommandsTokenTypeEXT::EXECUTION_SET)
-            .offset(0)
-            .data(vk::IndirectCommandsTokenDataEXT {
+        vk14::ext::IndirectCommandsLayoutTokenEXT {
+            s_type: vk14::ext::STYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+            p_next: ptr::null(),
+            ty: vk14::ext::INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT,
+            data: vk14::ext::IndirectCommandsTokenDataEXT {
                 p_execution_set: &exec_token,
-            }),
-        vk::IndirectCommandsLayoutTokenEXT::default()
-            .ty(vk::IndirectCommandsTokenTypeEXT::PUSH_DATA)
-            .offset(mem::offset_of!(DgcMeshDrawCommand, draw_data_bda) as u32)
-            .data(vk::IndirectCommandsTokenDataEXT {
+            },
+            offset: 0,
+        },
+        vk14::ext::IndirectCommandsLayoutTokenEXT {
+            s_type: vk14::ext::STYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+            p_next: ptr::null(),
+            ty: vk14::ext::INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_DATA_EXT,
+            data: vk14::ext::IndirectCommandsTokenDataEXT {
                 p_push_constant: &push_data_token,
-            }),
-        vk::IndirectCommandsLayoutTokenEXT::default()
-            .ty(vk::IndirectCommandsTokenTypeEXT::DRAW_MESH_TASKS)
-            .offset(mem::offset_of!(DgcMeshDrawCommand, dispatch) as u32),
+            },
+            offset: mem::offset_of!(DgcMeshDrawCommand, draw_data_bda) as u32,
+        },
+        vk14::ext::IndirectCommandsLayoutTokenEXT {
+            s_type: vk14::ext::STYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+            p_next: ptr::null(),
+            ty: vk14::ext::INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT,
+            data: vk14::ext::IndirectCommandsTokenDataEXT { p_raw: ptr::null() },
+            offset: mem::offset_of!(DgcMeshDrawCommand, dispatch) as u32,
+        },
     ];
 
-    let layout_info = vk::IndirectCommandsLayoutCreateInfoEXT::default()
-        .flags(vk::IndirectCommandsLayoutUsageFlagsEXT::EXPLICIT_PREPROCESS)
-        .shader_stages(draw_stages)
-        .indirect_stride(mem::size_of::<DgcMeshDrawCommand>() as u32)
-        .pipeline_layout(vk::PipelineLayout::null())
-        .tokens(&tokens);
+    let layout_info = vk14::ext::IndirectCommandsLayoutCreateInfoEXT {
+        s_type: vk14::ext::STYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+        p_next: ptr::null(),
+        flags: vk14::ext::INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT,
+        shader_stages: draw_stages,
+        indirect_stride: mem::size_of::<DgcMeshDrawCommand>() as u32,
+        pipeline_layout: vk::PipelineLayout::null(),
+        token_count: tokens.len() as u32,
+        p_tokens: tokens.as_ptr(),
+    };
 
-    let mut layout = vk::IndirectCommandsLayoutEXT::null();
+    let mut layout = vk14::ext::IndirectCommandsLayoutEXT::default();
     let res = unsafe {
-        (dgc.fp().create_indirect_commands_layout_ext)(
-            dgc.device(),
-            &layout_info,
+        (dgc.create_indirect_commands_layout)(
+            device.handle(),
+            (&layout_info as *const vk14::ext::IndirectCommandsLayoutCreateInfoEXT).cast(),
             ptr::null(),
             &mut layout,
         )
     };
     if res != vk::Result::SUCCESS {
         unsafe {
-            (dgc.fp().destroy_indirect_execution_set_ext)(dgc.device(), execution_set, ptr::null());
+            (dgc.destroy_indirect_execution_set)(device.handle(), execution_set, ptr::null());
         }
         return Err(format!("vkCreateIndirectCommandsLayoutEXT failed: {res:?}"));
     }
 
-    let req_info = vk::GeneratedCommandsMemoryRequirementsInfoEXT::default()
-        .indirect_execution_set(execution_set)
-        .indirect_commands_layout(layout)
-        .max_sequence_count(MAX_INSTANCES as u32)
-        .max_draw_count(1);
+    let req_info = vk14::ext::GeneratedCommandsMemoryRequirementsInfoEXT {
+        s_type: vk14::ext::STYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_EXT,
+        p_next: ptr::null(),
+        indirect_execution_set: execution_set,
+        indirect_commands_layout: layout,
+        max_sequence_count: MAX_INSTANCES as u32,
+        max_draw_count: 1,
+    };
     let mut mem_reqs2 = vk::MemoryRequirements2::default();
     unsafe {
-        (dgc.fp().get_generated_commands_memory_requirements_ext)(
-            dgc.device(),
+        (dgc.get_generated_commands_memory_requirements)(
+            device.handle(),
             &req_info,
-            &mut mem_reqs2,
+            (&mut mem_reqs2 as *mut vk::MemoryRequirements2<'_>).cast(),
         );
     }
     let preprocess_reqs = mem_reqs2.memory_requirements;
@@ -220,11 +263,11 @@ pub(super) fn create_dgc_state(
         for _ in 0..FRAMES_IN_FLIGHT {
             // Per VUID-VkGeneratedCommandsInfoEXT-preprocessAddress-11069:
             // each frame-in-flight slot gets its own dedicated PREPROCESS_BUFFER_EXT at offset 0.
-            let mut usage2 = vk::BufferUsageFlags2CreateInfo::default().usage(
-                vk::BufferUsageFlags2::PREPROCESS_BUFFER_EXT
-                    | vk::BufferUsageFlags2::INDIRECT_BUFFER
-                    | vk::BufferUsageFlags2::STORAGE_BUFFER
-                    | vk::BufferUsageFlags2::SHADER_DEVICE_ADDRESS,
+            let mut usage2 = vk::BufferUsageFlags2CreateInfoKHR::default().usage(
+                vk14::ext::BUFFER_USAGE2_PREPROCESS_BUFFER_BIT_EXT
+                    | vk::BufferUsageFlags2KHR::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags2KHR::STORAGE_BUFFER
+                    | vk::BufferUsageFlags2KHR::SHADER_DEVICE_ADDRESS,
             );
             let pb = unsafe {
                 device.create_buffer(
@@ -401,7 +444,7 @@ pub(super) fn create_dgc_state(
 
 pub(super) unsafe fn destroy_dgc_state(
     device: &Device,
-    dgc: &ext::device_generated_commands::Device,
+    dgc: &vk14::ext::DgcFn,
     state: &DgcState,
 ) {
     unsafe {
@@ -414,11 +457,7 @@ pub(super) unsafe fn destroy_dgc_state(
         device.destroy_buffer(state.draw_count.buffer, None);
         device.destroy_buffer(state.out_cmds.buffer, None);
         device.free_memory(state.memory, None);
-        (dgc.fp().destroy_indirect_commands_layout_ext)(dgc.device(), state.layout, ptr::null());
-        (dgc.fp().destroy_indirect_execution_set_ext)(
-            dgc.device(),
-            state.execution_set,
-            ptr::null(),
-        );
+        (dgc.destroy_indirect_commands_layout)(device.handle(), state.layout, ptr::null());
+        (dgc.destroy_indirect_execution_set)(device.handle(), state.execution_set, ptr::null());
     }
 }

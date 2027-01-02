@@ -1,4 +1,4 @@
-﻿mod descriptor_heap;
+mod descriptor_heap;
 mod device;
 mod dgc;
 mod gpu_types;
@@ -21,13 +21,13 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Instant;
 
-use jay_ash::{Device, Entry, Instance, ext, khr, vk};
+use vk14::ash::{Device, Entry, Instance, ext, khr, vk};
 use winit::window::Window;
 
 use crate::camera::OrbitCamera;
 use crate::ibl::{IblAssets, generate_studio_ibl};
 use crate::math::extract_frustum_planes_reverse_z;
-use crate::observability::{FrameTelemetry, GpuObservability, qpc_frequency, qpc_now};
+use crate::observability::{FrameTelemetry, GpuObservability, qpc_now};
 use crate::scene::{discover_scene_catalog, load_scene, render_mode_name};
 use crate::ui::{HudSnapshot, MAX_UI_QUADS, UiQuad, UiSystem};
 
@@ -133,23 +133,21 @@ pub struct VulkanRenderer {
     device: Device,
     v14_fn: Vulkan14DeviceFn,
     shader_object: ext::shader_object::Device,
-    descriptor_heap: ext::descriptor_heap::Device,
-    dgc: ext::device_generated_commands::Device,
+    descriptor_heap: vk14::ext::DescriptorHeapFn,
+    dgc: vk14::ext::DgcFn,
     swapchain_loader: khr::swapchain::Device,
-    present_wait2_loader: Option<khr::present_wait2::Device>,
-    present_timing_loader: Option<ext::present_timing::Device>,
+    present_wait2_loader: Option<vk14::ext::PresentWait2Fn>,
     queue: vk::Queue,
     fifo_latest_ready_supported: bool,
     present_id2_device_enabled: bool,
     present_wait2_device_enabled: bool,
-    present_timing_device_enabled: bool,
+    swapchain_maintenance1_enabled: bool,
     memory_priority_enabled: bool,
     zero_init_memory: bool,
     queue_family_index: u32,
     ibl: IblAssets,
     scene_catalog: Vec<Option<PathBuf>>,
     active_scene_idx: usize,
-    qpc_freq: f64,
 
     obs: GpuObservability,
     telemetry: FrameTelemetry,
@@ -224,12 +222,13 @@ impl VulkanRenderer {
         );
 
         let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
-        let present_wait2_loader =
-            gpu.present_wait2.then(|| khr::present_wait2::Device::new(&instance, &device));
-        let present_timing_loader =
-            gpu.present_timing.then(|| ext::present_timing::Device::new(&instance, &device));
+        let present_wait2_loader = if gpu.present_wait2 {
+            unsafe { vk14::ext::PresentWait2Fn::load(&instance, &device) }
+        } else {
+            None
+        };
         let queue_flags = if gpu.internally_synchronized_queues {
-            vk::DeviceQueueCreateFlags::INTERNALLY_SYNCHRONIZED_KHR
+            vk14::ext::DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR
         } else {
             vk::DeviceQueueCreateFlags::empty()
         };
@@ -241,7 +240,7 @@ impl VulkanRenderer {
         obs.set_object_name(queue, c"Main Graphics+Compute Queue");
 
         let preferred_initial_mode = if gpu.fifo_latest_ready {
-            vk::PresentModeKHR::FIFO_LATEST_READY
+            vk14::ext::PRESENT_MODE_FIFO_LATEST_READY
         } else {
             vk::PresentModeKHR::FIFO
         };
@@ -252,7 +251,6 @@ impl VulkanRenderer {
             &surface_loader,
             &surface_caps2_loader,
             &swapchain_loader,
-            present_timing_loader.as_ref(),
             gpu.physical_device,
             surface,
             vk::Extent2D {
@@ -263,7 +261,7 @@ impl VulkanRenderer {
             gpu.fifo_latest_ready,
             gpu.present_id2,
             gpu.present_wait2,
-            gpu.present_timing,
+            gpu.swapchain_maintenance1,
             vk::SwapchainKHR::null(),
         )?;
         obs.set_object_name(swapchain.handle, c"Main Swapchain");
@@ -301,7 +299,6 @@ impl VulkanRenderer {
             gpu.memory_priority,
         )?;
 
-        let desc_heap_instance = ext::descriptor_heap::Instance::new(&entry, &instance);
         let rt_state = build_scene_acceleration_structures(
             &instance,
             gpu.physical_device,
@@ -314,8 +311,8 @@ impl VulkanRenderer {
         )?;
 
         let mut global_heaps = GlobalDescriptorHeaps::new(
+            &entry,
             &instance,
-            &desc_heap_instance,
             gpu.physical_device,
             &device,
             &v14_fn,
@@ -395,7 +392,6 @@ impl VulkanRenderer {
             format = ?swapchain.format.format,
             present_mode = ?swapchain.present_mode,
             present_timing = swapchain.present_timing_active,
-            present_timing_domain = ?swapchain.present_timing_domain,
             display_hz = swapchain
                 .display_refresh_hz
                 .map(|hz| format!("{hz:.2}"))
@@ -415,7 +411,8 @@ impl VulkanRenderer {
         );
 
         let hiz = HiZPyramid::create(&instance, gpu.physical_device, &device, swapchain.extent)?;
-        let hiz_desc = global_heaps.write_hiz_descriptors(&descriptor_heap, depth.image, &hiz)?;
+        let hiz_desc =
+            global_heaps.write_hiz_descriptors(&device, &descriptor_heap, depth.image, &hiz)?;
 
         Ok(Self {
             _entry: entry,
@@ -432,19 +429,17 @@ impl VulkanRenderer {
             dgc,
             swapchain_loader,
             present_wait2_loader,
-            present_timing_loader,
             queue,
             fifo_latest_ready_supported: gpu.fifo_latest_ready,
             present_id2_device_enabled: gpu.present_id2,
             present_wait2_device_enabled: gpu.present_wait2,
-            present_timing_device_enabled: gpu.present_timing,
+            swapchain_maintenance1_enabled: gpu.swapchain_maintenance1,
             memory_priority_enabled: gpu.memory_priority,
             zero_init_memory: gpu.zero_init_memory,
             queue_family_index: gpu.queue_family_index,
             ibl,
             scene_catalog,
             active_scene_idx,
-            qpc_freq: qpc_frequency(),
             obs,
             telemetry: FrameTelemetry::new(),
             ui: UiSystem::new(),
@@ -684,7 +679,7 @@ impl VulkanRenderer {
 
     pub fn toggle_present_mode(&mut self) {
         let paced_mode = if self.fifo_latest_ready_supported {
-            vk::PresentModeKHR::FIFO_LATEST_READY
+            vk14::ext::PRESENT_MODE_FIFO_LATEST_READY
         } else {
             vk::PresentModeKHR::FIFO
         };
@@ -728,7 +723,7 @@ impl VulkanRenderer {
             self.recreate_swapchain(inner.width, inner.height, reason)?;
         }
 
-        let mut present_wait_ms = None;
+        let mut present_wait_ms: Option<f64> = None;
         let is_paced = self.swapchain.present_mode != vk::PresentModeKHR::MAILBOX;
         if is_paced
             && self.swapchain.present_wait2_active
@@ -736,16 +731,14 @@ impl VulkanRenderer {
             && let Some(ref pw2) = self.present_wait2_loader
         {
             let target_id = self.present_id_counter - 1;
-            let wait_info = vk::PresentWait2InfoKHR::default()
-                .present_id(target_id)
-                .timeout(100_000_000);
+            let wait_info = vk14::ext::PresentWait2InfoKHR {
+                present_id: target_id,
+                timeout: 100_000_000,
+                ..Default::default()
+            };
             let wait_start = Instant::now();
             let res = unsafe {
-                (pw2.fp().wait_for_present2_khr)(
-                    self.device.handle(),
-                    self.swapchain.handle,
-                    &wait_info,
-                )
+                (pw2.wait_for_present2)(self.device.handle(), self.swapchain.handle, &wait_info)
             };
             match res {
                 vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR => {
@@ -1223,26 +1216,24 @@ impl VulkanRenderer {
         self.frames[slot_idx].submit_qpc = submit_qpc;
         self.frames[slot_idx].has_timestamps = true;
 
-        // 6. Present with swapchain_maintenance1 fence + dynamic mode + present_id2 + present_timing.
+        // 6. Present with swapchain_maintenance1 fence + dynamic mode + present_id2.
         let present_fences = [self.swapchain.present_fences[img_idx]];
         let mut present_fence_info =
-            vk::SwapchainPresentFenceInfoKHR::default().fences(&present_fences);
+            vk::SwapchainPresentFenceInfoEXT::default().fences(&present_fences);
 
         let dynamic_mode_slice = [self
             .pending_dynamic_present_mode
             .unwrap_or(self.swapchain.present_mode)];
         let mut dynamic_mode_info =
-            vk::SwapchainPresentModeInfoKHR::default().present_modes(&dynamic_mode_slice);
+            vk::SwapchainPresentModeInfoEXT::default().present_modes(&dynamic_mode_slice);
 
         self.present_id_counter += 1;
         let present_ids = [self.present_id_counter];
-        let mut present_id2_info = vk::PresentId2KHR::default().present_ids(&present_ids);
-
-        let timing_infos = [vk::PresentTimingInfoEXT::default()
-            .time_domain_id(self.swapchain.present_timing_domain_id)
-            .present_stage_queries(self.swapchain.present_timing_stages)];
-        let mut present_timings_info =
-            vk::PresentTimingsInfoEXT::default().timing_infos(&timing_infos);
+        let mut present_id2_info = vk14::ext::PresentId2KHR {
+            swapchain_count: present_ids.len() as u32,
+            p_present_ids: present_ids.as_ptr(),
+            ..Default::default()
+        };
 
         let wait_sems = [present_semaphore];
         let swapchains = [self.swapchain.handle];
@@ -1250,24 +1241,27 @@ impl VulkanRenderer {
         let mut present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait_sems)
             .swapchains(&swapchains)
-            .image_indices(&image_indices)
-            .push_next(&mut present_fence_info);
+            .image_indices(&image_indices);
 
-        if self.pending_dynamic_present_mode.is_some() {
-            present_info = present_info.push_next(&mut dynamic_mode_info);
+        if self.swapchain.swapchain_maintenance1_active {
+            present_info = present_info.push_next(&mut present_fence_info);
+            if self.pending_dynamic_present_mode.is_some() {
+                present_info = present_info.push_next(&mut dynamic_mode_info);
+            }
         }
         if self.swapchain.present_id2_active {
-            present_info = present_info.push_next(&mut present_id2_info);
-        }
-        if self.swapchain.present_timing_active {
-            present_info = present_info.push_next(&mut present_timings_info);
+            present_id2_info.p_next = present_info.p_next;
+            present_info.p_next =
+                (&present_id2_info as *const vk14::ext::PresentId2KHR).cast();
         }
 
         let present_result =
             unsafe { self.swapchain_loader.queue_present(self.queue, &present_info) };
         match present_result {
             Ok(suboptimal) => {
-                self.swapchain.present_fences_in_use[img_idx] = true;
+                if self.swapchain.swapchain_maintenance1_active {
+                    self.swapchain.present_fences_in_use[img_idx] = true;
+                }
                 if let Some(new_mode) = self.pending_dynamic_present_mode.take() {
                     self.swapchain.present_mode = new_mode;
                 }
@@ -1283,32 +1277,13 @@ impl VulkanRenderer {
                 self.pending_dynamic_present_mode = None;
                 self.recreate_swapchain(inner.width, inner.height, "present_out_of_date")?;
             }
-            Err(vk::Result::ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) => {
-                if let Some(pt) = self.present_timing_loader.as_ref() {
-                    poll_past_present_timings(
-                        pt,
-                        &mut self.swapchain,
-                        &mut self.telemetry,
-                        self.qpc_freq,
-                    );
-                }
-            }
             Err(e) => {
                 self.obs.report_fault_if_device_lost(e);
                 return Err(format!("queue_present failed: {e:?}"));
             }
         }
 
-        if self.swapchain.present_timing_active
-            && let Some(ref pt) = self.present_timing_loader
-        {
-            poll_past_present_timings(
-                pt,
-                &mut self.swapchain,
-                &mut self.telemetry,
-                self.qpc_freq,
-            );
-        }
+        poll_past_present_timings(&mut self.swapchain, &mut self.telemetry);
 
         // 7. Emit structured 1-second split GPU telemetry (`cull_us` + `render_us`).
         if let Some(summary) = self
@@ -1421,7 +1396,6 @@ impl VulkanRenderer {
             &self.surface_loader,
             &self.surface_caps2_loader,
             &self.swapchain_loader,
-            self.present_timing_loader.as_ref(),
             self.physical_device,
             self.surface,
             vk::Extent2D { width, height },
@@ -1429,7 +1403,7 @@ impl VulkanRenderer {
             self.fifo_latest_ready_supported,
             self.present_id2_device_enabled,
             self.present_wait2_device_enabled,
-            self.present_timing_device_enabled,
+            self.swapchain_maintenance1_enabled,
             vk::SwapchainKHR::null(),
         )?;
         self.obs
@@ -1447,9 +1421,12 @@ impl VulkanRenderer {
 
         let new_hiz =
             HiZPyramid::create(&self.instance, self.physical_device, &self.device, new_swapchain.extent)?;
-        let new_hiz_desc =
-            self.global_heaps
-                .write_hiz_descriptors(&self.descriptor_heap, new_depth.image, &new_hiz)?;
+        let new_hiz_desc = self.global_heaps.write_hiz_descriptors(
+            &self.device,
+            &self.descriptor_heap,
+            new_depth.image,
+            &new_hiz,
+        )?;
         unsafe {
             self.hiz.destroy(&self.device);
             destroy_depth_target(&self.device, &self.depth);

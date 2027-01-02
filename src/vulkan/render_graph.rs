@@ -1,6 +1,6 @@
 use std::ffi::CStr;
 
-use jay_ash::{Device, vk};
+use vk14::ash::{Device, vk};
 
 use crate::observability::GpuObservability;
 
@@ -29,9 +29,9 @@ impl Access {
                 vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
             ),
             Self::DgcPreprocess => (
-                vk::PipelineStageFlags2::COMMAND_PREPROCESS_EXT,
-                vk::AccessFlags2::COMMAND_PREPROCESS_READ_EXT
-                    | vk::AccessFlags2::COMMAND_PREPROCESS_WRITE_EXT,
+                vk::PipelineStageFlags2::COMMAND_PREPROCESS_NV,
+                vk::AccessFlags2::COMMAND_PREPROCESS_READ_NV
+                    | vk::AccessFlags2::COMMAND_PREPROCESS_WRITE_NV,
             ),
             Self::IndirectMeshDraw => (
                 vk::PipelineStageFlags2::DRAW_INDIRECT

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use jay_ash::{Instance, ext, vk};
+use vk14::ash::{Instance, ext, vk};
 
 use super::{
     CLUSTER_CULL_SPV, CULL_SPV, FRAG_CLOUD_SPV, FRAG_DEBUG_SPV, FRAG_FOLIAGE_SPV, FRAG_HOLO_SPV,
@@ -109,9 +109,9 @@ pub(super) fn create_or_load_scene_shaders(
     let paths: [PathBuf; 18] =
         std::array::from_fn(|i| cache_dir.join(format!("scene_{cache_hash:016x}.{}.bin", names[i])));
 
-    let comp_flags = vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
+    let comp_flags = vk14::ext::SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
     let ind_flags =
-        vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP | vk::ShaderCreateFlagsEXT::INDIRECT_BINDABLE;
+        vk14::ext::SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT | vk14::ext::SHADER_CREATE_INDIRECT_BINDABLE_BIT_EXT;
 
     let cached_bins: Option<Vec<Vec<u8>>> = paths.iter().map(fs::read).collect::<Result<_, _>>().ok();
     if let Some(bins) = cached_bins {
@@ -356,7 +356,7 @@ pub(super) fn create_or_load_scene_shaders(
     })?;
 
     let ui_pair = unsafe {
-        let ui_flags = vk::ShaderCreateFlagsEXT::LINK_STAGE | vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
+        let ui_flags = vk::ShaderCreateFlagsEXT::LINK_STAGE | vk14::ext::SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
         shader_object.create_shaders(
             &[
                 vk::ShaderCreateInfoEXT::default()
@@ -380,7 +380,7 @@ pub(super) fn create_or_load_scene_shaders(
     .map_err(|(_, e)| format!("vkCreateShadersEXT(UI_VERT+UI_FRAG) failed: {e:?}"))?;
 
     let sky_pair = unsafe {
-        let sky_flags = vk::ShaderCreateFlagsEXT::DESCRIPTOR_HEAP;
+        let sky_flags = vk14::ext::SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
         shader_object.create_shaders(
             &[
                 vk::ShaderCreateInfoEXT::default()

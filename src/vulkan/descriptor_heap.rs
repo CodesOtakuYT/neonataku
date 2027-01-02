@@ -1,4 +1,4 @@
-use jay_ash::{Device, Instance, ext, vk};
+use vk14::ash::{Device, Entry, Instance, vk};
 
 use super::device::{Vulkan14DeviceFn, find_memory_type};
 use super::gpu_types::align_up;
@@ -22,10 +22,10 @@ pub(super) struct GlobalDescriptorHeaps {
     as_desc_size: u64,
     tlas_base_offset: u64,
     tlas_ring_cursor: u64,
-    resource_bind_range: vk::DeviceAddressRangeEXT,
+    resource_bind_range: vk14::ext::DeviceAddressRangeEXT,
     resource_reserved_offset: vk::DeviceSize,
     resource_reserved_size: vk::DeviceSize,
-    sampler_bind_range: vk::DeviceAddressRangeEXT,
+    sampler_bind_range: vk14::ext::DeviceAddressRangeEXT,
     sampler_reserved_offset: vk::DeviceSize,
     sampler_reserved_size: vk::DeviceSize,
     sampler_desc_idx: u32,
@@ -33,20 +33,23 @@ pub(super) struct GlobalDescriptorHeaps {
 
 impl GlobalDescriptorHeaps {
     pub(super) fn new(
+        entry: &Entry,
         instance: &Instance,
-        desc_heap_instance: &ext::descriptor_heap::Instance,
         physical_device: vk::PhysicalDevice,
         device: &Device,
         v14_fn: &Vulkan14DeviceFn,
-        descriptor_heap: &ext::descriptor_heap::Device,
+        descriptor_heap: &vk14::ext::DescriptorHeapFn,
     ) -> Result<Self, String> {
-        let mut heap_props = vk::PhysicalDeviceDescriptorHeapPropertiesEXT::default();
-        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut heap_props);
+        let mut heap_props = vk14::ext::PhysicalDeviceDescriptorHeapPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default();
+        props2.p_next = (&mut heap_props as *mut vk14::ext::PhysicalDeviceDescriptorHeapPropertiesEXT).cast();
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
 
         let get_desc_size = |ty: vk::DescriptorType| -> u64 {
             unsafe {
-                (desc_heap_instance.fp().get_physical_device_descriptor_size_ext)(
+                vk14::ext::get_physical_device_descriptor_size(
+                    entry,
+                    instance,
                     physical_device,
                     ty,
                 )
@@ -81,7 +84,7 @@ impl GlobalDescriptorHeaps {
         );
         let sampler_desc_idx = (sampler_desc_offset / samp_desc_size.max(1)) as u32;
 
-        let bda_heap = vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT
+        let bda_heap = vk14::ext::BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let resource_buf = unsafe {
             device.create_buffer(
@@ -163,11 +166,11 @@ impl GlobalDescriptorHeaps {
 
         let res_pad = align_up(bda_r, res_heap_align) - bda_r;
         let samp_pad = align_up(bda_s, samp_heap_align) - bda_s;
-        let resource_bind_range = vk::DeviceAddressRangeEXT {
+        let resource_bind_range = vk14::ext::DeviceAddressRangeEXT {
             address: bda_r + res_pad,
             size: resource_heap_size,
         };
-        let sampler_bind_range = vk::DeviceAddressRangeEXT {
+        let sampler_bind_range = vk14::ext::DeviceAddressRangeEXT {
             address: bda_s + samp_pad,
             size: sampler_heap_size,
         };
@@ -188,16 +191,15 @@ impl GlobalDescriptorHeaps {
             .max_anisotropy(16.0)
             .min_lod(0.0)
             .max_lod(vk::LOD_CLAMP_NONE)];
-        let samp_dst = [vk::HostAddressRangeEXT {
+        let samp_dst = [vk14::ext::HostAddressRangeEXT {
             address: unsafe { samp_mapped.add(sampler_desc_offset as usize).cast() },
             size: samp_desc_size as usize,
-            ..Default::default()
         }];
         let s_res = unsafe {
-            (descriptor_heap.fp().write_sampler_descriptors_ext)(
+            (descriptor_heap.write_sampler_descriptors)(
                 device.handle(),
                 sampler_info.len() as u32,
-                sampler_info.as_ptr(),
+                sampler_info.as_ptr().cast(),
                 samp_dst.as_ptr(),
             )
         };
@@ -230,7 +232,7 @@ impl GlobalDescriptorHeaps {
     pub(super) fn update_scene(
         &mut self,
         device: &Device,
-        descriptor_heap: &ext::descriptor_heap::Device,
+        descriptor_heap: &vk14::ext::DescriptorHeapFn,
         texture_arena: &DeviceTextureArena,
         tlas_bda: vk::DeviceAddress,
         write_images: bool,
@@ -268,49 +270,46 @@ impl GlobalDescriptorHeaps {
         } else {
             Vec::new()
         };
-        let img_descs: Vec<vk::ImageDescriptorInfoEXT<'_>> = view_infos
+        let img_descs: Vec<vk14::ext::ImageDescriptorInfoEXT> = view_infos
             .iter()
-            .map(|vi| {
-                vk::ImageDescriptorInfoEXT::default()
-                    .view(vi)
-                    .layout(vk::ImageLayout::GENERAL)
-            })
+            .map(|vi| vk14::ext::ImageDescriptorInfoEXT::new(vi, vk::ImageLayout::GENERAL))
             .collect();
 
-        let tlas_addr_range = vk::DeviceAddressRangeEXT::default()
-            .address(tlas_bda)
-            .size(0);
-        let mut resources: Vec<vk::ResourceDescriptorInfoEXT<'_>> = img_descs
+        let tlas_addr_range = vk14::ext::DeviceAddressRangeEXT {
+            address: tlas_bda,
+            size: 0,
+        };
+        let mut resources: Vec<vk14::ext::ResourceDescriptorInfoEXT> = img_descs
             .iter()
-            .map(|id| {
-                vk::ResourceDescriptorInfoEXT::default()
-                    .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .data(vk::ResourceDescriptorDataEXT { p_image: id })
+            .map(|id| vk14::ext::ResourceDescriptorInfoEXT {
+                s_type: vk14::ext::STYPE_RESOURCE_DESCRIPTOR_INFO_EXT,
+                p_next: std::ptr::null(),
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                data: vk14::ext::ResourceDescriptorDataEXT { p_image: id },
             })
             .collect();
-        resources.push(
-            vk::ResourceDescriptorInfoEXT::default()
-                .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .data(vk::ResourceDescriptorDataEXT {
-                    p_address_range: &tlas_addr_range,
-                }),
-        );
+        resources.push(vk14::ext::ResourceDescriptorInfoEXT {
+            s_type: vk14::ext::STYPE_RESOURCE_DESCRIPTOR_INFO_EXT,
+            p_next: std::ptr::null(),
+            ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+            data: vk14::ext::ResourceDescriptorDataEXT {
+                p_address_range: &tlas_addr_range,
+            },
+        });
 
-        let mut dst_ranges: Vec<vk::HostAddressRangeEXT<'_>> = (0..img_descs.len())
-            .map(|i| vk::HostAddressRangeEXT {
+        let mut dst_ranges: Vec<vk14::ext::HostAddressRangeEXT> = (0..img_descs.len())
+            .map(|i| vk14::ext::HostAddressRangeEXT {
                 address: unsafe { self.res_mapped.add((i as u64 * self.img_stride) as usize).cast() },
                 size: self.img_desc_size as usize,
-                ..Default::default()
             })
             .collect();
-        dst_ranges.push(vk::HostAddressRangeEXT {
+        dst_ranges.push(vk14::ext::HostAddressRangeEXT {
             address: unsafe { self.res_mapped.add(tlas_offset as usize).cast() },
             size: self.as_desc_size as usize,
-            ..Default::default()
         });
 
         let r_res = unsafe {
-            (descriptor_heap.fp().write_resource_descriptors_ext)(
+            (descriptor_heap.write_resource_descriptors)(
                 device.handle(),
                 resources.len() as u32,
                 resources.as_ptr(),
@@ -361,7 +360,8 @@ impl GlobalDescriptorHeaps {
     /// into fixed high slots (`476..508`), never colliding with scene textures (`0..256`).
     pub(super) fn write_hiz_descriptors(
         &self,
-        descriptor_heap: &ext::descriptor_heap::Device,
+        device: &Device,
+        descriptor_heap: &vk14::ext::DescriptorHeapFn,
         depth_image: vk::Image,
         hiz: &super::hiz::HiZPyramid,
     ) -> Result<HiZDescriptors, String> {
@@ -391,20 +391,21 @@ impl GlobalDescriptorHeaps {
                 .view_type(vk::ImageViewType::TYPE_2D)
                 .format(format)
                 .subresource_range(sub);
-            let img_info = vk::ImageDescriptorInfoEXT::default()
-                .view(&view_ci)
-                .layout(layout);
-            let res_info = vk::ResourceDescriptorInfoEXT::default()
-                .ty(desc_ty)
-                .data(vk::ResourceDescriptorDataEXT { p_image: &img_info });
-            let dst_ptr = unsafe { self.res_mapped.add((slot as u64 * self.img_stride) as usize) };
-            let dst_slice = unsafe {
-                std::slice::from_raw_parts_mut(dst_ptr, self.img_desc_size as usize)
+            let img_info = vk14::ext::ImageDescriptorInfoEXT::new(&view_ci, layout);
+            let res_info = vk14::ext::ResourceDescriptorInfoEXT {
+                s_type: vk14::ext::STYPE_RESOURCE_DESCRIPTOR_INFO_EXT,
+                p_next: std::ptr::null(),
+                ty: desc_ty,
+                data: vk14::ext::ResourceDescriptorDataEXT { p_image: &img_info },
             };
-            let host_dst = vk::HostAddressRangeEXT::default().address(dst_slice);
+            let dst_ptr = unsafe { self.res_mapped.add((slot as u64 * self.img_stride) as usize) };
+            let host_dst = vk14::ext::HostAddressRangeEXT {
+                address: dst_ptr.cast(),
+                size: self.img_desc_size as usize,
+            };
             unsafe {
-                (descriptor_heap.fp().write_resource_descriptors_ext)(
-                    descriptor_heap.device(),
+                (descriptor_heap.write_resource_descriptors)(
+                    device.handle(),
                     1,
                     &res_info,
                     &host_dst,

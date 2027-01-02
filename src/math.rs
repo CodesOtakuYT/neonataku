@@ -1,82 +1,66 @@
 #![allow(dead_code)]
+use vk14::glam;
+
 /// Column-major 4x4 matrix matching Slang `column_major float4x4` memory layout.
 pub type Mat4 = [[f32; 4]; 4];
 pub type Vec3 = [f32; 3];
 
 #[inline]
 pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    (glam::Vec3::from_array(a) + glam::Vec3::from_array(b)).to_array()
 }
 
 #[inline]
 pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    (glam::Vec3::from_array(a) - glam::Vec3::from_array(b)).to_array()
 }
 
 #[inline]
 pub fn vec3_scale(a: Vec3, s: f32) -> Vec3 {
-    [a[0] * s, a[1] * s, a[2] * s]
+    (glam::Vec3::from_array(a) * s).to_array()
 }
 
 #[inline]
 pub fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    glam::Vec3::from_array(a).dot(glam::Vec3::from_array(b))
 }
 
 #[inline]
 pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    glam::Vec3::from_array(a)
+        .cross(glam::Vec3::from_array(b))
+        .to_array()
 }
 
 #[inline]
 pub fn vec3_len(a: Vec3) -> f32 {
-    vec3_dot(a, a).sqrt()
+    glam::Vec3::from_array(a).length()
 }
 
 #[inline]
 pub fn vec3_norm(a: Vec3) -> Vec3 {
-    let l = vec3_len(a);
+    let v = glam::Vec3::from_array(a);
+    let l = v.length();
     if l > 1e-8 {
-        vec3_scale(a, 1.0 / l)
+        (v / l).to_array()
     } else {
         [0.0, 1.0, 0.0]
     }
 }
 
+#[inline]
 pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
-    let mut out = [[0.0f32; 4]; 4];
-    for col in 0..4 {
-        for row in 0..4 {
-            out[col][row] = a[0][row] * b[col][0]
-                + a[1][row] * b[col][1]
-                + a[2][row] * b[col][2]
-                + a[3][row] * b[col][3];
-        }
-    }
-    out
+    (glam::Mat4::from_cols_array_2d(&a) * glam::Mat4::from_cols_array_2d(&b)).to_cols_array_2d()
 }
 
+#[inline]
 pub fn mat4_scale(s: f32) -> Mat4 {
-    [
-        [s, 0.0, 0.0, 0.0],
-        [0.0, s, 0.0, 0.0],
-        [0.0, 0.0, s, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
+    glam::Mat4::from_scale(glam::Vec3::splat(s)).to_cols_array_2d()
 }
 
+#[inline]
 pub fn mat4_rotation_x(radians: f32) -> Mat4 {
-    let (s, c) = radians.sin_cos();
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, c, s, 0.0],
-        [0.0, -s, c, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
+    glam::Mat4::from_rotation_x(radians).to_cols_array_2d()
 }
 
 pub fn mat4_rotation_y(radians: f32) -> Mat4 {

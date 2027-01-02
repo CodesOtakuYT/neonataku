@@ -1,7 +1,7 @@
 use std::mem;
 use std::ptr;
 
-use jay_ash::{Device, Instance, ext, vk};
+use vk14::ash::{Device, Instance, vk};
 
 use super::FRAMES_IN_FLIGHT;
 use super::descriptor_heap::GlobalDescriptorHeaps;
@@ -72,11 +72,11 @@ pub(super) struct DeviceTextureArena {
 
 
 pub(super) struct DescriptorHeaps {
-    pub(super) resource_bind_range: vk::DeviceAddressRangeEXT,
+    pub(super) resource_bind_range: vk14::ext::DeviceAddressRangeEXT,
     pub(super) resource_reserved_offset: vk::DeviceSize,
     pub(super) resource_reserved_size: vk::DeviceSize,
 
-    pub(super) sampler_bind_range: vk::DeviceAddressRangeEXT,
+    pub(super) sampler_bind_range: vk14::ext::DeviceAddressRangeEXT,
     pub(super) sampler_reserved_offset: vk::DeviceSize,
     pub(super) sampler_reserved_size: vk::DeviceSize,
 
@@ -127,7 +127,7 @@ pub(super) fn create_texture_arena(
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk14::ext::IMAGE_USAGE_HOST_TRANSFER_BIT)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let img = unsafe { device.create_image(&info, None) }
             .map_err(|e| format!("create_image(tex[{i}]) failed: {e:?}"))?;
@@ -159,7 +159,7 @@ pub(super) fn create_texture_arena(
             .array_layers(6)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk14::ext::IMAGE_USAGE_HOST_TRANSFER_BIT)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let img = unsafe { device.create_image(&info, None) }
             .map_err(|e| format!("create_image(env_cubemap) failed: {e:?}"))?;
@@ -190,7 +190,7 @@ pub(super) fn create_texture_arena(
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk14::ext::IMAGE_USAGE_HOST_TRANSFER_BIT)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let img = unsafe { device.create_image(&info, None) }
             .map_err(|e| format!("create_image(brdf_lut) failed: {e:?}"))?;
@@ -221,7 +221,7 @@ pub(super) fn create_texture_arena(
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk14::ext::IMAGE_USAGE_HOST_TRANSFER_BIT)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let img = unsafe { device.create_image(&info, None) }
             .map_err(|e| format!("create_image(ui_atlas) failed: {e:?}"))?;
@@ -259,103 +259,114 @@ pub(super) fn create_texture_arena(
             .map_err(|e| format!("bind_image_memory(tex[{i}]) failed: {e:?}"))?;
     }
 
-    let transitions: Vec<vk::HostImageLayoutTransitionInfo<'_>> = images
+    let transitions: Vec<vk14::ext::HostImageLayoutTransitionInfo> = images
         .iter()
         .enumerate()
-        .map(|(i, &img)| {
-            vk::HostImageLayoutTransitionInfo::default()
-                .image(img)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: mips_list[i],
-                    base_array_layer: 0,
-                    layer_count: layer_counts[i],
-                })
+        .map(|(i, &img)| vk14::ext::HostImageLayoutTransitionInfo {
+            image: img,
+            old_layout: vk::ImageLayout::UNDEFINED,
+            new_layout: vk::ImageLayout::GENERAL,
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: mips_list[i],
+                base_array_layer: 0,
+                layer_count: layer_counts[i],
+            },
+            ..Default::default()
         })
         .collect();
     unsafe { v14_fn.transition_image_layout(device, &transitions)? };
 
     // Upload 2D material textures via hostImageCopy
     for (i, src) in sources.iter().enumerate() {
-        let regions: Vec<vk::MemoryToImageCopy<'_>> = src
+        let regions: Vec<vk14::ext::MemoryToImageCopy> = src
             .tex
             .mips
             .iter()
             .enumerate()
-            .map(|(level, mip)| {
-                vk::MemoryToImageCopy::default()
-                    .host_pointer(mip.rgba.as_ptr().cast())
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: level as u32,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: mip.width,
-                        height: mip.height,
-                        depth: 1,
-                    })
+            .map(|(level, mip)| vk14::ext::MemoryToImageCopy {
+                p_host_pointer: mip.rgba.as_ptr().cast(),
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: level as u32,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_extent: vk::Extent3D {
+                    width: mip.width,
+                    height: mip.height,
+                    depth: 1,
+                },
+                ..Default::default()
             })
             .collect();
-        let copy_info = vk::CopyMemoryToImageInfo::default()
-            .dst_image(images[i])
-            .dst_image_layout(vk::ImageLayout::GENERAL)
-            .regions(&regions);
+        let copy_info = vk14::ext::CopyMemoryToImageInfo {
+            dst_image: images[i],
+            dst_image_layout: vk::ImageLayout::GENERAL,
+            region_count: regions.len() as u32,
+            p_regions: regions.as_ptr(),
+            ..Default::default()
+        };
         unsafe { v14_fn.copy_memory_to_image(device, &copy_info)? };
     }
 
     // Upload HDR Environment Cubemap (6 faces x 6 mips) via hostImageCopy
     {
-        let regions: Vec<vk::MemoryToImageCopy<'_>> = ibl
+        let regions: Vec<vk14::ext::MemoryToImageCopy> = ibl
             .env_mips
             .iter()
             .enumerate()
-            .map(|(level, mip)| {
-                vk::MemoryToImageCopy::default()
-                    .host_pointer(mip.faces_rgba16f.as_ptr().cast())
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: level as u32,
-                        base_array_layer: 0,
-                        layer_count: 6,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: mip.size,
-                        height: mip.size,
-                        depth: 1,
-                    })
+            .map(|(level, mip)| vk14::ext::MemoryToImageCopy {
+                p_host_pointer: mip.faces_rgba16f.as_ptr().cast(),
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: level as u32,
+                    base_array_layer: 0,
+                    layer_count: 6,
+                },
+                image_extent: vk::Extent3D {
+                    width: mip.size,
+                    height: mip.size,
+                    depth: 1,
+                },
+                ..Default::default()
             })
             .collect();
-        let copy_info = vk::CopyMemoryToImageInfo::default()
-            .dst_image(images[env_cubemap_idx as usize])
-            .dst_image_layout(vk::ImageLayout::GENERAL)
-            .regions(&regions);
+        let copy_info = vk14::ext::CopyMemoryToImageInfo {
+            dst_image: images[env_cubemap_idx as usize],
+            dst_image_layout: vk::ImageLayout::GENERAL,
+            region_count: regions.len() as u32,
+            p_regions: regions.as_ptr(),
+            ..Default::default()
+        };
         unsafe { v14_fn.copy_memory_to_image(device, &copy_info)? };
     }
 
     // Upload Split-Sum BRDF LUT via hostImageCopy
     {
-        let regions = [vk::MemoryToImageCopy::default()
-            .host_pointer(ibl.brdf_rg16f.as_ptr().cast())
-            .image_subresource(vk::ImageSubresourceLayers {
+        let regions = [vk14::ext::MemoryToImageCopy {
+            p_host_pointer: ibl.brdf_rg16f.as_ptr().cast(),
+            image_subresource: vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 mip_level: 0,
                 base_array_layer: 0,
                 layer_count: 1,
-            })
-            .image_extent(vk::Extent3D {
+            },
+            image_extent: vk::Extent3D {
                 width: ibl.brdf_size,
                 height: ibl.brdf_size,
                 depth: 1,
-            })];
-        let copy_info = vk::CopyMemoryToImageInfo::default()
-            .dst_image(images[brdf_lut_idx as usize])
-            .dst_image_layout(vk::ImageLayout::GENERAL)
-            .regions(&regions);
+            },
+            ..Default::default()
+        }];
+        let copy_info = vk14::ext::CopyMemoryToImageInfo {
+            dst_image: images[brdf_lut_idx as usize],
+            dst_image_layout: vk::ImageLayout::GENERAL,
+            region_count: regions.len() as u32,
+            p_regions: regions.as_ptr(),
+            ..Default::default()
+        };
         unsafe { v14_fn.copy_memory_to_image(device, &copy_info)? };
     }
 
@@ -387,23 +398,28 @@ pub(super) unsafe fn upload_ui_atlas(
     pixels: &[u8],
 ) -> Result<(), String> {
     let img = arena.entries[arena.ui_atlas_idx as usize].image;
-    let regions = [vk::MemoryToImageCopy::default()
-        .host_pointer(pixels.as_ptr().cast())
-        .image_subresource(vk::ImageSubresourceLayers {
+    let regions = [vk14::ext::MemoryToImageCopy {
+        p_host_pointer: pixels.as_ptr().cast(),
+        image_subresource: vk::ImageSubresourceLayers {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             mip_level: 0,
             base_array_layer: 0,
             layer_count: 1,
-        })
-        .image_extent(vk::Extent3D {
+        },
+        image_extent: vk::Extent3D {
             width: UI_ATLAS_SIZE,
             height: UI_ATLAS_SIZE,
             depth: 1,
-        })];
-    let copy_info = vk::CopyMemoryToImageInfo::default()
-        .dst_image(img)
-        .dst_image_layout(vk::ImageLayout::GENERAL)
-        .regions(&regions);
+        },
+        ..Default::default()
+    }];
+    let copy_info = vk14::ext::CopyMemoryToImageInfo {
+        dst_image: img,
+        dst_image_layout: vk::ImageLayout::GENERAL,
+        region_count: regions.len() as u32,
+        p_regions: regions.as_ptr(),
+        ..Default::default()
+    };
     unsafe { v14_fn.copy_memory_to_image(device, &copy_info) }
 }
 
@@ -422,7 +438,7 @@ pub(super) fn create_host_bda_arena_and_heaps(
     physical_device: vk::PhysicalDevice,
     device: &Device,
     v14_fn: &Vulkan14DeviceFn,
-    descriptor_heap: &ext::descriptor_heap::Device,
+    descriptor_heap: &vk14::ext::DescriptorHeapFn,
     global_heaps: &mut GlobalDescriptorHeaps,
     texture_arena: &DeviceTextureArena,
     tlas_bda: vk::DeviceAddress,
@@ -515,10 +531,8 @@ pub(super) fn create_host_bda_arena_and_heaps(
         )
     })?;
 
-    let mut alloc_flags = vk::MemoryAllocateFlags::DEVICE_ADDRESS;
-    if zero_init_memory {
-        alloc_flags |= vk::MemoryAllocateFlags::ZERO_INITIALIZE_EXT;
-    }
+    let _ = zero_init_memory;
+    let alloc_flags = vk::MemoryAllocateFlags::DEVICE_ADDRESS;
     let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(alloc_flags);
     let mut priority_info = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
     let mut alloc_info = vk::MemoryAllocateInfo::default()

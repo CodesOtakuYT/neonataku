@@ -4,16 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-jay-ash = "0.28"
+vk14 = { path = "../opusataku" }
+vk-atlas = { path = "../opusataku/crates/vk-atlas" }
+vk14-ui = { path = "../opusataku/crates/vk14-ui" }
 winit = { version = "0.30", features = ["rwh_06"] }
 raw-window-handle = "0.6"
 bytemuck = { version = "1.22", features = ["derive"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 gltf = "1.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
-taffy = "0.9"
-cosmic-text = "0.15"
 
 [profile.dev]
 opt-level = 1

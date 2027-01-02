@@ -2,7 +2,7 @@ use std::mem;
 use std::path::Path;
 use std::ptr;
 
-use jay_ash::{Entry, ext, vk};
+use vk14::ash::{Entry, vk};
 
 use super::descriptor_heap::GlobalDescriptorHeaps;
 use super::device::{
@@ -61,7 +61,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         gpu.device_fault_khr,
     );
     let queue_flags = if gpu.internally_synchronized_queues {
-        vk::DeviceQueueCreateFlags::INTERNALLY_SYNCHRONIZED_KHR
+        vk14::ext::DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR
     } else {
         vk::DeviceQueueCreateFlags::empty()
     };
@@ -91,7 +91,6 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         gpu.memory_priority,
     )?;
 
-    let desc_heap_instance = ext::descriptor_heap::Instance::new(&entry, &instance);
     let rt_state = build_scene_acceleration_structures(
         &instance,
         gpu.physical_device,
@@ -104,8 +103,8 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
     )?;
 
     let mut global_heaps = GlobalDescriptorHeaps::new(
+        &entry,
         &instance,
-        &desc_heap_instance,
         gpu.physical_device,
         &device,
         &v14_fn,
@@ -153,7 +152,7 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::HOST_TRANSFER)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk14::ext::IMAGE_USAGE_HOST_TRANSFER_BIT)
                 .initial_layout(vk::ImageLayout::UNDEFINED),
             None,
         )
@@ -519,23 +518,28 @@ pub fn run_headless_verify(gltf_path: Option<&Path>) -> Result<(), String> {
         }
 
         let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
-        let regions = [vk::ImageToMemoryCopy::default()
-            .host_pointer(pixels.as_mut_ptr().cast())
-            .image_subresource(vk::ImageSubresourceLayers {
+        let regions = [vk14::ext::ImageToMemoryCopy {
+            p_host_pointer: pixels.as_mut_ptr().cast(),
+            image_subresource: vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 mip_level: 0,
                 base_array_layer: 0,
                 layer_count: 1,
-            })
-            .image_extent(vk::Extent3D {
+            },
+            image_extent: vk::Extent3D {
                 width: WIDTH,
                 height: HEIGHT,
                 depth: 1,
-            })];
-        let copy_info = vk::CopyImageToMemoryInfo::default()
-            .src_image(image)
-            .src_image_layout(vk::ImageLayout::GENERAL)
-            .regions(&regions);
+            },
+            ..Default::default()
+        }];
+        let copy_info = vk14::ext::CopyImageToMemoryInfo {
+            src_image: image,
+            src_image_layout: vk::ImageLayout::GENERAL,
+            region_count: regions.len() as u32,
+            p_regions: regions.as_ptr(),
+            ..Default::default()
+        };
         unsafe { v14_fn.copy_image_to_memory(&device, &copy_info)? };
 
         if render_mode == 0

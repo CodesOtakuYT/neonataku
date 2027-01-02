@@ -1,5 +1,5 @@
-﻿use std::mem;
-use jay_ash::{Device, ext, vk};
+use std::mem;
+use vk14::ash::{Device, ext, vk};
 use crate::observability::GpuObservability;
 use super::memory::DescriptorHeaps;
 use super::descriptor_heap::HiZDescriptors;
@@ -18,8 +18,8 @@ use super::{CLEAR_COLOR, MAX_INSTANCES};
 pub(super) unsafe fn record_gpu_driven_scene(
     device: &Device,
     shader_object: &ext::shader_object::Device,
-    descriptor_heap: &ext::descriptor_heap::Device,
-    dgc: &ext::device_generated_commands::Device,
+    descriptor_heap: &vk14::ext::DescriptorHeapFn,
+    dgc: &vk14::ext::DgcFn,
     obs: &GpuObservability,
     heaps: &DescriptorHeaps,
     dgc_state: &DgcState,
@@ -84,10 +84,17 @@ pub(super) unsafe fn record_gpu_driven_scene(
                     globals_bda,
                     globals_bda_copy: globals_bda,
                 };
-                let push_data_info = vk::PushDataInfoEXT::default().offset(0).data(
-                    vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&cull_pc)),
-                );
-                (descriptor_heap.fp().cmd_push_data_ext)(c, &push_data_info);
+                let cull_bytes = bytemuck::bytes_of(&cull_pc);
+                let push_data_info = vk14::ext::PushDataInfoEXT {
+                    s_type: vk14::ext::STYPE_PUSH_DATA_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    offset: 0,
+                    data: vk14::ext::HostAddressRangeConstEXT {
+                        address: cull_bytes.as_ptr().cast(),
+                        size: cull_bytes.len(),
+                    },
+                };
+                (descriptor_heap.cmd_push_data)(c, &push_data_info);
                 device.cmd_dispatch(c, instance_count.div_ceil(32).max(1), 1, 1);
             },
         );
@@ -110,11 +117,17 @@ pub(super) unsafe fn record_gpu_driven_scene(
                         &[vk::ShaderStageFlags::COMPUTE],
                         &[shaders.cluster_cull],
                     );
-                    let cluster_push_info = vk::PushDataInfoEXT::default().offset(0).data(
-                        vk::HostAddressRangeConstEXT::default()
-                            .address(bytemuck::bytes_of(&cluster_pc)),
-                    );
-                    (descriptor_heap.fp().cmd_push_data_ext)(c, &cluster_push_info);
+                    let cluster_bytes = bytemuck::bytes_of(&cluster_pc);
+                    let cluster_push_info = vk14::ext::PushDataInfoEXT {
+                        s_type: vk14::ext::STYPE_PUSH_DATA_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        offset: 0,
+                        data: vk14::ext::HostAddressRangeConstEXT {
+                            address: cluster_bytes.as_ptr().cast(),
+                            size: cluster_bytes.len(),
+                        },
+                    };
+                    (descriptor_heap.cmd_push_data)(c, &cluster_push_info);
                     device.cmd_dispatch(c, 54, 1, 1);
                 },
             );
@@ -136,10 +149,17 @@ pub(super) unsafe fn record_gpu_driven_scene(
                             &[shaders.ocean_fft],
                         );
                     }
-                    let push_info = vk::PushDataInfoEXT::default().offset(0).data(
-                        vk::HostAddressRangeConstEXT::default().address(bytemuck::bytes_of(&fft_pc)),
-                    );
-                    (descriptor_heap.fp().cmd_push_data_ext)(c, &push_info);
+                    let fft_bytes = bytemuck::bytes_of(&fft_pc);
+                    let push_info = vk14::ext::PushDataInfoEXT {
+                        s_type: vk14::ext::STYPE_PUSH_DATA_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        offset: 0,
+                        data: vk14::ext::HostAddressRangeConstEXT {
+                            address: fft_bytes.as_ptr().cast(),
+                            size: fft_bytes.len(),
+                        },
+                    };
+                    (descriptor_heap.cmd_push_data)(c, &push_info);
                     device.cmd_dispatch(c, gx, gy, 1);
                 });
             }
@@ -160,36 +180,36 @@ pub(super) unsafe fn record_gpu_driven_scene(
         .get(slot_idx)
         .map(|(p, _)| p.device_address)
         .unwrap_or(0);
-    let gen_info = vk::GeneratedCommandsInfoEXT::default()
-        .shader_stages(
-            vk::ShaderStageFlags::TASK_EXT
-                | vk::ShaderStageFlags::MESH_EXT
-                | vk::ShaderStageFlags::FRAGMENT,
-        )
-        .indirect_execution_set(dgc_state.execution_set)
-        .indirect_commands_layout(dgc_state.layout)
-        .indirect_address(dgc_cmds_bda)
-        .indirect_address_size(
-            (MAX_INSTANCES * mem::size_of::<DgcMeshDrawCommand>()) as vk::DeviceSize,
-        )
-        .preprocess_address(preprocess_addr)
-        .preprocess_size(dgc_state.preprocess_size)
-        .sequence_count_address(draw_count_bda)
-        .max_sequence_count(instance_count)
-        .max_draw_count(1);
+    let gen_info = vk14::ext::GeneratedCommandsInfoEXT {
+        s_type: vk14::ext::STYPE_GENERATED_COMMANDS_INFO_EXT,
+        p_next: std::ptr::null(),
+        shader_stages: vk::ShaderStageFlags::TASK_EXT
+            | vk::ShaderStageFlags::MESH_EXT
+            | vk::ShaderStageFlags::FRAGMENT,
+        indirect_execution_set: dgc_state.execution_set,
+        indirect_commands_layout: dgc_state.layout,
+        indirect_address: dgc_cmds_bda,
+        indirect_address_size: (MAX_INSTANCES * mem::size_of::<DgcMeshDrawCommand>())
+            as vk::DeviceSize,
+        preprocess_address: preprocess_addr,
+        preprocess_size: dgc_state.preprocess_size,
+        max_sequence_count: instance_count,
+        sequence_count_address: draw_count_bda,
+        max_draw_count: 1,
+    };
 
     let cull_to_preprocess = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
         .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
         .dst_stage_mask(
-            vk::PipelineStageFlags2::COMMAND_PREPROCESS_EXT
+            vk::PipelineStageFlags2::COMMAND_PREPROCESS_NV
                 | vk::PipelineStageFlags2::TASK_SHADER_EXT
                 | vk::PipelineStageFlags2::MESH_SHADER_EXT
                 | vk::PipelineStageFlags2::FRAGMENT_SHADER
                 | vk::PipelineStageFlags2::TRANSFER,
         )
         .dst_access_mask(
-            vk::AccessFlags2::COMMAND_PREPROCESS_READ_EXT
+            vk::AccessFlags2::COMMAND_PREPROCESS_READ_NV
                 | vk::AccessFlags2::SHADER_READ
                 | vk::AccessFlags2::TRANSFER_READ,
         )];
@@ -198,17 +218,17 @@ pub(super) unsafe fn record_gpu_driven_scene(
             cmd,
             &vk::DependencyInfo::default().memory_barriers(&cull_to_preprocess),
         );
-        (dgc.fp().cmd_preprocess_generated_commands_ext)(cmd, &gen_info, dgc_state.state_cmd);
+        (dgc.cmd_preprocess_generated_commands)(cmd, &gen_info, dgc_state.state_cmd);
     }
 
     let dgc_mem_barriers = [vk::MemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::COMMAND_PREPROCESS_EXT)
-        .src_access_mask(vk::AccessFlags2::COMMAND_PREPROCESS_WRITE_EXT)
+        .src_stage_mask(vk::PipelineStageFlags2::COMMAND_PREPROCESS_NV)
+        .src_access_mask(vk::AccessFlags2::COMMAND_PREPROCESS_WRITE_NV)
         .dst_stage_mask(
-            vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMMAND_PREPROCESS_EXT,
+            vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMMAND_PREPROCESS_NV,
         )
         .dst_access_mask(
-            vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::COMMAND_PREPROCESS_READ_EXT,
+            vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::COMMAND_PREPROCESS_READ_NV,
         )];
     let img_barriers = [
         vk::ImageMemoryBarrier2::default()
@@ -278,16 +298,18 @@ pub(super) unsafe fn record_gpu_driven_scene(
     unsafe {
         device.cmd_begin_rendering(cmd, &rendering_info);
 
-        let res_heap_bind = vk::BindHeapInfoEXT::default()
-            .heap_range(heaps.resource_bind_range)
-            .reserved_range_offset(heaps.resource_reserved_offset)
-            .reserved_range_size(heaps.resource_reserved_size);
-        let samp_heap_bind = vk::BindHeapInfoEXT::default()
-            .heap_range(heaps.sampler_bind_range)
-            .reserved_range_offset(heaps.sampler_reserved_offset)
-            .reserved_range_size(heaps.sampler_reserved_size);
-        (descriptor_heap.fp().cmd_bind_resource_heap_ext)(cmd, &res_heap_bind);
-        (descriptor_heap.fp().cmd_bind_sampler_heap_ext)(cmd, &samp_heap_bind);
+        let res_heap_bind = vk14::ext::BindHeapInfoEXT::new(
+            heaps.resource_bind_range,
+            heaps.resource_reserved_offset,
+            heaps.resource_reserved_size,
+        );
+        let samp_heap_bind = vk14::ext::BindHeapInfoEXT::new(
+            heaps.sampler_bind_range,
+            heaps.sampler_reserved_offset,
+            heaps.sampler_reserved_size,
+        );
+        (descriptor_heap.cmd_bind_resource_heap)(cmd, &res_heap_bind);
+        (descriptor_heap.cmd_bind_sampler_heap)(cmd, &samp_heap_bind);
 
         // Bind initial Task + Mesh + Fragment Shader Objects (clear legacy Vertex stage to null).
         shader_object.cmd_bind_shaders(
@@ -339,7 +361,7 @@ pub(super) unsafe fn record_gpu_driven_scene(
         shader_object.cmd_set_color_write_mask(cmd, 0, &[vk::ColorComponentFlags::RGBA]);
 
         // Execute ALL surviving GPU-culled instances in ONE call (already preprocessed above!).
-        (dgc.fp().cmd_execute_generated_commands_ext)(cmd, vk::TRUE, &gen_info);
+        (dgc.cmd_execute_generated_commands)(cmd, vk::TRUE, &gen_info);
 
         // Optional Physical HDR Skybox pass (fullscreen triangle at Reverse-Z z=0.0, depth EQUAL => zero overdraw!).
         if let Some(sky_pc) = sky_pass {
@@ -368,10 +390,16 @@ pub(super) unsafe fn record_gpu_driven_scene(
             shader_object.cmd_set_color_blend_enable(cmd, 0, &[vk::FALSE]);
 
             let sky_pc_bytes: &[u8] = bytemuck::bytes_of(&sky_pc);
-            let push_info = vk::PushDataInfoEXT::default()
-                .offset(0)
-                .data(vk::HostAddressRangeConstEXT::default().address(sky_pc_bytes));
-            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_info);
+            let push_info = vk14::ext::PushDataInfoEXT {
+                s_type: vk14::ext::STYPE_PUSH_DATA_INFO_EXT,
+                p_next: std::ptr::null(),
+                offset: 0,
+                data: vk14::ext::HostAddressRangeConstEXT {
+                    address: sky_pc_bytes.as_ptr().cast(),
+                    size: sky_pc_bytes.len(),
+                },
+            };
+            (descriptor_heap.cmd_push_data)(cmd, &push_info);
 
             device.cmd_draw(cmd, 3, 1, 0, 0);
         }
@@ -414,10 +442,16 @@ pub(super) unsafe fn record_gpu_driven_scene(
             );
 
             let cloud_pc_bytes: &[u8] = bytemuck::bytes_of(&cloud_pc);
-            let push_info = vk::PushDataInfoEXT::default()
-                .offset(0)
-                .data(vk::HostAddressRangeConstEXT::default().address(cloud_pc_bytes));
-            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_info);
+            let push_info = vk14::ext::PushDataInfoEXT {
+                s_type: vk14::ext::STYPE_PUSH_DATA_INFO_EXT,
+                p_next: std::ptr::null(),
+                offset: 0,
+                data: vk14::ext::HostAddressRangeConstEXT {
+                    address: cloud_pc_bytes.as_ptr().cast(),
+                    size: cloud_pc_bytes.len(),
+                },
+            };
+            (descriptor_heap.cmd_push_data)(cmd, &push_info);
 
             device.cmd_draw(cmd, 3, 1, 0, 0);
         }
@@ -468,10 +502,16 @@ pub(super) unsafe fn record_gpu_driven_scene(
                 sampler_idx: heaps.sampler_desc_idx,
             };
             let ui_pc_bytes: &[u8] = bytemuck::bytes_of(&ui_pc);
-            let push_info = vk::PushDataInfoEXT::default()
-                .offset(0)
-                .data(vk::HostAddressRangeConstEXT::default().address(ui_pc_bytes));
-            (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_info);
+            let push_info = vk14::ext::PushDataInfoEXT {
+                s_type: vk14::ext::STYPE_PUSH_DATA_INFO_EXT,
+                p_next: std::ptr::null(),
+                offset: 0,
+                data: vk14::ext::HostAddressRangeConstEXT {
+                    address: ui_pc_bytes.as_ptr().cast(),
+                    size: ui_pc_bytes.len(),
+                },
+            };
+            (descriptor_heap.cmd_push_data)(cmd, &push_info);
 
             device.cmd_draw(cmd, 6, ui_quad_count, 0, 0);
         }
@@ -541,10 +581,16 @@ pub(super) unsafe fn record_gpu_driven_scene(
                     _pad0: 0,
                 };
                 let pc_bytes: &[u8] = bytemuck::bytes_of(&pc);
-                let push_info = vk::PushDataInfoEXT::default()
-                    .offset(0)
-                    .data(vk::HostAddressRangeConstEXT::default().address(pc_bytes));
-                (descriptor_heap.fp().cmd_push_data_ext)(cmd, &push_info);
+                let push_info = vk14::ext::PushDataInfoEXT {
+                    s_type: vk14::ext::STYPE_PUSH_DATA_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    offset: 0,
+                    data: vk14::ext::HostAddressRangeConstEXT {
+                        address: pc_bytes.as_ptr().cast(),
+                        size: pc_bytes.len(),
+                    },
+                };
+                (descriptor_heap.cmd_push_data)(cmd, &push_info);
                 device.cmd_dispatch(cmd, dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
 
                 let mip_bar = [vk::ImageMemoryBarrier2::default()
@@ -690,10 +736,16 @@ pub(super) unsafe fn record_gpu_driven_scene(
                     aspect: extent.width as f32 / extent.height.max(1) as f32,
                 };
                 let sb_bytes: &[u8] = bytemuck::bytes_of(&sb_pc);
-                let sb_push = vk::PushDataInfoEXT::default()
-                    .offset(0)
-                    .data(vk::HostAddressRangeConstEXT::default().address(sb_bytes));
-                (descriptor_heap.fp().cmd_push_data_ext)(cmd, &sb_push);
+                let sb_push = vk14::ext::PushDataInfoEXT {
+                    s_type: vk14::ext::STYPE_PUSH_DATA_INFO_EXT,
+                    p_next: std::ptr::null(),
+                    offset: 0,
+                    data: vk14::ext::HostAddressRangeConstEXT {
+                        address: sb_bytes.as_ptr().cast(),
+                        size: sb_bytes.len(),
+                    },
+                };
+                (descriptor_heap.cmd_push_data)(cmd, &sb_push);
                 device.cmd_draw(cmd, 3, 1, 0, 0);
                 device.cmd_end_rendering(cmd);
                 obs.cmd_end_label(cmd);

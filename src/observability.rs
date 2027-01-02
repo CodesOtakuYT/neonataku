@@ -1,8 +1,7 @@
 use std::ffi::CStr;
 use std::time::{Duration, Instant};
 
-use jay_ash::{Device, Entry, Instance, ext, khr, vk};
-use tracing_subscriber::EnvFilter;
+use vk14::ash::{Device, Entry, Instance, ext, khr, vk};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -25,15 +24,9 @@ pub fn qpc_frequency() -> f64 {
     freq.max(1) as f64
 }
 
-/// Initializes structured `tracing` logging (`RUST_LOG` supported, defaults to `neonataku=info`).
+/// Initializes structured `tracing` logging via `vk14::init_tracing`.
 pub fn init_tracing() {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("neonataku=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .compact()
-        .init();
+    vk14::init_tracing();
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +51,7 @@ pub struct GpuFrameTiming {
     pub cal_deviation_ns: Option<u64>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct PresentScanoutSample {
     pub gpu_to_scanout_ms: Option<f64>,
@@ -73,7 +67,6 @@ struct CalibratedClock {
 pub struct GpuObservability {
     debug_utils: Option<ext::debug_utils::Device>,
     calibrated_clock: Option<CalibratedClock>,
-    device_fault: Option<khr::device_fault::Device>,
     memory_budget_enabled: bool,
     pub timestamp_period_ns: f64,
     pub timestamp_valid_bits: u32,
@@ -99,9 +92,7 @@ impl GpuObservability {
         let timestamp_period_ns = props.limits.timestamp_period as f64;
 
         let debug_utils = debug_utils_enabled.then(|| ext::debug_utils::Device::new(instance, device));
-        let device_fault =
-            device_fault_enabled.then(|| khr::device_fault::Device::new(instance, device));
-
+        let _ = device_fault_enabled;
         let calibrated_clock = if calibrated_timestamps_enabled {
             init_calibrated_clock(entry, instance, physical_device, device)
         } else {
@@ -129,7 +120,6 @@ impl GpuObservability {
         Self {
             debug_utils,
             calibrated_clock,
-            device_fault,
             memory_budget_enabled,
             timestamp_period_ns,
             timestamp_valid_bits,
@@ -273,61 +263,10 @@ impl GpuObservability {
         })
     }
 
-    /// If Vulkan reports `VK_ERROR_DEVICE_LOST`, inspects hardware fault telemetry via `VK_KHR_device_fault`.
+    /// If Vulkan reports `VK_ERROR_DEVICE_LOST`, logs the device lost error.
     pub fn report_fault_if_device_lost(&self, err: vk::Result) {
-        if err != vk::Result::ERROR_DEVICE_LOST {
-            return;
-        }
-        let Some(ref fault) = self.device_fault else {
-            tracing::error!("VK_ERROR_DEVICE_LOST (VK_KHR_device_fault not enabled)");
-            return;
-        };
-
-        let mut fault_count = 0u32;
-        let res = unsafe {
-            (fault.fp().get_device_fault_reports_khr)(
-                fault.device(),
-                1_000_000_000, // 1s timeout
-                &mut fault_count,
-                std::ptr::null_mut(),
-            )
-        };
-        if (res != vk::Result::SUCCESS && res != vk::Result::INCOMPLETE) || fault_count == 0 {
-            tracing::error!(?res, fault_count, "vkGetDeviceFaultReportsKHR returned no reports");
-            return;
-        }
-
-        let mut reports = vec![vk::DeviceFaultInfoKHR::default(); fault_count as usize];
-        let res2 = unsafe {
-            (fault.fp().get_device_fault_reports_khr)(
-                fault.device(),
-                1_000_000_000,
-                &mut fault_count,
-                reports.as_mut_ptr(),
-            )
-        };
-        if res2 == vk::Result::SUCCESS || res2 == vk::Result::INCOMPLETE {
-            tracing::error!(
-                report_count = fault_count,
-                "VK_KHR_device_fault diagnostics captured after DEVICE_LOST"
-            );
-            for (i, info) in reports.iter().take(fault_count as usize).enumerate() {
-                let desc = unsafe { CStr::from_ptr(info.description.as_ptr()) }.to_string_lossy();
-                let vdesc = unsafe { CStr::from_ptr(info.vendor_info.description.as_ptr()) }
-                    .to_string_lossy();
-                tracing::error!(
-                    index = i,
-                    group_id = info.group_id,
-                    description = %desc,
-                    fault_addr_type = ?info.fault_address_info.address_type,
-                    fault_addr = format_args!("0x{:016x}", info.fault_address_info.reported_address),
-                    instr_addr = format_args!("0x{:016x}", info.instruction_address_info.reported_address),
-                    vendor_code = info.vendor_info.vendor_fault_code,
-                    vendor_data = info.vendor_info.vendor_fault_data,
-                    vendor_desc = %vdesc,
-                    "GPU fault report"
-                );
-            }
+        if err == vk::Result::ERROR_DEVICE_LOST {
+            tracing::error!("VK_ERROR_DEVICE_LOST");
         }
     }
 }
@@ -385,6 +324,7 @@ impl FrameTelemetry {
         }
     }
 
+    #[allow(dead_code)]
     pub fn record_scanout(&mut self, sample: PresentScanoutSample) {
         if let Some(ms) = sample.gpu_to_scanout_ms {
             self.gpu_to_scanout_ms_sum += ms;
